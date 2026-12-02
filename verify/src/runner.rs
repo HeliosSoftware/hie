@@ -367,7 +367,11 @@ fn write_artifacts(cx: &Ctx, result: &ScenarioResult) {
     }
     if cx.instances().len() == 1 {
         let h = &cx.instances()[0];
-        let _ = std::fs::copy(h.log_file(), dir.join("hie.log"));
+        // An instance named `hie` already logs to `hie.log` here: copying
+        // a file onto itself would empty it.
+        if h.log_file() != dir.join("hie.log") {
+            let _ = std::fs::copy(h.log_file(), dir.join("hie.log"));
+        }
         let _ = std::fs::copy(h.path("hie.yaml"), dir.join("hie.yaml"));
     }
     let _ = std::fs::write(
