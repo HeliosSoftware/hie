@@ -1,0 +1,15 @@
+# mutation: the webhook signature covers the body without the timestamp
+# scenario: alerts.webhook.signed_contract
+# profile: sqlite
+diff --git a/src/alerts.rs b/src/alerts.rs
+--- a/src/alerts.rs
++++ b/src/alerts.rs
+@@ -548,7 +548,7 @@
+ /// `X-HIE-Timestamp` header, Unix seconds): `sha256=` and the lowercase hex
+ /// HMAC-SHA256, under `secret`, of the timestamp, a `.` and the raw body.
+ pub fn signature(secret: &[u8], timestamp: &str, body: &[u8]) -> String {
+-    hmac_sha256_hex(secret, &[timestamp.as_bytes(), b".", body])
++    hmac_sha256_hex(secret, &[body])
+ }
+ 
+ /// The lowercase hex HMAC-SHA256 of `parts`, one after the other, with `sha256=`.
