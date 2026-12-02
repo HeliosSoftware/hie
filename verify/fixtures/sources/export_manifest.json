@@ -1,0 +1,4 @@
+{"transactionTime": "2026-11-20T10:00:00Z", "request": "https://provider.example/fhir/$export",
+ "requiresAccessToken": false,
+ "output": [{"type": "Patient", "url": "https://provider.example/files/Patient.ndjson"}],
+ "error": []}
