@@ -236,6 +236,21 @@ pub fn resolve_baseline(
             bail!("could not check out {sha} into {}", tree.display());
         }
     }
+    // The checkout sits under this workspace's target/. A version from
+    // before the workspace has no [workspace] table of its own, and cargo
+    // would take it for a member of this one: give the scratch copy one.
+    let manifest = tree.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)?;
+    if !text.lines().any(|l| l.trim() == "[workspace]") {
+        std::fs::write(
+            &manifest,
+            format!(
+                "{text}
+[workspace]
+"
+            ),
+        )?;
+    }
     let target_dir = dir.join("target");
     let mut cmd = std::process::Command::new("cargo");
     cmd.args(["build", "--bin", "hie", "-p", "helios-hie", "--target-dir"])
