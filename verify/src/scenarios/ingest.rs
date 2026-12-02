@@ -554,7 +554,7 @@ fn provenance(r: &mut Registry) {
                     ("data".to_string(), "still bad".to_string(), json!(s1), 1),
                     ("data".to_string(), "still bad".to_string(), json!(s2), 1),
                 ];
-                expected.sort_by(|a, b| a.2.to_string().cmp(&b.2.to_string()));
+                expected.sort_by_key(|a| a.2.to_string());
                 let parse_group = groups.iter().find(|g| g.0 == "parse").cloned();
                 groups.retain(|g| g.0 != "parse");
                 cx.check_eq("ingest.code.groups_split_by_code", groups, expected)?;
@@ -781,6 +781,8 @@ fn acknowledgement(r: &mut Registry) {
         scn!("ingest.ack.kill_after_store")
             .caps(&["ingest.ack_folder_early"])
             .about("SIGKILL as soon as a load is listed: after a restart nothing is lost and nothing is loaded twice")
+            // A launcher orphaned by the SIGKILL lives on for about 10 s.
+            .slow()
             .allow(Allow::UncleanStop) // killed on purpose
             .allow(Allow::EventLifecycle)
             .run(|cx| async move {

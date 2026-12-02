@@ -1,0 +1,15 @@
+# mutation: any instance takes a source another holds
+# scenario: lifecycle.multi.holder_standby_release
+# profile: postgres
+diff --git a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -3324,7 +3324,7 @@
+         let n = self.execute(
+             "INSERT INTO source_leases (feed_id, owner, until) VALUES ($1, $2, $3)
+              ON CONFLICT(feed_id) DO UPDATE SET owner = excluded.owner, until = excluded.until
+-             WHERE source_leases.owner = excluded.owner OR source_leases.until < $4",
++             WHERE source_leases.until > $4 OR source_leases.until < $4",
+             &params![feed, owner, now + ttl_ms, now],
+         )?;
+         Ok(n > 0)

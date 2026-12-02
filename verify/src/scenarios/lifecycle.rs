@@ -329,6 +329,20 @@ fn multi(r: &mut Registry) {
                 )?;
                 let loads = cx.wait_loads_settled(&a, "ls", 1, T).await?;
                 cx.check_subset("lifecycle.lease.loaded_once", &loads[0], &json!({"records": 1, "sent": 1}))?;
+                // Passes the standby makes itself never take the source.
+                let mut owners = Vec::new();
+                for _ in 0..3 {
+                    pass_and_wait(&cx, &b, "ls").await?;
+                    for h in [&b, &a] {
+                        let s = h.get_json("/api/sources/ls").await?;
+                        owners.push(s["lease"]["owner"].clone());
+                    }
+                }
+                cx.check(
+                    "lifecycle.lease.standby_never_takes",
+                    owners.iter().all(|o| o == "hv-a"),
+                    format!("lease owners seen after the standby's passes: {owners:?}"),
+                )?;
                 let stop = a.stop().await?;
                 cx.check("lifecycle.lease.holder_stopped", stop.clean, format!("{stop:?}"))?;
                 // The documented clean-stop release (docs/running.md, "A clean

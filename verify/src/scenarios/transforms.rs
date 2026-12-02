@@ -581,7 +581,19 @@ fn startup(r: &mut Registry) {
                     .await?;
                 cx.drop_file(&hie, "hs", "inbox/hs/h.csv", &rows(&[("a", "ok", "")])).await?;
                 hie.check_now("hs").await?;
-                cx.wait_log(&hie, "was not ready within 1 s", T).await?;
+                cx.wait_log(&hie, "transform unavailable, will retry", T).await?;
+                let why: Vec<String> = hie
+                    .log()
+                    .snapshot()
+                    .into_iter()
+                    .filter(|l| l.contains("transform unavailable"))
+                    .take(3)
+                    .collect();
+                cx.check(
+                    "transforms.startup.handshake_reason",
+                    why.iter().any(|l| l.contains("was not ready within 1 s")),
+                    format!("startup failures logged: {why:?}"),
+                )?;
                 let rec = hie.get_json("/api/records?source=hs").await?;
                 cx.check(
                     "transforms.startup.handshake_waits",
@@ -975,11 +987,15 @@ fn terminology(r: &mut Registry) {
                     &unknown,
                     &json!({"status": "rejected", "error_kind": "data", "error": "LOINC code '9999-9' is not known to the terminology server"}),
                 )?;
-                cx.check_eq("transforms.terminology.cached", hts.lookups("2345-7"), 1)?;
+                cx.check_eq(
+                    "transforms.terminology.cached",
+                    (hts.lookups("2345-7"), hts.translates("GLU")),
+                    (1, 1),
+                )?;
                 let reqs = hts.requests();
                 cx.check(
                     "transforms.terminology.token",
-                    !reqs.is_empty() && reqs.iter().all(|r| r.bearer().as_deref() == Some("hv-hts-token")),
+                    !reqs.is_empty() && reqs.iter().all(|r| r.bearer() == Some("hv-hts-token")),
                     format!("{} requests, bearers {:?}", reqs.len(), reqs.iter().map(|r| r.bearer()).collect::<Vec<_>>()),
                 )?;
                 Ok(())

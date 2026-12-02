@@ -219,7 +219,7 @@ assertions = ["transforms.startup.pin_refused", "transforms.startup.pin_recovere
 id = "transforms.startup_deadline"
 summary = "A worker not ready within startup_seconds keeps its records received; a faster import sends them"
 profiles = ["sqlite", "postgres"]
-assertions = ["transforms.startup.handshake_waits", "transforms.startup.handshake_recovered"]
+assertions = ["transforms.startup.handshake_reason", "transforms.startup.handshake_waits", "transforms.startup.handshake_recovered"]
 
 [[capability]]
 id = "transforms.save_in_flight"
@@ -300,7 +300,7 @@ assertions = ["lifecycle.recreate.deleted", "lifecycle.recreate.created", "lifec
 id = "lifecycle.lease"
 summary = "Two instances on one store: one holds a source, the other stands by; a check sent to the standby is answered by the holder; the standby takes over after the holder stops"
 profiles = ["postgres"]
-assertions = ["lifecycle.lease.standby", "lifecycle.lease.standby_check_answered", "lifecycle.lease.loaded_once", "lifecycle.lease.holder_stopped", "lifecycle.lease.taken_after_stop", "lifecycle.lease.new_holder_loads"]
+assertions = ["lifecycle.lease.standby", "lifecycle.lease.standby_check_answered", "lifecycle.lease.loaded_once", "lifecycle.lease.standby_never_takes", "lifecycle.lease.holder_stopped", "lifecycle.lease.taken_after_stop", "lifecycle.lease.new_holder_loads"]
 
 [[capability]]
 id = "lifecycle.takeover"
