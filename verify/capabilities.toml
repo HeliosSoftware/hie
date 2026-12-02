@@ -92,6 +92,249 @@ assertions = ["container.mounts.key_in_use", "container.mounts.secret_stored", "
 # hie_source_last_received_timestamp_seconds}, cli:{run,check},
 # env:{HIE_CONFIG,HIE_LOG,HIE_RUNTIME_DIR,HIE_RUNTIME_URL,HIE_INSTANCE_ID}.
 
+[[capability]]
+id = "api.sources.crud"
+summary = "Sources CRUD (GET/POST /api/sources, GET/PUT/DELETE /api/sources/{id}): creation, YAML persistence, conflicts, replacements, kind-change refusal, deletion keeping history"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.sources.empty_list",
+  "api.sources.get_missing_404",
+  "api.sources.invalid_refused",
+  "api.sources.created_201",
+  "api.sources.yaml_written",
+  "api.sources.duplicate_409",
+  "api.sources.get_matches_list",
+  "api.sources.replace_200",
+  "api.sources.replace_id_mismatch_400",
+  "api.sources.replace_kind_change_400",
+  "api.sources.delete_204",
+  "api.sources.history_kept",
+]
+covers = [
+  "route:GET /api/sources",
+  "route:POST /api/sources",
+  "route:GET /api/sources/{id}",
+  "route:PUT /api/sources/{id}",
+  "route:DELETE /api/sources/{id}",
+]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.sources.contact"
+summary = "Source contact field: file loading (plain, numeric, blank, legacy hidden chars), API validation table, persistence across replace, clearing"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.contact.file_loaded",
+  "api.contact.valid_cases",
+  "api.contact.invalid_cases_refused",
+  "api.contact.kept_on_replace",
+  "api.contact.cleared_variants",
+  "api.contact.visible_in_monitoring",
+]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.sources.operations"
+summary = "Per-source pause, resume and connection test (POST /api/sources/{id}/pause, /resume, /api/sources/test)"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.ops.test_folder_empty",
+  "api.ops.test_folder_with_file",
+  "api.ops.test_folder_missing",
+  "api.ops.test_manifest_not_supported",
+  "api.ops.pause_sets_state",
+  "api.ops.paused_ignores_drop",
+  "api.ops.resume_processes_drop",
+  "api.ops.unknown_source_404",
+]
+covers = [
+  "route:POST /api/sources/{id}/pause",
+  "route:POST /api/sources/{id}/resume",
+]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.loads.listing"
+summary = "Global and per-source loads listing (GET /api/loads, /api/sources/{id}/loads and /files alias): ordering, filters, filtered vs failing, query validation, and keyset paging while the set changes"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.loads.files_alias_matches_loads",
+  "api.loads.global_matches_per_source",
+  "api.loads.status_and_source_filters",
+  "api.loads.filtered_not_failing",
+  "api.loads.deleted_source_keeps_name_null_method",
+  "api.loads.query_refusals",
+  "api.loads.paging_stable_on_insert",
+  "api.loads.paging_failed_while_mutating",
+]
+covers = [
+  "route:GET /api/sources/{id}/files",
+  "route:GET /api/sources/{id}/loads",
+  "route:GET /api/loads",
+]
+supersedes = ["tests/loads.rs"]
+
+[[capability]]
+id = "api.loads.detail_retry"
+summary = "Load detail (GET /api/loads/{file_id}) with grouped failures, samples cap, transform_sha256, filtered group, and retry shapes (by reason, all, 404, 409 not_retryable on manifest)"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.loads.detail_shape",
+  "api.loads.detail_grouped_failures",
+  "api.loads.detail_samples_capped_at_3",
+  "api.loads.detail_transform_sha256",
+  "api.loads.detail_missing_404",
+  "api.loads.retry_by_reason_202",
+  "api.loads.retry_all_202",
+  "api.loads.retry_missing_404",
+  "api.loads.retry_manifest_409",
+]
+covers = ["route:GET /api/loads/{file_id}"]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.monitoring.status"
+summary = "Monitoring status (GET /api/monitoring/status) and per-source reports (/stats and /failures): needs_you, last_24h, by_source_type, destination, daily buckets"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.monitoring.initial_all_receiving",
+  "api.monitoring.needs_you_failing_and_paused",
+  "api.monitoring.last_24h_and_by_source_type",
+  "api.monitoring.destination_reachable",
+  "api.monitoring.source_stats_shape",
+  "api.monitoring.source_failures_shape",
+  "api.monitoring.unregistered_type_after_delete",
+]
+covers = ["route:GET /api/monitoring/status"]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.metrics"
+summary = "Prometheus /metrics endpoint consistent with API state: hie_records, hie_source_paused, hie_source_last_received_timestamp_seconds"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.metrics.content_type_and_headers",
+  "api.metrics.records_match_api",
+  "api.metrics.last_received_matches_api",
+  "api.metrics.paused_toggle_matches_api",
+]
+covers = [
+  "route:GET /metrics",
+  "metric:hie_records",
+  "metric:hie_source_paused",
+  "metric:hie_source_last_received_timestamp_seconds",
+]
+
+[[capability]]
+id = "api.routing.errors"
+summary = "Router HTTP error contract: wrong methods on every route return 405 with empty body; unknown paths return 404 with empty body"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.routing.wrong_methods_405_empty",
+  "api.routing.unknown_paths_404_empty",
+]
+
+[[capability]]
+id = "api.store_busy"
+summary = "Store lock contention returns 503 store_busy with Retry-After: 1 and leaves no partial side effects; retrying after release succeeds"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.store_busy.create_503_retry_after",
+  "api.store_busy.check_now_503_retry_after",
+  "api.store_busy.delete_503_retry_after",
+  "api.store_busy.succeeds_after_unlock",
+]
+
+[[capability]]
+id = "cli.run"
+summary = "CLI --help, --version, unknown subcommand refusal, and explicit vs implicit run subcommand"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "cli.help.lists_subcommands",
+  "cli.version.matches_semver",
+  "cli.unknown_subcommand_refused",
+  "cli.run.explicit_serves",
+  "cli.run.implicit_serves_and_delivers",
+]
+covers = ["cli:run"]
+
+[[capability]]
+id = "cli.check"
+summary = "CLI check subcommand: exit codes, summary output, source listing with/without contact, skipped files on no-secrets, and invalid-config/duplicate-id refusals"
+profiles = ["sqlite", "no-secrets"]
+assertions = [
+  "cli.check.valid_exit_0",
+  "cli.check.output_lists_sources_and_contacts",
+  "cli.check.skipped_behavior",
+  "cli.check.missing_config_nonzero",
+  "cli.check.missing_transform_nonzero",
+  "cli.check.duplicate_source_id_nonzero",
+]
+covers = ["cli:check"]
+supersedes = ["tests/check.rs"]
+
+[[capability]]
+id = "cli.config.refusals"
+summary = "Table-driven config refusals: retention, worker, destination probe, delivery keys, misplaced stamp_source, invalid contacts, malformed alerts without leaking URL/secret, manifest and S3 rules"
+profiles = ["sqlite", "no-secrets"]
+assertions = [
+  "cli.config.refusals_all_rejected",
+  "cli.config.alerts_no_canary_leak",
+  "cli.config.valid_alerts_not_printed",
+]
+supersedes = ["tests/check.rs"]
+
+[[capability]]
+id = "cli.retired_runtime"
+summary = "Retired runtime: key in hie.yaml and non-empty (or non-UTF-8) HIE_RUNTIME_URL are refused; unset or blank HIE_RUNTIME_URL is accepted"
+profiles = ["sqlite"]
+assertions = [
+  "cli.retired.yaml_key_refused",
+  "cli.retired.env_url_refused",
+  "cli.retired.env_non_utf8_refused",
+  "cli.retired.env_blank_accepted",
+]
+covers = ["env:HIE_RUNTIME_URL"]
+supersedes = ["tests/check.rs"]
+
+[[capability]]
+id = "cli.env_precedence"
+summary = "Environment variable precedence: HIE_CONFIG vs --config, HIE_DATABASE_URL, HIE_RUNTIME_DIR, HIE_TERMINOLOGY_SERVER/TOKEN, HIE_ALERT_WEBHOOK_URL/SECRET, HIE_INSTANCE_ID, HIE_LOG"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "cli.env.config_vs_flag",
+  "cli.env.database_url_overrides_yaml",
+  "cli.env.runtime_dir_used",
+  "cli.env.terminology_overrides_yaml",
+  "cli.env.webhook_overrides_yaml",
+  "cli.env.instance_id_reflected",
+  "cli.env.log_filter_respected",
+]
+covers = [
+  "env:HIE_CONFIG",
+  "env:HIE_LOG",
+  "env:HIE_RUNTIME_DIR",
+  "env:HIE_INSTANCE_ID",
+]
+
+[[capability]]
+id = "cli.busy_listen"
+summary = "Startup refuses to serve when the configured listen address is already bound"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "cli.busy_listen.exits_nonzero",
+  "cli.busy_listen.reports_bind_error",
+]
+
+[[capability]]
+id = "cli.shipped_examples"
+summary = "Every shipped sources/*.yaml and sources/*.yaml.example passes hie check"
+profiles = ["sqlite", "no-secrets"]
+assertions = [
+  "cli.examples.all_found",
+  "cli.examples.check_exit_0",
+]
+
 # ==== end group: api-cli ====
 
 # ==== group: auth-secrets ====

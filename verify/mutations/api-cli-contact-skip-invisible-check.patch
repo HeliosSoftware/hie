@@ -1,0 +1,23 @@
+# mutation: skip invisible format character check on API source contact writes
+# scenario: api.sources.contact_validation
+# profile: sqlite
+diff --git a/src/config.rs b/src/config.rs
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1073,16 +1073,6 @@ impl FeedConfig {
+     /// What a definition written through the API must meet beyond what a load
+     /// checks: its contact holds no invisible format character.
+     pub fn check_written(&self) -> Result<()> {
+-        if self
+-            .contact
+-            .as_deref()
+-            .is_some_and(|c| c.chars().any(hides_in_contact))
+-        {
+-            bail!(
+-                "source {}: contact must be one line of plain text, without invisible format characters (such as U+200B or U+FEFF)",
+-                self.id
+-            );
+-        }
+         Ok(())
+     }
+ 

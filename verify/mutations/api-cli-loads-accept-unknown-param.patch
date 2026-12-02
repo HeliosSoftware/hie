@@ -1,0 +1,29 @@
+# mutation: ignore unknown query parameters on GET /api/loads
+# scenario: api.loads.global_and_per_source
+# profile: sqlite
+diff --git a/src/api/loads.rs b/src/api/loads.rs
+--- a/src/api/loads.rs
++++ b/src/api/loads.rs
+@@ -36,21 +36,7 @@ const PARAMETERS: [&str; 4] = ["source", "status", "limit", "cursor"];
+ /// misspelt filter (`?state=failed`) would otherwise list every load. The
+ /// sentence is fixed; `field` names the parameter only when it reads as one.
+ fn refuse_unknown(raw: Option<&str>) -> Result<(), ApiError> {
+-    for (key, _) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+-        if PARAMETERS.contains(&key.as_ref()) {
+-            continue;
+-        }
+-        let error =
+-            paging::invalid_query("unknown parameter (use source, status, limit or cursor)");
+-        let named = !key.is_empty()
+-            && key.len() <= 32
+-            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+-        return Err(if named {
+-            error.with("field", key.as_ref())
+-        } else {
+-            error
+-        });
+-    }
++    let _ = raw;
+     Ok(())
+ }
+ 

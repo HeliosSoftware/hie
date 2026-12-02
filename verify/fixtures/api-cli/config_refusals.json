@@ -1,0 +1,235 @@
+[
+  {
+    "name": "retention_too_short",
+    "hie_yaml": "retention:\n  history: 12h\n",
+    "expect_stderr": "retention.history must be from 1d to 3650d"
+  },
+  {
+    "name": "retention_too_long",
+    "hie_yaml": "retention:\n  history: 3651d\n",
+    "expect_stderr": "retention.history must be from 1d to 3650d"
+  },
+  {
+    "name": "retention_bad_duration",
+    "hie_yaml": "retention:\n  history: forever\n",
+    "expect_stderr": "retention.history"
+  },
+  {
+    "name": "retention_unknown_key",
+    "hie_yaml": "retention:\n  extra: 1d\n",
+    "expect_stderr": "extra"
+  },
+  {
+    "name": "worker_memory_zero",
+    "hie_yaml": "worker:\n  memory_mib: 0\n",
+    "expect_stderr": "worker.memory_mib must be at least 1"
+  },
+  {
+    "name": "worker_file_zero",
+    "hie_yaml": "worker:\n  file_mib: 0\n",
+    "expect_stderr": "worker.file_mib must be at least 1"
+  },
+  {
+    "name": "worker_open_files_zero",
+    "hie_yaml": "worker:\n  open_files: 0\n",
+    "expect_stderr": "worker.open_files must be at least 1"
+  },
+  {
+    "name": "worker_request_zero",
+    "hie_yaml": "worker:\n  request_seconds: 0\n",
+    "expect_stderr": "worker.request_seconds must be at least 1"
+  },
+  {
+    "name": "worker_startup_zero",
+    "hie_yaml": "worker:\n  startup_seconds: 0\n",
+    "expect_stderr": "worker.startup_seconds must be at least 1"
+  },
+  {
+    "name": "worker_unknown_key_with_blank_alerts_keeps_key_name",
+    "hie_yaml": "alerts:\n  webhook_url:\nworker:\n  memroy_mib: 5\n",
+    "expect_stderr": "memroy_mib"
+  },
+  {
+    "name": "destination_probe_too_large",
+    "hie_yaml": "destination:\n  probe_seconds: 86401\n",
+    "expect_stderr": "destination.probe_seconds must be at most"
+  },
+  {
+    "name": "destination_unknown_key",
+    "hie_yaml": "destination:\n  extra: 5\n",
+    "expect_stderr": "extra"
+  },
+  {
+    "name": "engine_delivery_unknown_key",
+    "hie_yaml": "delivery:\n  batch_size: 50\n",
+    "expect_stderr": "batch_size"
+  },
+  {
+    "name": "secrets_unknown_key",
+    "hie_yaml": "secrets:\n  inline_key: abc\n",
+    "expect_stderr": "inline_key"
+  },
+  {
+    "name": "misplaced_stamp_source_true",
+    "source_yaml": "id: s1\nname: S1\nsource:\n  type: folder\n  path: inbox\ntransform: transforms/lab_results.py\ndelivery:\n  stamp_source: true\n",
+    "expect_stderr": "delivery.stamp_source is an engine setting"
+  },
+  {
+    "name": "misplaced_stamp_source_null",
+    "source_yaml": "id: s1\nname: S1\nsource:\n  type: folder\n  path: inbox\ntransform: transforms/lab_results.py\ndelivery:\n  stamp_source: null\n",
+    "expect_stderr": "delivery.stamp_source is an engine setting"
+  },
+  {
+    "name": "contact_unquoted_integer",
+    "source_yaml": "id: s1\nname: S1\ncontact: 5550100\nsource:\n  type: folder\n  path: inbox\ntransform: transforms/lab_results.py\n",
+    "expect_stderr": "contact: invalid type"
+  },
+  {
+    "name": "contact_bidi_on_credentialed_s3",
+    "source_yaml": "id: s1\nname: S1\ncontact: \"Lab\\u202EIT\"\nsource:\n  type: s3\n  bucket: b\n  credential: lab\nformat: ndjson\ntransform: transforms/lab_results.py\n",
+    "expect_stderr": "one line of plain text"
+  },
+  {
+    "name": "contact_newline",
+    "source_yaml": "id: s1\nname: S1\ncontact: \"line1\\nline2\"\nsource:\n  type: folder\n  path: inbox\ntransform: transforms/lab_results.py\n",
+    "expect_stderr": "one line of plain text"
+  },
+  {
+    "name": "alerts_scalar_url_no_leak",
+    "hie_yaml": "alerts: https://urlcanary.example.org/hook\n",
+    "expect_stderr": "alerts",
+    "forbid": ["urlcanary"]
+  },
+  {
+    "name": "alerts_ftp_url_no_leak",
+    "hie_yaml": "alerts:\n  webhook_url: ftp://urlcanary.example.org/hook\n",
+    "expect_stderr": "alerts.webhook_url",
+    "forbid": ["urlcanary"]
+  },
+  {
+    "name": "alerts_secret_sequence_no_leak",
+    "hie_yaml": "alerts:\n  webhook_secret: [secretcanary]\n",
+    "expect_stderr": "alerts.webhook_secret",
+    "forbid": ["secretcanary"]
+  },
+  {
+    "name": "alerts_secret_integer_no_leak",
+    "hie_yaml": "alerts:\n  webhook_secret: 987654321\n",
+    "expect_stderr": "alerts.webhook_secret",
+    "forbid": ["987654321"]
+  },
+  {
+    "name": "alerts_secret_blank",
+    "hie_yaml": "alerts:\n  webhook_secret: \"   \"\n",
+    "expect_stderr": "alerts.webhook_secret is blank"
+  },
+  {
+    "name": "alerts_backoff_zero",
+    "hie_yaml": "alerts:\n  webhook_backoff_ms: 0\n",
+    "expect_stderr": "alerts.webhook_backoff_ms must be from 1"
+  },
+  {
+    "name": "alerts_backoff_too_large",
+    "hie_yaml": "alerts:\n  webhook_backoff_ms: 3600001\n",
+    "expect_stderr": "alerts.webhook_backoff_ms must be from 1"
+  },
+  {
+    "name": "alerts_backoff_string",
+    "hie_yaml": "alerts:\n  webhook_backoff_ms: fast\n",
+    "expect_stderr": "alerts.webhook_backoff_ms must be a whole number"
+  },
+  {
+    "name": "alerts_url_as_key_no_leak",
+    "hie_yaml": "alerts:\n  https://urlcanary.example.org/hook: 1\n",
+    "expect_stderr": "alerts: unknown key",
+    "forbid": ["urlcanary"]
+  },
+  {
+    "name": "alerts_yaml_anchor_alias_no_leak",
+    "hie_yaml": "alerts:\n  webhook_secret: &s secretcanary\nworker:\n  memory_mib: *s\n",
+    "expect_stderr": "parsing",
+    "forbid": ["secretcanary"]
+  },
+  {
+    "name": "alerts_escaped_key_alias_no_leak",
+    "hie_yaml": "alerts:\n  \"webhook_\\x73ecret\": &s secretcanary\nworker:\n  memory_mib: *s\n",
+    "expect_stderr": "parsing",
+    "forbid": ["secretcanary"]
+  },
+  {
+    "name": "alerts_env_bad_scheme_no_leak",
+    "env": {
+      "HIE_ALERT_WEBHOOK_URL": "gopher://urlcanary.example.org/hook"
+    },
+    "expect_stderr": "HIE_ALERT_WEBHOOK_URL",
+    "forbid": ["urlcanary"]
+  },
+  {
+    "name": "manifest_with_transform",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\ntransform: transforms/fhir_passthrough.py\n",
+    "expect_stderr": "transform must be absent"
+  },
+  {
+    "name": "manifest_with_expect_every_null",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\nexpect_every: null\n",
+    "expect_stderr": "expect_every must be absent"
+  },
+  {
+    "name": "manifest_wrong_format",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\nformat: csv\n",
+    "expect_stderr": "format must be absent or ndjson"
+  },
+  {
+    "name": "manifest_empty_delivery",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\ndelivery: {}\n",
+    "expect_stderr": "delivery must be absent or exactly"
+  },
+  {
+    "name": "manifest_delivery_rest",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\ndelivery:\n  method: rest\n",
+    "expect_stderr": "delivery.method must be bulk_submit"
+  },
+  {
+    "name": "manifest_delivery_extra_key",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\ndelivery:\n  method: bulk_submit\n  batch_size: 10\n",
+    "expect_stderr": "delivery.batch_size is not accepted"
+  },
+  {
+    "name": "manifest_unknown_source_key",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\n  path: inbox\n",
+    "expect_stderr": "source.path is an unknown member"
+  },
+  {
+    "name": "manifest_poll_seconds_zero",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\n  poll_seconds: 0\n",
+    "expect_stderr": "source.poll_seconds must be a whole number from 1 to 3600"
+  },
+  {
+    "name": "manifest_poll_seconds_too_high",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\n  poll_seconds: 3601\n",
+    "expect_stderr": "source.poll_seconds must be a whole number from 1 to 3600"
+  },
+  {
+    "name": "manifest_bad_oauth_url",
+    "source_yaml": "id: m1\nname: M1\nsource:\n  type: manifest\n  oauth_metadata_url: ftp://idp.example.org/meta\n",
+    "expect_stderr": "source.oauth_metadata_url must be an absolute http or https URL"
+  },
+  {
+    "name": "s3_missing_credential_and_anonymous",
+    "source_yaml": "id: s3-bad\nname: S3 Bad\nsource:\n  type: s3\n  bucket: b\nformat: ndjson\ntransform: transforms/lab_results.py\n",
+    "env": {
+      "AWS_ACCESS_KEY_ID": "AKIDIGNORED"
+    },
+    "expect_stderr": "say how to reach the bucket"
+  },
+  {
+    "name": "s3_both_anonymous_and_credential",
+    "source_yaml": "id: s3-both\nname: S3 Both\nsource:\n  type: s3\n  bucket: b\n  anonymous: true\n  credential: c\nformat: ndjson\ntransform: transforms/lab_results.py\n",
+    "expect_stderr": "anonymous and credential do not go together"
+  },
+  {
+    "name": "s3_anonymous_with_queue",
+    "source_yaml": "id: s3-q\nname: S3 Q\nsource:\n  type: s3\n  bucket: b\n  anonymous: true\n  queue: https://sqs.us-east-1.amazonaws.com/123456789012/q\nformat: ndjson\ntransform: transforms/lab_results.py\n",
+    "expect_stderr": "anonymous and queue do not go together"
+  }
+]
