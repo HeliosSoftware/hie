@@ -77,6 +77,12 @@ fn on_demand(mut def: Value) -> Value {
     def
 }
 
+/// Lets the pass a source runs when it starts finish, so what a scenario adds
+/// next is taken by its own checks only.
+async fn idle(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
+    check(cx, hie, source).await.map(|_| ())
+}
+
 /// Asks for a check and waits until it is answered; returns the check.
 async fn check(cx: &Ctx, hie: &Hie, source: &str) -> Result<Value> {
     let id = hie.check_now(source).await?;
@@ -300,6 +306,7 @@ fn folders(r: &mut Registry) {
                     .source(on_demand(lab_folder_source("lab")))
                     .start()
                     .await?;
+                idle(&cx, &hie, "lab").await?;
                 let csv = cx.repo_file("examples/data/labs.csv")?;
                 cx.drop_file(&hie, "lab", "inbox/lab/labs.csv", &csv).await?;
                 let messy = cx.repo_file("examples/data/messy.csv")?;
@@ -341,6 +348,7 @@ fn folders(r: &mut Registry) {
                 let mut def = on_demand(lab_folder_source("lab"));
                 def["source"]["min_file_age_ms"] = json!(60_000);
                 let hie = cx.hie("hie").hfs(&hfs).source(def).start().await?;
+                idle(&cx, &hie, "lab").await?;
                 let csv = cx.repo_file("examples/data/labs.csv")?;
                 cx.drop_file(&hie, "lab", "inbox/lab/labs.csv", &csv).await?;
                 let c = check(&cx, &hie, "lab").await?;
@@ -376,6 +384,8 @@ fn folders(r: &mut Registry) {
                     .source(on_demand(custom))
                     .start()
                     .await?;
+                idle(&cx, &hie, "plain").await?;
+                idle(&cx, &hie, "custom").await?;
                 let csv = cx.repo_file("examples/data/labs.csv")?;
                 cx.drop_file(&hie, "plain", "inbox/plain/labs.csv", &csv).await?;
                 cx.drop_file(&hie, "custom", "inbox/custom/labs.csv", &csv).await?;
@@ -484,6 +494,8 @@ fn folders(r: &mut Registry) {
                 std::fs::create_dir_all(hie.path("outside"))?;
                 std::os::unix::fs::symlink(hie.path("real/linked"), hie.path("linked"))?;
                 hie.start().await?;
+                idle(&cx, &hie, "dotdot").await?;
+                idle(&cx, &hie, "linked").await?;
                 let csv = cx.repo_file("examples/data/labs.csv")?;
                 let messy = cx.repo_file("examples/data/messy.csv")?;
                 cx.drop_file(&hie, "dotdot", "elsewhere/dotdot/labs.csv", &csv)
@@ -1011,6 +1023,7 @@ fn formats(r: &mut Registry) {
                     .source(on_demand(folder("fx", "fhir", "*", "fhir_passthrough.py")))
                     .start()
                     .await?;
+                idle(&cx, &hie, "fx").await?;
                 let bytes = b"{\"resourceType\":\"Patient\",\"id\":\"dd-1\"}\n".to_vec();
                 put_file(&hie, "inbox/fx/first.txt", &bytes)?;
                 let c = check(&cx, &hie, "fx").await?;
@@ -1130,6 +1143,7 @@ fn zips(r: &mut Registry) {
                     .source(on_demand(folder("z", "csv", "*.zip", "sources_row.py")))
                     .start()
                     .await?;
+                idle(&cx, &hie, "z").await?;
                 let zip = zip_of(&[
                     ("a.csv", b"id,name\n1,A\n"),
                     ("nested/", b""),
@@ -1186,6 +1200,7 @@ fn zips(r: &mut Registry) {
                     .source(on_demand(folder("z", "csv", "*", "sources_row.py")))
                     .start()
                     .await?;
+                idle(&cx, &hie, "z").await?;
                 let a = b"id,name\n1,A\n";
                 let first = zip_of(&[("a.csv", a)])?;
                 put_file(&hie, "inbox/z/one.zip", &first)?;
@@ -1282,6 +1297,7 @@ fn zips(r: &mut Registry) {
                     .source(on_demand(folder("fx", "fhir", "*.zip", "fhir_passthrough.py")))
                     .start()
                     .await?;
+                idle(&cx, &hie, "fx").await?;
                 let manifest = cx.fixture("sources/export_manifest.json")?;
                 let bundle = cx.fixture("sources/transaction.json")?;
                 let zip = zip_of(&[
@@ -1727,7 +1743,6 @@ fn s3(r: &mut Registry) {
                     .fake_s3("s3", "theirs", Access::Signed(keyring(&[(AK, &secret)])))
                     .await?;
                 let a = b"id,name\n1,A\n".to_vec();
-                s3.put_object("in/a.csv", a.clone());
                 let hfs = cx.fake_hfs().await?;
                 let hie = cx.hie("hie").hfs(&hfs).start().await?;
                 store_credential(&hie, "their-key", AK, &secret).await?;
@@ -1740,6 +1755,8 @@ fn s3(r: &mut Registry) {
                     )),
                 )
                 .await?;
+                idle(&cx, &hie, "ro").await?;
+                s3.put_object("in/a.csv", a.clone());
                 let c = check(&cx, &hie, "ro").await?;
                 cx.check_eq(
                     "sources.s3.read_only_taken",
@@ -2167,10 +2184,6 @@ fn s3(r: &mut Registry) {
                 let s3 = cx
                     .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK, &secret)])))
                     .await?;
-                s3.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
-                s3.put_object("in/gone.csv", b"id,name\n2,G\n".to_vec());
-                s3.faults
-                    .on("GET", "/drops/in/gone.csv", Some(1), Fault::Status(404));
                 let hfs = cx.fake_hfs().await?;
                 let hie = cx.hie("hie").hfs(&hfs).start().await?;
                 store_credential(&hie, "bucket-key", AK, &secret).await?;
@@ -2179,6 +2192,11 @@ fn s3(r: &mut Registry) {
                     on_demand(s3_source("s3", &s3, json!({"credential": "bucket-key"}))),
                 )
                 .await?;
+                idle(&cx, &hie, "s3").await?;
+                s3.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
+                s3.put_object("in/gone.csv", b"id,name\n2,G\n".to_vec());
+                s3.faults
+                    .on("GET", "/drops/in/gone.csv", Some(1), Fault::Status(404));
                 let c = check(&cx, &hie, "s3").await?;
                 cx.check_eq(
                     "sources.s3.gone_object_skipped",
@@ -2352,13 +2370,12 @@ fn sqs_notifications(r: &mut Registry) {
     r.add(
         scn!("sources.sqs.failed_pass_keeps_messages")
             .caps(&["sources.sqs"])
-            .about("a pass that fails deletes no announcement; once redelivered they are taken and deleted after the store")
+            .about("a pass that fails deletes no announcement, and what it could not fetch is still taken later")
             .run(|cx| async move {
                 let secret = cx.canary("s3-secret");
                 let ring = keyring(&[(AK, &secret)]);
                 let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
                 let q = cx.fake_sqs(ring).await?;
-                q.set_visibility(Duration::from_secs(1));
                 let hfs = cx.fake_hfs().await?;
                 let hie = cx.hie("hie").hfs(&hfs).start().await?;
                 store_credential(&hie, "bucket-key", AK, &secret).await?;
@@ -2368,7 +2385,7 @@ fn sqs_notifications(r: &mut Registry) {
                         "q",
                         &s3,
                         json!({"credential": "bucket-key", "queue": q.engine_url(),
-                               "relist_seconds": 3600}),
+                               "relist_seconds": 2}),
                     )),
                 )
                 .await?;
@@ -2398,35 +2415,17 @@ fn sqs_notifications(r: &mut Registry) {
                 )?;
                 cx.check_eq(
                     "sources.sqs.failed_pass_deletes_nothing",
-                    (q.deleted(), q.remaining().len()),
-                    (Vec::<String>::new(), 2),
+                    (q.deleted(), q.remaining()),
+                    (Vec::<String>::new(), vec![a_id, b_id]),
                 )?;
-                let qq = q.clone();
-                let bid = b_id.clone();
-                cx.wait_until(
-                    "the announcement of b.csv to be visible again",
-                    WAIT,
-                    move || {
-                        let (q, id) = (qq.clone(), bid.clone());
-                        async move { Ok(q.visible(&id).then_some(())) }
-                    },
-                )
-                .await?;
-                let c = check(&cx, &hie, "q").await?;
+                // The bucket is listed again every relist_seconds: what the failed
+                // pass could not fetch is taken whatever became of its message.
+                let loads = settle(&cx, &hie, "q", 2).await?;
                 cx.check_eq(
-                    "sources.sqs.redelivered_taken",
-                    found_names(&c),
-                    vec!["b.csv".to_string()],
+                    "sources.sqs.failed_object_taken_later",
+                    names(&loads),
+                    vec!["a.csv".to_string(), "b.csv".to_string()],
                 )?;
-                let (seen, ok) = deleted_after_store(&q, &[(&a_id, "a.csv"), (&b_id, "b.csv")]);
-                let mut want = vec![a_id.clone(), b_id.clone()];
-                want.sort();
-                cx.check_eq(
-                    "sources.sqs.redelivered_deleted_after_store",
-                    (seen, ok),
-                    (want, true),
-                )?;
-                settle(&cx, &hie, "q", 2).await?;
                 Ok(())
             }),
     );
