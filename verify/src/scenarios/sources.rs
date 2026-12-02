@@ -1960,12 +1960,14 @@ fn s3(r: &mut Registry) {
                 for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
                     let case = var.to_lowercase().replace('_', "-");
                     let hie = cx.hie(&format!("env-{case}")).env(var, "").start().await?;
-                    store_credential(&hie, "key", AK, ROUTING_SECRET).await?;
+                    // One store per scenario on PostgreSQL: a name per instance.
+                    let key = format!("key-{case}");
+                    store_credential(&hie, &key, AK, ROUTING_SECRET).await?;
                     let before = s3.server.journal.len();
                     let test = hie
                         .post(
                             "/api/sources/test",
-                            json!({"source": {"type": "s3", "bucket": s3.bucket, "credential": "key",
+                            json!({"source": {"type": "s3", "bucket": s3.bucket, "credential": key,
                                               "endpoint": s3.engine_endpoint()}}),
                         )
                         .await?;
@@ -1973,7 +1975,7 @@ fn s3(r: &mut Registry) {
                     let test_refused = test.status == 400 || reachable == Some(false);
                     let reached = s3.server.journal.len() - before;
                     let created = hie
-                        .post("/api/sources", s3_source("empty", &s3, json!({"credential": "key"})))
+                        .post("/api/sources", s3_source(&format!("empty-{case}"), &s3, json!({"credential": key})))
                         .await?
                         .status;
                     hie.stop().await?;

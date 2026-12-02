@@ -25,6 +25,51 @@ review_date = "2027-03-01"
 summary = "When resources share one lastUpdated across a max_pages cut, the cursor moves to that instant and the next search asks gt it, so the resources past the cut never arrive."
 engine_refs = ["src/source.rs:1154-1233"]
 
+[[expected_failure]]
+id = "empty-aws-routing-value"
+scenario = "sources.s3.empty_routing_value_refused"
+assertion = "sources.s3.empty_routing_value_refused"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "An empty AWS_REGION or AWS_DEFAULT_REGION counts as unset, so the S3 source is created and listed instead of refused as the source documentation says"
+engine_refs = ["src/source.rs:244-262", "src/source.rs:395-410"]
+
+[[expected_failure]]
+id = "sqs-failed-pass-receipts"
+scenario = "sources.sqs.failed_receipts_not_reused"
+assertion = "sources.sqs.failed_pass_message_kept"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "The receipts of a failed pass are kept and deleted by the next pass that succeeds, so a message whose object was never stored is acknowledged and the object waits for the next full relist instead of being delivered again"
+engine_refs = ["src/source.rs:694-735", "src/pipeline.rs:610-615"]
+
+[[expected_failure]]
+id = "fhir-source-401-refresh"
+scenario = "sources.fhir_server.refresh_on_401"
+assertion = "sources.fhir_server.refreshed_on_401"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "A FHIR-server source answered 401 keeps its cached token: the pull fails until the token expires instead of fetching a new one once, as HFS delivery does"
+engine_refs = ["src/source.rs:1124-1152", "src/credentials.rs:137"]
+
+[[expected_failure]]
+id = "fhir-source-error-body-echo"
+scenario = "sources.fhir_server.echoed_secrets_withheld"
+assertion = "sources.fhir_server.echo_not_in_log_or_test"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "Error bodies of a FHIR server and of its token endpoint are copied into errors unredacted, so a server that repeats the bearer token or client secret puts it in the engine log and the source test answer"
+engine_refs = ["src/source.rs:1141-1147", "src/credentials.rs:166-171", "src/manager.rs:1062-1069"]
+
+[[expected_failure]]
+id = "mllp-test-own-port"
+scenario = "sources.mllp.test_own_running_source"
+assertion = "sources.test.mllp_own_port_not_retried"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "Testing the definition of a running MLLP source builds a fresh source that tries to bind the port the source already holds, and reports it unreachable instead of checking the port only when the source is not listening"
+engine_refs = ["src/manager.rs:1015-1060", "src/source.rs:965-971"]
+
 # ==== end group: sources ====
 
 # ==== group: delivery ====

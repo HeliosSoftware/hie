@@ -197,6 +197,11 @@ same change. `self-check` validates the file.
 | `token-error-body-echo-start` | `auth.hfs_identity.echoed_secret_at_start` |
 | `token-error-body-echo-running` | `auth.hfs_identity.echoed_secret` |
 | `invalid-query-echo` | `events.walk.unknown_kind_not_echoed` |
+| `empty-aws-routing-value` | `sources.s3.empty_routing_value_refused` |
+| `sqs-failed-pass-receipts` | `sources.sqs.failed_receipts_not_reused` |
+| `fhir-source-401-refresh` | `sources.fhir_server.refresh_on_401` |
+| `fhir-source-error-body-echo` | `sources.fhir_server.echoed_secrets_withheld` |
+| `mllp-test-own-port` | `sources.mllp.test_own_running_source` |
 
 ## Mutations
 
@@ -235,4 +240,26 @@ cryptographic tests stay.
 
 ## Historical replay
 
-REPLAY_RESULTS
+The full tier (SQLite and PostgreSQL, 486 runs) was replayed against the
+binaries of two earlier releases, built by `diff`'s baseline cache:
+
+| Release | Passed | Failed | Expected failures | Setup errors |
+|---|---|---|---|---|
+| v0.2.0 (`6b914ee`) | 75 | 355 | 12 | 44 |
+| v0.3.0 (`3a58bfe`) | 395 | 31 | 16 | 44 |
+
+- **v0.3.0.** Every failure is a later change of contract: `manifest` sources,
+  the `fhir` format, transform code hashes, the `/manifests` routes and their
+  scopes, and new definition checks. The setup errors are definitions using
+  those features, refused at start. The nine expected failures recorded when
+  the replay ran all failed at their named assertions on v0.3.0 too; v0.2.0
+  shows seven of them (it has no FHIR-server source and no events API).
+- **v0.2.0.** The release predates the check-now API, the events log and most
+  of today's alerting and delivery contract, so most scenarios time out
+  waiting on a route it does not have; the input-accounting oracle also flags
+  inputs that never became loads. Its passes are the secret store, the
+  bearer-token checks and the CLI basics.
+
+So the scenarios pin the current contract rather than any older one: `diff`
+against a recent base is the tool for refactors, and the replay shows that
+the known bugs are long-standing, not regressions.
