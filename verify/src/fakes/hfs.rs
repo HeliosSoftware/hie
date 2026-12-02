@@ -117,11 +117,11 @@ impl FakeHfs {
                         "fhirVersion": "4.0.1", "format": ["json"]}),
             ),
             ("POST", "") => self.batch(req),
-            ("POST", p) if p.ends_with("$bulk-submit") || p.ends_with("$bulk-submit-status") => {
+            ("POST", p) if p.ends_with("/$bulk-submit") || p.ends_with("/$bulk-submit-status") => {
                 super::hfs_bulk::handle_bulk_base(self, req).await
             }
-            ("GET", p) if p.contains("$bulk-submit-status") => {
-                super::hfs_bulk::handle_bulk_base(self, req).await
+            ("GET", p) if p.starts_with("/status/") || p.starts_with("/receipts/") => {
+                super::hfs_bulk::handle_bulk_origin(self, "base", req).await
             }
             ("GET", p) => self.read(p),
             _ => Reply::outcome(404, "not-found", "unknown route"),

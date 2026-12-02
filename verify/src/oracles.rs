@@ -486,8 +486,22 @@ fn event_integrity(o: &InstObs, v: &mut Vec<Violation>, lifecycle: bool) {
             }
             check_text(&o.name, id, "reason", r, v);
         }
-        let detail = e["detail"].to_string();
-        check_text(&o.name, id, "detail", &detail, v);
+        // A manifest load is named by its manifest URL with the path kept and
+        // the query, fragment and user information cut (docs/api.md,
+        // Manifests): `detail.name` of a load event may name a path, never
+        // more.
+        let mut detail = e["detail"].clone();
+        if matches!(
+            e["kind"].as_str(),
+            Some("load.received" | "load.duplicate" | "load.unreadable")
+        ) && let Some(name) = detail
+            .as_object_mut()
+            .and_then(|d| d.remove("name"))
+            .and_then(|n| n.as_str().map(str::to_string))
+        {
+            check_load_name(&o.name, id, &name, v);
+        }
+        check_text(&o.name, id, "detail", &detail.to_string(), v);
     }
     let mut last_c = 0i64;
     for c in &o.event_cursors {
@@ -570,6 +584,23 @@ fn check_text(inst: &str, id: i64, field: &str, text: &str, v: &mut Vec<Violatio
             format!(
                 "{inst}: event {id} {field} carries a submission token: {}",
                 clip(text)
+            ),
+        ));
+    }
+}
+
+/// A load's name in an event: a file name, or a manifest URL with its path
+/// but no query (`?…` stands for one), fragment, user information or token.
+fn check_load_name(inst: &str, id: i64, name: &str, v: &mut Vec<Violation>) {
+    static USERINFO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"https?://[^/\s'\x22<>]*@").unwrap());
+    let query = name.find('?').is_some_and(|i| &name[i..] != "?…");
+    if query || name.contains('#') || USERINFO.is_match(name) || BULK_TOKEN.is_match(name) {
+        v.push(Violation::new(
+            "event_log",
+            format!(
+                "{inst}: event {id} detail.name keeps more of a URL than its path: {}",
+                clip(name)
             ),
         ));
     }
