@@ -1478,8 +1478,12 @@ pub fn register(r: &mut Registry) {
                     tokio::spawn(async move {
                         let _ = conn.await;
                     });
+                    // Every table the engine made, without naming any: the
+                    // store's layout is not part of its contract.
                     client
-                        .simple_query("BEGIN; LOCK TABLE source_births, checks IN ACCESS EXCLUSIVE MODE;")
+                        .simple_query(
+                            "BEGIN; DO $$ DECLARE t text; BEGIN                              FOR t IN SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname = current_schema() LOOP                              EXECUTE 'LOCK TABLE ' || t || ' IN ACCESS EXCLUSIVE MODE'; END LOOP; END $$;",
+                        )
                         .await?;
                     LockGuard::Postgres { client }
                 } else {
