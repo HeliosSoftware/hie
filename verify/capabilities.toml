@@ -730,6 +730,249 @@ assertions = [
 # env:HIE_FHIR_{TOKEN_URL,CLIENT_ID,CLIENT_SECRET,SCOPE}, env:HIE_SECRET_KEY{,_FILE},
 # alert_kind:{credential,definition}, route:{GET,POST /api/secrets; GET,PUT,DELETE /api/secrets/{id}}.
 
+[[capability]]
+id = "auth.off"
+summary = "auth off (HIE_AUTH_ENABLED not true/1) logs a warning and leaves /api open; other values do not switch it on"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["auth.off.warning", "auth.off.api_open", "auth.off.only_true_enables"]
+covers = ["env:HIE_AUTH_ENABLED"]
+
+[[capability]]
+id = "auth.bearer.required"
+summary = "with auth on, every /api route answers 401 + WWW-Authenticate: Bearer without a bearer token; /health and /metrics stay open"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.bearer.on_logged", "auth.bearer.routes_found", "auth.bearer.missing_401", "auth.bearer.not_a_bearer_401", "auth.bearer.probes_open", "auth.bearer.valid_token_200"]
+covers = ["env:HIE_AUTH_ENABLED", "env:HIE_AUTH_JWKS_URL", "env:HIE_AUTH_ISSUER"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.scope.matrix"
+summary = "every /api route x every scope: read for reads, transforms for PUT /api/transforms/*, manage for the rest and all of /api/secrets; hie/* grants all; refusals are 403 with required"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.scope.refused_403_required", "auth.scope.granted_passes"]
+covers = ["scope:hie/read", "scope:hie/manage", "scope:hie/transforms", "scope:hie/*"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.scope.no_side_effects"
+summary = "a 403 changes nothing: sources, transforms, alert rules, credentials and files are the same after every refusal"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.scope.setup_secret", "auth.scope.refusals_change_nothing"]
+covers = []
+
+[[capability]]
+id = "auth.scope.claims"
+summary = "scopes come from scope, scp (string or array) and roles, merged; values that are not strings are ignored"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.scope.claims_read", "auth.scope.non_strings_ignored"]
+covers = []
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.token.checks"
+summary = "issuer, audience (only when HIE_AUTH_AUDIENCE is set), expiry, not-before, kid and signature are checked; any failure is 401"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.token.valid_accepted", "auth.token.invalid_401", "auth.token.audience_optional"]
+covers = ["env:HIE_AUTH_ISSUER", "env:HIE_AUTH_AUDIENCE"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.token.algorithms"
+summary = "RS256/RS384/ES256/ES384 by default; HIE_AUTH_ALGORITHMS narrows the list"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.token.default_algorithms", "auth.token.algorithms_narrowed"]
+covers = ["env:HIE_AUTH_ALGORITHMS"]
+
+[[capability]]
+id = "auth.jwks.rotation"
+summary = "the JWKS is fetched at start and again for an unknown kid; a rotated-in key works, a retired one is refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.jwks.fetched_at_start", "auth.jwks.old_key_works", "auth.jwks.new_key_after_refresh", "auth.jwks.refetched_on_unknown_kid", "auth.jwks.unknown_kid_401", "auth.jwks.retired_key_401", "auth.jwks.next_key_still_works"]
+covers = ["env:HIE_AUTH_JWKS_URL"]
+
+[[capability]]
+id = "auth.jwks.min_refresh"
+summary = "unknown kids do not refetch the JWKS more often than HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.jwks.rate_limited_401", "auth.jwks.no_refetch_within_interval", "auth.jwks.cached_key_still_works"]
+covers = ["env:HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL"]
+
+[[capability]]
+id = "auth.jwks.refresh"
+summary = "the JWKS is refreshed in the background before its max-age runs out"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.jwks.background_refresh", "auth.jwks.rotated_in_background"]
+covers = []
+
+[[capability]]
+id = "auth.startup"
+summary = "auth on with a missing JWKS URL or issuer, an empty algorithm list or an unreachable JWKS refuses the start"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.startup.refused"]
+covers = ["env:HIE_AUTH_JWKS_URL", "env:HIE_AUTH_ISSUER", "env:HIE_AUTH_ALGORITHMS"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.pause.subject"
+summary = "a pause records the token's subject unless the body names who paused"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.pause.subject_recorded", "auth.pause.body_wins", "auth.pause.resume_needs_token"]
+covers = []
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.settings"
+summary = "HIE_FHIR_TOKEN_URL/CLIENT_ID/CLIENT_SECRET set in part (or blank) refuse the start, naming what is missing"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.partial_refused"]
+covers = ["env:HIE_FHIR_TOKEN_URL", "env:HIE_FHIR_CLIENT_ID", "env:HIE_FHIR_CLIENT_SECRET"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.startup"
+summary = "the engine fetches a token at start and refuses to start when it is refused or unreachable; without the settings it calls HFS anonymously and says so"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.wrong_secret_refused", "auth.hfs_identity.unreachable_refused", "auth.hfs_identity.anonymous_warned", "auth.hfs_identity.anonymous_no_authorization"]
+covers = ["env:HIE_FHIR_TOKEN_URL", "env:HIE_FHIR_CLIENT_ID", "env:HIE_FHIR_CLIENT_SECRET"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.caching"
+summary = "one client-credentials token (with HIE_FHIR_SCOPE) is reused while it has more than a minute left"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.token_form", "auth.hfs_identity.one_token", "auth.hfs_identity.token_reused"]
+covers = ["env:HIE_FHIR_SCOPE"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.renewal"
+summary = "a token close to expiry is renewed before use; without HIE_FHIR_SCOPE no scope is asked for"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.renewed_before_expiry", "auth.hfs_identity.no_scope_when_unset"]
+covers = ["env:HIE_FHIR_SCOPE"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.discard"
+summary = "HFS answering 401 or 403 discards the cached token; the retry uses a fresh one and nothing is lost"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.refused_token_discarded", "auth.hfs_identity.fresh_token_used", "auth.hfs_identity.all_delivered"]
+covers = []
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.outage"
+summary = "a token endpoint outage holds the data, retries and alerts; when it is back the data goes out with issued tokens and the alert clears"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.outage_alert", "auth.hfs_identity.outage_retried", "auth.hfs_identity.nothing_without_token", "auth.hfs_identity.data_waits", "auth.hfs_identity.delivered_after_outage", "auth.hfs_identity.outage_cleared", "auth.hfs_identity.batches_carry_issued_tokens"]
+covers = []
+
+[[capability]]
+id = "auth.hfs_identity.echo"
+summary = "a token endpoint whose error body repeats the client secret: the secret reaches no log, answer or store, at start or while running"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.echo_refused_start", "auth.hfs_identity.echo_not_in_refusal", "auth.hfs_identity.echo_not_logged"]
+covers = []
+
+[[capability]]
+id = "secrets.crud"
+summary = "credentials are created (201), listed by name, read, replaced (a new revision) and deleted (204); answers carry metadata and a hint, never the value"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.crud.created_201", "secrets.crud.no_value", "secrets.crud.id_shape", "secrets.crud.meta", "secrets.crud.listed_by_name", "secrets.crud.get_equals_created", "secrets.crud.replace_new_revision", "secrets.crud.short_hint", "secrets.crud.unknown_404", "secrets.crud.deleted_204", "secrets.crud.gone_404"]
+covers = ["route:GET /api/secrets", "route:POST /api/secrets", "route:GET /api/secrets/{id}", "route:PUT /api/secrets/{id}", "route:DELETE /api/secrets/{id}"]
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.bodies"
+summary = "strict bodies: unknown members, missing or ill-typed fields and broken value rules are 400 invalid_body with fixed sentences that never repeat the input"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.bodies.refused_400", "secrets.bodies.nothing_stored", "secrets.bodies.replace_refused_400", "secrets.bodies.replace_left_revision"]
+covers = ["route:POST /api/secrets", "route:PUT /api/secrets/{id}"]
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.names"
+summary = "names are 1-64 characters, unique, trimmed, without control characters or the sec_ prefix; a credential reference is an id when it starts with sec_"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.names.accepted", "secrets.names.refused", "secrets.names.reference_by_name", "secrets.names.unknown_id_refused"]
+covers = []
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.used_by"
+summary = "used_by lists the sources naming a credential, across instances on one store; deleting it is 409 secret_in_use until they let go; a missing credential refuses a definition"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.used_by.missing_refused", "secrets.used_by.listed", "secrets.used_by.delete_409", "secrets.used_by.shared_store_lists", "secrets.used_by.other_instance_409", "secrets.used_by.released_on_replace", "secrets.used_by.deletable_after_release"]
+covers = ["route:DELETE /api/secrets/{id}"]
+supersedes = ["tests/secret_refs.rs", "tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.revision"
+summary = "a replaced credential is used from the source's next pass, or at once with check-now"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.revision.first_used", "secrets.revision.new_used_from_next_pass", "secrets.revision.check_now_uses_new"]
+covers = []
+
+[[capability]]
+id = "secrets.key.sources"
+summary = "the key comes from HIE_SECRET_KEY (any base64 spelling) or a key file (HIE_SECRET_KEY_FILE, secrets.key_file); /health shows its one-way id"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.key.health_key_id", "secrets.key.same_key_any_spelling", "secrets.key.file_key_id", "secrets.key.credentials_survive_restart"]
+covers = ["env:HIE_SECRET_KEY", "env:HIE_SECRET_KEY_FILE"]
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.key.auto"
+summary = "a SQLite file store with no key gets data/hie-secrets.key (0600) at the first start and uses it again"
+profiles = ["sqlite"]
+assertions = ["secrets.key.auto_mode_0600", "secrets.key.auto_is_a_key_line", "secrets.key.auto_key_id", "secrets.key.auto_reused", "secrets.key.auto_unchanged"]
+covers = []
+
+[[capability]]
+id = "secrets.key.refusals"
+summary = "a key set in more than one place, or an automatic key file that is a link or readable by others, refuses the start without the key"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.key.ambiguous_refused"]
+covers = ["env:HIE_SECRET_KEY", "env:HIE_SECRET_KEY_FILE"]
+
+[[capability]]
+id = "secrets.sealing"
+summary = "a sealed store refuses another, no, a malformed or an unreadable key, naming both key ids and never the key; the right key opens it"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.sealing.refused_with_ids", "secrets.sealing.key_not_logged", "secrets.sealing.another_key_sentence", "secrets.sealing.right_key_opens"]
+covers = ["env:HIE_SECRET_KEY"]
+
+[[capability]]
+id = "secrets.degraded"
+summary = "an unsealed store without a usable key starts degraded: 503 secrets_unavailable and a credential alert, cleared once the key and credential exist"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.degraded.health", "secrets.degraded.answers_503", "secrets.degraded.credential_alert", "secrets.degraded.recovered", "secrets.degraded.alert_cleared", "secrets.degraded.credential_used_after_fix"]
+covers = ["alert_kind:credential"]
+
+[[capability]]
+id = "secrets.no_backend.api"
+summary = "a build without a secret backend: /health backend none, credential routes 503, credential definitions refused, key variables ignored with a warning"
+profiles = ["no-secrets"]
+assertions = ["secrets.no_backend.health", "secrets.no_backend.routes_503", "secrets.no_backend.definition_refused", "secrets.no_backend.test_503", "secrets.no_backend.anonymous_allowed"]
+covers = []
+supersedes = ["tests/no_backend_startup.rs"]
+
+[[capability]]
+id = "secrets.no_backend.skipped"
+summary = "a build without a secret backend skips credential files: hie check lists them, each instance raises a definition alert, cleared on a clean start"
+profiles = ["no-secrets"]
+assertions = ["secrets.no_backend.check_lists_skipped", "secrets.no_backend.others_start", "secrets.no_backend.definition_alert", "secrets.no_backend.one_alert_per_instance", "secrets.no_backend.cleared_on_clean_start", "secrets.no_backend.one_alert_each", "secrets.no_backend.only_own_cleared"]
+covers = ["alert_kind:definition"]
+supersedes = ["tests/no_backend_startup.rs"]
+
+[[capability]]
+id = "secrets.canary"
+summary = "at trace, a credential's value and the store key reach no answer, log, source file or store byte"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.canary.log_at_trace", "secrets.canary.revision_logged", "secrets.canary.key_not_logged", "secrets.canary.swept"]
+covers = []
+supersedes = ["tests/secrets_canary.rs"]
+
 # ==== end group: auth-secrets ====
 
 # ==== group: runtime ====
