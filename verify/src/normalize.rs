@@ -13,6 +13,10 @@ use serde_json::Value;
 static TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?").unwrap()
 });
+/// Compact stamps the engine puts in names it generates: `20261202T223409Z`
+/// (database and FHIR-server drops) and `20261202223409.334` (MLLP spool files).
+static COMPACT_TS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d{8}T\d{6}Z\b|\b\d{14}\.\d{3}\b").unwrap());
 static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d{4}-\d{2}-\d{2}\b").unwrap());
 static UUID: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap()
@@ -103,6 +107,7 @@ impl Normalizer {
             })
             .into_owned();
         out = TS.replace_all(&out, "<TS>").into_owned();
+        out = COMPACT_TS.replace_all(&out, "<TS>").into_owned();
         if !self.keep_dates {
             out = DATE.replace_all(&out, "<DATE>").into_owned();
         }
@@ -175,5 +180,18 @@ mod tests {
         let mut m = Normalizer::default();
         m.port(41234, "hfs");
         assert_eq!(m.normalize(&once), once);
+    }
+
+    #[test]
+    fn compact_stamps_in_generated_names() {
+        let mut n = Normalizer::default();
+        assert_eq!(
+            n.normalize_str("labdb-20261202T224021Z.ndjson"),
+            "labdb-<TS>.ndjson"
+        );
+        assert_eq!(
+            n.normalize_str("20261202224021.238-0000-HV0001.hl7"),
+            "<TS>-0000-HV0001.hl7"
+        );
     }
 }

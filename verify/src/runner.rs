@@ -248,12 +248,7 @@ pub async fn run_one(
         if failures.is_empty() {
             cx.transcript(
                 "event_log",
-                Value::Array(
-                    obs.iter()
-                        .flat_map(|o| o.events.clone())
-                        .map(strip_event)
-                        .collect(),
-                ),
+                event_transcript(obs.iter().flat_map(|o| o.events.clone()).collect()),
             );
         }
     } else {
@@ -315,11 +310,57 @@ fn strip_event(mut e: Value) -> Value {
     if let Some(o) = e.as_object_mut() {
         o.remove("at");
         o.remove("id");
+        if let Some(Value::String(r)) = o.get_mut("reason") {
+            *r = without_traceback(r);
+        }
         if let Some(d) = o.get_mut("detail").and_then(Value::as_object_mut) {
             d.remove("next_attempt_at");
         }
     }
     e
+}
+
+/// A reason with its Python traceback replaced: the traceback names paths
+/// and library lines of the host, and the engine cuts the whole text at a
+/// fixed length, so only the sentence before it is comparable.
+fn without_traceback(r: &str) -> String {
+    match r.find("\nTraceback (most recent call last):") {
+        Some(i) => format!("{}\n<TRACEBACK>", &r[..i]),
+        None => r.to_string(),
+    }
+}
+
+/// The events of a scenario as a transcript that does not depend on how
+/// independent sources and loads interleave: grouped by source and load
+/// (each load's own order kept), and load and record ids renumbered by first
+/// appearance.
+fn event_transcript(events: Vec<Value>) -> Value {
+    let mut events: Vec<Value> = events.into_iter().map(strip_event).collect();
+    // Stable: each load's own events keep their order.
+    events.sort_by(|a, b| {
+        let key = |e: &Value| {
+            (
+                e["source_id"].as_str().unwrap_or("").to_string(),
+                e["load_id"].as_i64().unwrap_or(-1),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    let mut ids: std::collections::BTreeMap<(&'static str, i64), i64> = Default::default();
+    let mut next: std::collections::BTreeMap<&'static str, i64> = Default::default();
+    for e in &mut events {
+        for field in ["load_id", "record_id"] {
+            if let Some(n) = e.get(field).and_then(Value::as_i64) {
+                let id = *ids.entry((field, n)).or_insert_with(|| {
+                    let c = next.entry(field).or_insert(0);
+                    *c += 1;
+                    *c
+                });
+                e[field] = Value::from(id);
+            }
+        }
+    }
+    Value::Array(events)
 }
 
 fn write_artifacts(cx: &Ctx, result: &ScenarioResult) {
@@ -438,4 +479,29 @@ pub fn budget_note(tier: crate::registry::Tier, took: Duration) -> Option<String
             )
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn event_transcript_ignores_source_interleaving() {
+        let a = json!({"source_id": "a", "load_id": 7, "kind": "load.received"});
+        let b = json!({"source_id": "b", "load_id": 3, "kind": "load.received"});
+        let one = event_transcript(vec![a.clone(), b.clone()]);
+        let mut a2 = a.clone();
+        a2["load_id"] = json!(4);
+        let mut b2 = b.clone();
+        b2["load_id"] = json!(9);
+        let two = event_transcript(vec![b2, a2]);
+        assert_eq!(one, two);
+    }
+
+    #[test]
+    fn tracebacks_are_cut() {
+        let r = "boom\nTraceback (most recent call last):\n  File \"/x/y.py\"";
+        assert_eq!(without_traceback(r), "boom\n<TRACEBACK>");
+    }
 }

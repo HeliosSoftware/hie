@@ -56,8 +56,55 @@ fn walk(path: &str, e: &Value, a: &Value, out: &mut Vec<String>) {
             }
         }
         _ if e == a => {}
+        (Value::String(es), Value::String(as_)) => {
+            let (x, y) = around_first_difference(es, as_);
+            out.push(format!("{path}: expected {x}, got {y}"))
+        }
         _ => out.push(format!("{path}: expected {}, got {}", short(e), short(a))),
     }
+}
+
+/// Two long strings cut around where they first differ, so the difference
+/// shows instead of a shared prefix.
+fn around_first_difference(e: &str, a: &str) -> (String, String) {
+    const BEFORE: usize = 40;
+    const SPAN: usize = 160;
+    let first = e
+        .char_indices()
+        .zip(a.chars())
+        .find(|((_, x), y)| x != y)
+        .map(|((i, _), _)| i)
+        .unwrap_or_else(|| e.len().min(a.len()));
+    let cut = |s: &str| {
+        let start = s[..first.min(s.len())]
+            .char_indices()
+            .rev()
+            .nth(BEFORE)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let tail = &s[start..];
+        let end = tail
+            .char_indices()
+            .nth(SPAN)
+            .map(|(i, _)| i)
+            .unwrap_or(tail.len());
+        let mut out = String::new();
+        if start > 0 {
+            out.push('…');
+        }
+        out.push_str(&tail[..end]);
+        if end < tail.len() {
+            out.push('…');
+        }
+        serde_json::to_string(&out).unwrap_or(out)
+    };
+    if e.chars().count() <= SPAN && a.chars().count() <= SPAN {
+        return (
+            serde_json::to_string(e).unwrap_or_default(),
+            serde_json::to_string(a).unwrap_or_default(),
+        );
+    }
+    (cut(e), cut(a))
 }
 
 /// Differences where `expected`'s members are missing or different in
@@ -268,4 +315,19 @@ pub fn resolve_baseline(
         bail!("building the baseline {sha} failed");
     }
     Ok((target_dir.join("debug/hie"), tree, sha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_strings_show_where_they_differ() {
+        let base = "x".repeat(300);
+        let e = serde_json::json!(format!("{base}AAA tail"));
+        let a = serde_json::json!(format!("{base}BBB tail"));
+        let d = json_diff(&e, &a);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].contains("AAA") && d[0].contains("BBB"), "{}", d[0]);
+    }
 }

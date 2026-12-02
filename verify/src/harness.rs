@@ -58,8 +58,29 @@ impl Ports {
         GLOBAL_PORTS.get_or_init(Ports::default).clone()
     }
 
-    /// A free TCP port on loopback that this process has not given before.
+    /// A free TCP port that this process has not given before. It is taken
+    /// below the kernel's ephemeral range when there is room: stand-ins
+    /// (bound to port 0) and outgoing connections draw from that range, so a
+    /// port given here and released until the engine binds it cannot be
+    /// handed to one of them meanwhile.
     pub fn alloc(&self) -> Result<u16> {
+        if let Some((lo, hi)) = below_ephemeral() {
+            let span = u32::from(hi - lo);
+            // Concurrent runs on one host start at different places.
+            let mut at = std::process::id().wrapping_mul(7919) % span;
+            for _ in 0..span.min(4000) {
+                let p = lo + at as u16;
+                at = (at + 1) % span;
+                if self.given.lock().unwrap().contains(&p) {
+                    continue;
+                }
+                if std::net::TcpListener::bind(("0.0.0.0", p)).is_ok()
+                    && self.given.lock().unwrap().insert(p)
+                {
+                    return Ok(p);
+                }
+            }
+        }
         for _ in 0..200 {
             let l = std::net::TcpListener::bind("127.0.0.1:0")?;
             let p = l.local_addr()?.port();
@@ -70,6 +91,13 @@ impl Ports {
         }
         bail!("no free port")
     }
+}
+
+/// `[10000, start of the ephemeral range)`, when that leaves a useful span.
+fn below_ephemeral() -> Option<(u16, u16)> {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+    let lo: u16 = range.split_whitespace().next()?.parse().ok()?;
+    (lo >= 12_000).then_some((10_000, lo))
 }
 
 /// A synthetic secret the oracles look for in every observation.
@@ -136,6 +164,11 @@ impl Ctx {
         let mut normalizer = Normalizer::default();
         normalizer.path(&root.display().to_string(), "<ROOT>");
         normalizer.path(&env.repo.display().to_string(), "<REPO>");
+        // A baseline's runtime lives in its own checkout: its paths (in a
+        // transform's traceback, say) read the same as the candidate's.
+        if let Some(bundle) = env.target.bundle() {
+            normalizer.path(&bundle.display().to_string(), "<REPO>");
+        }
         use base64::Engine;
         let key: [u8; 32] = rand::random();
         let secret_key = base64::engine::general_purpose::STANDARD.encode(key);
