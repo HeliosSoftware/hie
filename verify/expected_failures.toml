@@ -7,6 +7,24 @@
 
 # ==== group: sources ====
 
+[[expected_failure]]
+id = "mllp-listener-handover"
+scenario = "sources.mllp.listener_handover"
+assertion = "sources.mllp.port_closed_after_delete"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "Deleting or replacing an MLLP source leaves its listener running: the port stays open and keeps acknowledging for a source that is gone."
+engine_refs = ["src/source.rs:141-159", "src/hl7.rs:179-196"]
+
+[[expected_failure]]
+id = "fhir-equal-timestamp-cut"
+scenario = "sources.fhir_server.equal_timestamp_cut"
+assertion = "sources.fhir_server.tied_all_arrive"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "When resources share one lastUpdated across a max_pages cut, the cursor moves to that instant and the next search asks gt it, so the resources past the cut never arrive."
+engine_refs = ["src/source.rs:1154-1233"]
+
 # ==== end group: sources ====
 
 # ==== group: delivery ====

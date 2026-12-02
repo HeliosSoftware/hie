@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::fakes::mllp::{self, MllpClient};
@@ -72,19 +72,19 @@ fn folder(id: &str, format: &str, pattern: &str, transform: &str) -> Value {
 
 /// The same source, polled only when asked: a long `poll_seconds`, so the
 /// files a scenario drops are taken by its own checks and not by the timer.
-fn on_demand(mut def: Value) -> Value {
+pub(crate) fn on_demand(mut def: Value) -> Value {
     def["source"]["poll_seconds"] = json!(3600);
     def
 }
 
 /// Lets the pass a source runs when it starts finish, so what a scenario adds
 /// next is taken by its own checks only.
-async fn idle(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
+pub(crate) async fn idle(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
     check(cx, hie, source).await.map(|_| ())
 }
 
 /// Asks for a check and waits until it is answered; returns the check.
-async fn check(cx: &Ctx, hie: &Hie, source: &str) -> Result<Value> {
+pub(crate) async fn check(cx: &Ctx, hie: &Hie, source: &str) -> Result<Value> {
     let id = hie.check_now(source).await?;
     let h = hie.clone();
     cx.wait_until(&format!("check {id} of {source} answered"), WAIT, move || {
@@ -110,7 +110,7 @@ fn found_names(check: &Value) -> Vec<String> {
 }
 
 /// Every load of a source, newest first.
-async fn loads_of(hie: &Hie, source: &str) -> Result<Vec<Value>> {
+pub(crate) async fn loads_of(hie: &Hie, source: &str) -> Result<Vec<Value>> {
     let v = hie
         .get_json(&format!("/api/sources/{source}/loads?limit=1000"))
         .await?;
@@ -124,7 +124,7 @@ async fn loads_of(hie: &Hie, source: &str) -> Result<Vec<Value>> {
 /// For an on-demand source: asks for passes until at least `min` loads exist
 /// and none is processing or unpacked (a zip container settles on the pass
 /// after its entries). Returns the loads.
-async fn settle(cx: &Ctx, hie: &Hie, source: &str, min: usize) -> Result<Vec<Value>> {
+pub(crate) async fn settle(cx: &Ctx, hie: &Hie, source: &str, min: usize) -> Result<Vec<Value>> {
     let (h, src) = (hie.clone(), source.to_string());
     cx.wait_until(&format!("{min} settled load(s) of {source}, checking"), WAIT, move || {
         let (h, src) = (h.clone(), src.clone());
@@ -154,7 +154,7 @@ fn names(loads: &[Value]) -> Vec<String> {
 }
 
 /// The records of a load, each as `GET /api/records/{id}` answers it, by line.
-async fn records_of(hie: &Hie, load_id: i64) -> Result<Vec<Value>> {
+pub(crate) async fn records_of(hie: &Hie, load_id: i64) -> Result<Vec<Value>> {
     let v = hie
         .get_json(&format!("/api/records?file_id={load_id}&limit=10000"))
         .await?;
@@ -261,7 +261,7 @@ fn statuses(records: &[Value]) -> Vec<(i64, String)> {
 /// Waits until a TCP port accepts connections (or, with `open == false`,
 /// refuses them). Returns whether it reached that state within `limit`,
 /// without failing: the caller names the assertion.
-async fn port_reaches(port: u16, open: bool, limit: Duration) -> bool {
+pub(crate) async fn port_reaches(port: u16, open: bool, limit: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
         let accepting = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1392,7 +1392,7 @@ fn s3_source(id: &str, s3: &FakeS3, extra: Value) -> Value {
     })
 }
 
-async fn create_source(hie: &Hie, def: Value) -> Result<()> {
+pub(crate) async fn create_source(hie: &Hie, def: Value) -> Result<()> {
     hie.post("/api/sources", def).await?.ok_json(201)?;
     Ok(())
 }
@@ -2507,7 +2507,7 @@ fn cursors(f: &FakeSourceFhir, rtype: &str) -> Vec<Option<String>> {
 }
 
 /// The ids a load's records carry (`raw.id`), sorted.
-async fn record_ids(hie: &Hie, load: &Value) -> Result<Vec<String>> {
+pub(crate) async fn record_ids(hie: &Hie, load: &Value) -> Result<Vec<String>> {
     let mut ids: Vec<String> = records_of(hie, load["id"].as_i64().unwrap_or_default())
         .await?
         .iter()
@@ -3293,7 +3293,7 @@ pub(crate) fn mllp_source(id: &str, port: u16) -> Value {
 }
 
 /// Waits until the port accepts connections, as a named assertion.
-async fn listening(cx: &Ctx, port: u16) -> Result<()> {
+pub(crate) async fn listening(cx: &Ctx, port: u16) -> Result<()> {
     cx.check(
         "sources.mllp.listening",
         port_reaches(port, true, WAIT).await,
