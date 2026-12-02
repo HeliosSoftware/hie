@@ -53,14 +53,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Self-check
         run: cargo verify self-check
-      - name: Core tier (SQLite)
-        run: cargo verify run --tier core --retries 0 --no-coverage
+      - name: Full tier on SQLite (core and the slow scenarios)
+        run: cargo verify run --tier full --profile sqlite --retries 0 --no-coverage
       - name: Full tier on PostgreSQL (single and multi-instance)
         run: cargo verify run --tier full --backend postgres --retries 0 --no-coverage
       - name: Full tier without a secret backend
         run: cargo verify run --tier full --profile no-secrets --retries 0 --no-coverage
       - name: Coverage
-        run: cargo verify coverage --strict
+        # The profiles this job ran; the container, real-services and elapsed
+        # lanes check their own after their runs.
+        run: cargo verify coverage --strict --profiles sqlite,postgres,no-secrets
       - name: Diff against the base commit
         if: github.event_name == 'pull_request'
         run: cargo verify diff --baseline "${{ github.event.pull_request.base.sha }}"

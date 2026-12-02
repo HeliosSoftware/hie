@@ -52,10 +52,13 @@ A profile is the way the engine is started: `sqlite`, `postgres` (one
 database per scenario through `HIE_DATABASE_URL`), `no-secrets` (a
 `--no-default-features` build), `container`, `real-services`, `elapsed`.
 `--profile` and `--backend postgres` narrow a tier to some of its profiles.
-CI runs `core`, `full --backend postgres`, `full --profile no-secrets`,
-`coverage --strict` and, on pull requests, `diff --baseline <base SHA>`; the
-image job runs `container`; `.github/workflows/verify-nightly.yml` runs
-`real-services` and `elapsed`.
+CI runs `full` on each of `sqlite` (so the slow scenarios too), `postgres`
+and `no-secrets`,
+`coverage --strict` on those three profiles and, on pull requests,
+`diff --baseline <base SHA>`; the image job runs `container`;
+`.github/workflows/verify-nightly.yml` runs `real-services` and `elapsed`.
+A run without `--no-coverage` checks coverage for the profiles it ran, and a
+bare `coverage --strict` judges every profile.
 
 ### Useful flags
 
