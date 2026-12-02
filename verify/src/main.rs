@@ -193,7 +193,7 @@ struct SelfCheckArgs {}
 struct ScaffoldArgs {
     /// The scenario id (`group.name`).
     name: String,
-    #[arg(long)]
+    /// The capability it proves (an id in `verify/capabilities.toml`).
     capability: String,
     /// The scenario group file (sources, delivery, ...).
     #[arg(long, default_value = "")]
@@ -251,7 +251,19 @@ fn main() {
 static PG: std::sync::OnceLock<Arc<pg::Pg>> = std::sync::OnceLock::new();
 
 async fn real_main() -> Result<i32> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // Scenarios start the engine from their own directories: a relative path
+    // given on the command line is made absolute here.
+    for p in [
+        &mut cli.sel.binary,
+        &mut cli.sel.no_secrets_binary,
+        &mut cli.sel.archive,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *p = std::path::absolute(&*p).with_context(|| format!("resolving {}", p.display()))?;
+    }
     let repo = repo_root();
     match cli.command {
         None => run_cmd(&repo, cli.sel, true).await,
@@ -747,4 +759,15 @@ async fn upgrade_cmd(repo: &Path, sel: Selection, u: UpgradeArgs) -> Result<i32>
         sel.scenarios.push("ingest.upgrade*".into());
     }
     run_cmd(repo, sel, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    /// Every subcommand's arguments are consistent with the global ones.
+    #[test]
+    fn cli_is_consistent() {
+        super::Cli::command().debug_assert();
+    }
 }

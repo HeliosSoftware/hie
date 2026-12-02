@@ -1,4 +1,4 @@
-//! `cargo verify scaffold <id> --capability <cap>`: adds a scenario skeleton
+//! `cargo verify scaffold <id> <capability>`: adds a scenario skeleton
 //! to its group file and a catalog entry, both to be filled in.
 
 use std::path::Path;
