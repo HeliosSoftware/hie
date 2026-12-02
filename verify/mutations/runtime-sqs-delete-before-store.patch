@@ -1,0 +1,17 @@
+# mutation: SQS messages are deleted before their objects are stored
+# scenario: ingest.ack.sqs_kill_before_delete
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -583,6 +583,10 @@ impl FeedRunner {
+             .list_meta()
+             .await
+             .map_err(|e| ScanError(Listing, e))?;
++        source
++            .settle_notifications()
++            .await
++            .map_err(|e| ScanError(Notifications, e))?;
+         for (key, name, size) in listed {
+             // Someone else's bucket keeps what we took: known by name and size,
+             // it is not downloaded again just to recognise its hash.
