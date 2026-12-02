@@ -50,6 +50,393 @@ supersedes = ["tests/pipeline.rs"]
 # GET /api/events; GET /api/checks/{id}; POST /api/sources/{id}/check-now;
 # GET /api/sources/{id}/stats; GET /api/sources/{id}/failures}.
 
+[[capability]]
+id = "alerts.default_rule"
+summary = "A source is born with one silence rule (expect_every, else 2h) at first start or by POST; never on replace or restart; manifests exempt"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.default_rule.one_per_source",
+    "alerts.default_rule.expect_every",
+    "alerts.default_rule.two_hours",
+    "alerts.default_rule.on_post",
+    "alerts.default_rule.not_on_replace",
+    "alerts.default_rule.not_on_restart",
+    "alerts.default_rule.kept_rule_reused",
+    "alerts.default_rule.reborn_new_id",
+    "alerts.default_rule.manifest_exempt",
+]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.rules.api"
+summary = "/api/alert-rules: create, list by source, read, replace, delete; refusals name the problem; ids never reused; zones in the database's spelling"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rules.create_201",
+    "alerts.rules.create_shape",
+    "alerts.rules.created_at_engine",
+    "alerts.rules.get_one",
+    "alerts.rules.list_by_source",
+    "alerts.rules.global",
+    "alerts.rules.put_200",
+    "alerts.rules.put_shape",
+    "alerts.rules.refused_400",
+    "alerts.rules.put_unknown_404",
+    "alerts.rules.get_unknown_404",
+    "alerts.rules.delete_204",
+    "alerts.rules.gone_after_delete",
+    "alerts.rules.id_not_reused",
+]
+covers = [
+    "route:GET /api/alert-rules",
+    "route:POST /api/alert-rules",
+    "route:GET /api/alert-rules/{id}",
+    "route:PUT /api/alert-rules/{id}",
+    "route:DELETE /api/alert-rules/{id}",
+]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.silence"
+summary = "silence fires once after its window without data (fake clock), clears on data, fires again with a new id; counted in hie_alerts_total"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.silence.quiet_within",
+    "alerts.silence.fired",
+    "alerts.silence.once",
+    "alerts.silence.cleared_by_data",
+    "alerts.silence.again_new_id",
+    "alerts.silence.metric",
+]
+covers = ["alert_condition:silence", "metric:hie_alerts_total"]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.missing_by"
+summary = "missing_by on a fake clock: UTC and named zones, local midnight, DST gap and overlap, a deadline pushed past a skipped hour, a skipped day"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.missing_by.quiet_before_deadline",
+    "alerts.missing_by.fired_utc",
+    "alerts.missing_by.once",
+    "alerts.missing_by.cleared_by_file",
+    "alerts.missing_by.no_second_that_day",
+    "alerts.missing_by.tz_spelling",
+    "alerts.missing_by.zone_not_due",
+    "alerts.missing_by.zone_fired",
+    "alerts.missing_by.zone_cleared",
+    "alerts.missing_by.local_midnight_counts",
+    "alerts.missing_by.gap_not_due",
+    "alerts.missing_by.gap_due_at_change",
+    "alerts.missing_by.overlap_not_due",
+    "alerts.missing_by.overlap_first",
+    "alerts.missing_by.pushed_not_due",
+    "alerts.missing_by.pushed_fired",
+    "alerts.missing_by.pushed_cleared",
+    "alerts.missing_by.pushed_once",
+    "alerts.missing_by.skipped_day_quiet",
+    "alerts.missing_by.skipped_day_today_only",
+]
+covers = ["alert_condition:missing_by"]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.rejected_share"
+summary = "rejected_share weighs failing rows among kept ones: fires above, filtered and empty loads neutral, clears within"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rejected_share.fired",
+    "alerts.rejected_share.within_quiet",
+    "alerts.rejected_share.no_fallback",
+    "alerts.rejected_share.empty_loads_neutral",
+    "alerts.rejected_share.cleared_within",
+    "alerts.rejected_share.filtered_left_out",
+    "alerts.rejected_share.metric",
+]
+covers = ["alert_condition:rejected_share"]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.kind.rejected_records"
+summary = "Without a rejected_share rule, a load with failing rows raises one rule-less rejected_records alert naming the first failure"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rejected_records.one_per_load",
+    "alerts.rejected_records.shape",
+    "alerts.rejected_records.no_recipients",
+    "alerts.rejected_records.stays_open",
+    "alerts.rejected_records.metric",
+]
+covers = ["alert_kind:rejected_records"]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.unreachable"
+summary = "An unreachable rule fires after its attempts and replaces the rule-less fallback; the fallback fires once per outage; recovery clears both"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.unreachable.fired",
+    "alerts.unreachable.replaces_fallback",
+    "alerts.unreachable.delivered_after",
+    "alerts.unreachable.cleared_on_recovery",
+    "alerts.unreachable.fallback_fired",
+    "alerts.unreachable.fallback_once",
+    "alerts.unreachable.fallback_cleared",
+    "alerts.unreachable.next_outage_new",
+    "alerts.unreachable.metric",
+]
+covers = ["alert_condition:unreachable"]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.rules.edits"
+summary = "Turning a rule off, deleting it or changing what it watches ends its open alert in the same request, with cleared events for the channels it fired with"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rules.channels_change_keeps",
+    "alerts.rules.threshold_change_clears",
+    "alerts.rules.changed_rule_new_alert",
+    "alerts.rules.turned_off_clears",
+    "alerts.rules.source_change_clears",
+    "alerts.rules.delete_clears",
+    "alerts.rules.tz_change_clears",
+    "alerts.rules.tz_change_new_alert",
+    "alerts.rules.cleared_events_by_fired_channels",
+    "alerts.rules.fired_before_cleared",
+]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.source_delete"
+summary = "Deleting a source clears its open delivery alert with the delete as reason; its rules and rule alerts stay"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.source_delete.204",
+    "alerts.source_delete.delivery_cleared",
+    "alerts.source_delete.rule_alert_stays",
+    "alerts.source_delete.rules_stay",
+]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "alerts.webhook.contract"
+summary = "Each alert change is one POST: headers, HMAC over timestamp.raw-body (or unsigned), the documented body, channels, not_configured, delivery state in /api/alerts"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.webhook.fired_then_cleared",
+    "alerts.webhook.headers",
+    "alerts.webhook.timestamp",
+    "alerts.webhook.hmac",
+    "alerts.webhook.body_members",
+    "alerts.webhook.fired_body",
+    "alerts.webhook.cleared_body",
+    "alerts.webhook.settings_shown",
+    "alerts.webhook.delivery_state",
+    "alerts.webhook.delivery_events",
+    "alerts.webhook.unsigned",
+    "alerts.webhook.rule_less_posted",
+    "alerts.webhook.not_requested",
+    "alerts.webhook.unsigned_shown",
+    "alerts.webhook.not_configured_state",
+    "alerts.webhook.not_configured_shown",
+    "alerts.webhook.secret_without_url_warned",
+]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.env"
+summary = "HIE_ALERT_WEBHOOK_URL and HIE_ALERT_WEBHOOK_SECRET override hie.yaml; the secret is trimmed"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["alerts.webhook.env_url_wins", "alerts.webhook.env_secret_trimmed"]
+covers = ["env:HIE_ALERT_WEBHOOK_URL", "env:HIE_ALERT_WEBHOOK_SECRET"]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.retries"
+summary = "503s and a 500 retried with doubling backoff and the same bytes; six attempts then failed; a 302 is not followed; a lost 2xx is sent again"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.webhook.retried_until_2xx",
+    "alerts.webhook.same_bytes",
+    "alerts.webhook.each_signed",
+    "alerts.webhook.backoff_doubles",
+    "alerts.webhook.cleared_waits_for_fired",
+    "alerts.webhook.retry_state",
+    "alerts.webhook.gave_up",
+    "alerts.webhook.six_attempts",
+    "alerts.webhook.redirect_not_followed",
+    "alerts.webhook.redirect_failed_attempt",
+    "alerts.webhook.lost_answer_resent",
+    "alerts.webhook.lost_answer_state",
+]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.timeout"
+summary = "A receiver silent past 10 s is a timeout; the event is sent again unchanged (slow)"
+profiles = ["sqlite", "postgres"]
+assertions = ["alerts.webhook.timeout_recorded", "alerts.webhook.timeout_bound"]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.parking"
+summary = "An event waits (parked) for the URL it was written for and leaves when it returns, signed with the secret in force then"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.webhook.parked_attempts",
+    "alerts.webhook.parked_not_sent_elsewhere",
+    "alerts.webhook.released_on_return",
+    "alerts.webhook.rotated_secret",
+    "alerts.webhook.delivered_not_parked",
+]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.multi_instance"
+summary = "Two instances on one store post each webhook event once"
+profiles = ["sqlite", "postgres"]
+assertions = ["alerts.webhook.once_each"]
+
+[[capability]]
+id = "alerts.list"
+summary = "/api/alerts: newest first, filters, a cursor walk that keeps its place, limit 0..1000, refusals"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.list.newest_first",
+    "alerts.list.walk",
+    "alerts.list.open_filter",
+    "alerts.list.source_filter",
+    "alerts.list.since",
+    "alerts.list.limit_zero",
+    "alerts.list.refused",
+]
+covers = ["route:GET /api/alerts"]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "events.kinds"
+summary = "Each load step and record outcome is one event, in order: received, rejected (data, filtered), delivered, finished, duplicate, unreadable"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.kinds.fields",
+    "events.kinds.sequence",
+    "events.kinds.finished_detail",
+    "events.kinds.rejected_kinds",
+    "events.kinds.duplicate_of",
+]
+covers = [
+    "event:load.received",
+    "event:load.finished",
+    "event:load.duplicate",
+    "event:load.unreadable",
+    "event:record.rejected",
+]
+supersedes = ["tests/events.rs"]
+
+[[capability]]
+id = "events.walk"
+summary = "/api/events: oldest first, cursor walk, source/kind/family/since filters, a cursor that never moves back, invalid_query refusals"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.walk.empty_log",
+    "events.walk.oldest_first",
+    "events.walk.paged_equals_whole",
+    "events.walk.source_filter",
+    "events.walk.family_filter",
+    "events.walk.kinds_filter",
+    "events.walk.exact_kind",
+    "events.walk.since",
+    "events.walk.cursor_holds",
+    "events.walk.empty_filter_moves",
+    "events.walk.resumes_after_cursor",
+    "events.walk.refused",
+]
+covers = ["route:GET /api/events"]
+supersedes = ["tests/events.rs"]
+
+[[capability]]
+id = "events.stats.local_days"
+summary = "/stats counts by local day in tz (fake clock), echoes the zone's spelling, shows a skipped date as empty; refuses an unknown zone"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.stats.today",
+    "events.stats.utc_days",
+    "events.stats.zone_days",
+    "events.stats.skipped_date_empty",
+    "events.stats.unknown_tz",
+    "events.stats.unknown_source",
+    "events.stats.tz_twice_plain",
+]
+covers = ["route:GET /api/sources/{id}/stats"]
+
+[[capability]]
+id = "events.failures"
+summary = "/failures: distinct rejected records per local-day window (DST-aware), last 24h, coverage and completeness, refusals"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.failures.utc_windows",
+    "events.failures.last_24h",
+    "events.failures.coverage",
+    "events.failures.zone_windows",
+    "events.failures.plus_sign_zone",
+    "events.failures.short_day",
+    "events.failures.long_day",
+    "events.failures.distinct",
+    "events.failures.refused",
+]
+covers = ["route:GET /api/sources/{id}/failures"]
+
+[[capability]]
+id = "events.retention"
+summary = "Purge at start (fake clock, history 1d): old events, alerts and checks go; enabled rule alerts, open outages and the highest id stay; loads, ids and hie_alerts_total never go back"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.retention.highest_is_rule_less",
+    "events.retention.alerts_kept",
+    "events.retention.events_purged",
+    "events.retention.cursor_valid",
+    "events.retention.check_purged",
+    "events.retention.loads_kept",
+    "events.retention.alerts_total_kept",
+    "events.retention.covered_from",
+    "events.retention.check_id_not_reused",
+    "events.retention.alert_id_not_reused",
+]
+
+[[capability]]
+id = "events.retention.hourly"
+summary = "The purge runs again an hour of real time after the start (elapsed tier)"
+profiles = ["elapsed"]
+assertions = [
+    "events.retention.nothing_at_start",
+    "events.retention.hourly_purge",
+]
+
+[[capability]]
+id = "events.checks"
+summary = "check-now answers 202 with Location; checks read found (paged, duplicates), nothing_new, pending, failed (paused); 404/400/invalid_query; no-store"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.checks.accepted",
+    "events.checks.found",
+    "events.checks.found_files",
+    "events.checks.times",
+    "events.checks.paged",
+    "events.checks.no_store",
+    "events.checks.nothing_new",
+    "events.checks.pending",
+    "events.checks.answered_in_turn",
+    "events.checks.failed_paused",
+    "events.checks.unknown_404",
+    "events.checks.non_integer_400",
+    "events.checks.refused",
+]
+covers = [
+    "route:POST /api/sources/{id}/check-now",
+    "route:GET /api/checks/{id}",
+]
+supersedes = ["tests/check_outcome.rs"]
+
 # ==== end group: alerts-events ====
 
 # ==== group: api-cli ====
