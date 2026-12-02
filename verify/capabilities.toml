@@ -210,7 +210,7 @@ assertions = ["delivery.manifest.receipts.tally", "delivery.manifest.receipts.fa
 id = "delivery.manifest.backoff_alert"
 summary = "Manifests: a failing status backs off and raises the delivery alert; a receipt file failing five reads in a row is given up"
 profiles = ["sqlite", "postgres"]
-assertions = ["delivery.manifest.poll_faults.alert", "delivery.manifest.poll_faults.recovered", "delivery.manifest.poll_faults.receipts_unreadable"]
+assertions = ["delivery.manifest.poll_faults.alert", "delivery.manifest.poll_faults.settled", "delivery.manifest.poll_faults.recovered", "delivery.manifest.poll_faults.receipts_unreadable"]
 
 [[capability]]
 id = "delivery.manifest.pause"

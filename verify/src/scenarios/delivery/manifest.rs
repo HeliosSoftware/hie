@@ -603,12 +603,23 @@ pub(super) fn register(r: &mut Registry) {
                     format!("alert: {alert}"),
                 )?;
                 let done = wait_closed(&cx, &hie, id, SETTLE).await?;
-                let alerts = source_alerts(&hie, "mq").await?;
-                cx.check(
-                    "delivery.manifest.poll_faults.recovered",
-                    done["status"] == "done" && alerts.iter().filter(|a| a["kind"] == "delivery").all(|a| !a["cleared_at"].is_null()),
-                    format!("load: {done}; alerts {alerts:?}"),
-                )?;
+                cx.check_eq("delivery.manifest.poll_faults.settled", done["status"].clone(), json!("done"))?;
+                // The alert is cleared right after the load settles, in a
+                // step of its own.
+                let h = hie.clone();
+                cx.wait_until("the delivery alert cleared", SETTLE, move || {
+                    let h = h.clone();
+                    async move {
+                        let alerts = source_alerts(&h, "mq").await?;
+                        Ok(alerts
+                            .iter()
+                            .filter(|a| a["kind"] == "delivery")
+                            .all(|a| !a["cleared_at"].is_null())
+                            .then_some(()))
+                    }
+                })
+                .await?;
+                cx.passed("delivery.manifest.poll_faults.recovered");
                 // A receipt file that never reads whole.
                 hfs.bulk(|c| c.omit_counts = true);
                 hfs.faults.push(|r| r.path.starts_with("/receipts/"), Some(5), Fault::Rst);

@@ -641,7 +641,21 @@ pub(super) fn register(r: &mut Registry) {
                         && gaps[1] >= 50,
                     format!("attempt_failed: {failed:?}; gaps {gaps:?}"),
                 )?;
-                let alerts = source_alerts(&hie, "kb").await?;
+                // The alert is cleared right after the submission settles, in
+                // a step of its own.
+                let h = hie.clone();
+                let alerts = cx
+                    .wait_until("the delivery alert cleared", SETTLE, move || {
+                        let h = h.clone();
+                        async move {
+                            let alerts = source_alerts(&h, "kb").await?;
+                            let cleared = alerts
+                                .iter()
+                                .any(|a| a["kind"] == "delivery" && !a["cleared_at"].is_null());
+                            Ok(cleared.then_some(alerts))
+                        }
+                    })
+                    .await?;
                 let delivery: Vec<&Value> = alerts.iter().filter(|a| a["kind"] == "delivery").collect();
                 cx.check(
                     "delivery.bulk.backoff.alert_cleared",
