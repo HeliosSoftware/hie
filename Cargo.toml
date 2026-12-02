@@ -12,6 +12,9 @@ publish = false
 [workspace]
 members = [".", "verify"]
 default-members = ["."]
+# Baselines and mutants are checked out under target/; an older checkout
+# without its own [workspace] must not be taken for a member of this one.
+exclude = ["target"]
 
 [lib]
 name = "hie"
