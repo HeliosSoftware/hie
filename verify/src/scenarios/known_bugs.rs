@@ -16,6 +16,7 @@ pub fn register(r: &mut Registry) {
     sources(r);
     delivery(r);
     runtime(r);
+    events(r);
     // scaffold: new scenarios go above this line
 }
 
@@ -133,6 +134,56 @@ fn delivery(r: &mut Registry) {
                 Ok(())
             }),
     );
+
+    // bulk-submission-id-by-name: the source_objects submissionId is derived
+    // from the file names, not their content (src/pipeline.rs:1146), so a new
+    // drop under an earlier name reuses a completed submission's id.
+    r.add(
+        scn!("delivery.bulk.same_name_new_content")
+            .caps(&["delivery.bulk.source_objects"])
+            .about("a second drop under an earlier file name, with new content, reaches HFS as a submission of its own")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(ndjson_source(
+                        "sn",
+                        json!({"method": "bulk_submit", "bulk_from": "source_objects"}),
+                    ))
+                    .start()
+                    .await?;
+                let first = ndjson(&[json!({"resourceType": "Patient", "id": "sn1"})]);
+                cx.drop_file(&hie, "sn", "inbox/sn/d.ndjson", &first).await?;
+                cx.wait_loads_settled(&hie, "sn", 1, std::time::Duration::from_secs(25))
+                    .await?;
+                let second = ndjson(&[json!({"resourceType": "Patient", "id": "sn2"})]);
+                cx.drop_file(&hie, "sn", "inbox/sn/d.ndjson", &second).await?;
+                hie.check_now("sn").await?;
+                let loads = cx
+                    .wait_loads_settled(&hie, "sn", 2, std::time::Duration::from_secs(25))
+                    .await?;
+                cx.check(
+                    "delivery.bulk.same_name.both_loads_sent",
+                    loads.len() == 2 && loads.iter().all(|l| l["sent"] == 1),
+                    format!("loads: {loads:?}"),
+                )?;
+                let subs = hfs.submissions();
+                let stored: Vec<String> = subs
+                    .values()
+                    .flat_map(|s| s.references.iter().map(|(_, r)| r.clone()))
+                    .collect();
+                cx.check(
+                    "delivery.bulk.same_name.new_content_stored",
+                    stored.iter().any(|r| r == "Patient/sn2"),
+                    format!(
+                        "HFS stored {stored:?} under submission(s) {:?}; the second drop's resource never arrived",
+                        subs.keys().collect::<Vec<_>>()
+                    ),
+                )?;
+                Ok(())
+            }),
+    );
 }
 // ==== end group: delivery ====
 
@@ -198,5 +249,95 @@ fn runtime(r: &mut Registry) {
                 Ok(())
             }),
     );
+
+    // clean-stop-lease: a clean stop returns from main without the runners
+    // seeing themselves stopped (src/main.rs:147-151), and only a stopping
+    // runner releases its lease (src/pipeline.rs:507-512).
+    r.add(
+        scn!("lifecycle.lease.clean_stop_releases")
+            .caps(&["lifecycle.lease"])
+            .about("a clean stop releases the lease at once: the standby takes the source without waiting for it to lapse")
+            .multi_instance()
+            .budget(60)
+            .run(|cx| async move {
+                use crate::scenarios::ingest::rt_source;
+                let hfs = cx.fake_hfs().await?;
+                let a = cx.hie("a").hfs(&hfs).source(rt_source("cs", "runtime_modes")).start().await?;
+                holder(&cx, &a, "cs", true, 20).await?;
+                let b = cx.hie("b").hfs(&hfs).same_dir_as(&a).start().await?;
+                holder(&cx, &b, "cs", false, 20).await?;
+                let stop = a.stop().await?;
+                cx.check("lifecycle.lease.clean_stop", stop.clean, format!("{stop:?}"))?;
+                // Well inside the lease's lifetime: only a release lets b in.
+                let taken = holder(&cx, &b, "cs", true, 10).await;
+                let seen = b.get_json("/api/sources/cs").await?;
+                cx.check(
+                    "lifecycle.lease.released_on_clean_stop",
+                    taken.is_ok(),
+                    format!("10 s after a's clean stop, b sees the lease as {}", seen["lease"]),
+                )?;
+                Ok(())
+            }),
+    );
+}
+
+/// Waits up to `secs` for `hie` to report itself the holder (`mine`) or a
+/// standby of `source`.
+async fn holder(
+    cx: &crate::harness::Ctx,
+    hie: &crate::instance::Hie,
+    source: &str,
+    mine: bool,
+    secs: u64,
+) -> anyhow::Result<Value> {
+    let h = hie.clone();
+    let path = format!("/api/sources/{source}");
+    cx.wait_until(
+        &format!("{} holder={mine} of {source}", hie.name()),
+        std::time::Duration::from_secs(secs),
+        move || {
+            let (h, path) = (h.clone(), path.clone());
+            async move {
+                let s = h.get_json(&path).await?;
+                let ok = if mine {
+                    s["lease"]["mine"] == true
+                } else {
+                    s["lease"]["mine"] == false && s["lease"]["owner"].is_string()
+                };
+                Ok(ok.then_some(s))
+            }
+        },
+    )
+    .await
 }
 // ==== end group: runtime ====
+
+// ==== group: alerts-events ====
+fn events(r: &mut Registry) {
+    // invalid-query-echo: an unknown kind is refused with a sentence that
+    // repeats it (src/api.rs:1484-1490), where docs/api.md says the sentence
+    // never repeats what was sent.
+    r.add(
+        scn!("events.walk.unknown_kind_not_echoed")
+            .caps(&["events.walk"])
+            .about("/api/events refuses an unknown kind with 400 invalid_query, and the sentence does not repeat the value sent")
+            .run(|cx| async move {
+                let hie = cx.hie("hie").start().await?;
+                let sent = "hv-marker-9d41";
+                let r = hie.get(&format!("/api/events?kind={sent}")).await?;
+                let v = r.json().unwrap_or(Value::Null);
+                cx.check(
+                    "events.walk.unknown_kind_refused",
+                    r.status == 400 && v["code"] == "invalid_query" && v["field"] == "kind",
+                    format!("answered {} {v}", r.status),
+                )?;
+                cx.check(
+                    "events.walk.refusal_not_echoed",
+                    !r.text().contains(sent),
+                    format!("the refusal repeats the value sent: {}", r.text()),
+                )?;
+                Ok(())
+            }),
+    );
+}
+// ==== end group: alerts-events ====

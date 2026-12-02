@@ -951,9 +951,12 @@ pub fn register(r: &mut Registry) {
             }),
     );
 
+    // The two scenarios below assert the documented redaction and fail on the
+    // engine today: expected failures token-error-body-echo-start and
+    // token-error-body-echo-running (verify/expected_failures.toml).
     r.add(
         scn!("auth.hfs_identity.echoed_secret_at_start")
-            .caps(&["auth.hfs_identity.echo"])
+            .caps(&["auth.hfs_identity.startup"])
             .about("a token endpoint whose error body repeats the client secret refuses the start without carrying the secret into the log")
             .allow(Allow::NonZeroExit)
             .run(|cx| async move {
@@ -973,7 +976,7 @@ pub fn register(r: &mut Registry) {
 
     r.add(
         scn!("auth.hfs_identity.echoed_secret")
-            .caps(&["auth.hfs_identity.echo"])
+            .caps(&["auth.hfs_identity.outage"])
             .about("a token endpoint whose error body repeats the client secret while the engine runs: the delivery failures carry it into no log, answer or store")
             .budget(60)
             .run(|cx| async move {

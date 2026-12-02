@@ -1297,13 +1297,6 @@ assertions = ["auth.hfs_identity.outage_alert", "auth.hfs_identity.outage_retrie
 covers = []
 
 [[capability]]
-id = "auth.hfs_identity.echo"
-summary = "a token endpoint whose error body repeats the client secret: the secret reaches no log, answer or store, at start or while running"
-profiles = ["sqlite", "postgres"]
-assertions = ["auth.hfs_identity.echo_refused_start", "auth.hfs_identity.echo_not_in_refusal", "auth.hfs_identity.echo_not_logged"]
-covers = []
-
-[[capability]]
 id = "secrets.crud"
 summary = "credentials are created (201), listed by name, read, replaced (a new revision) and deleted (204); answers carry metadata and a hint, never the value"
 profiles = ["sqlite", "postgres"]
