@@ -266,11 +266,21 @@ impl Hie {
                     *self.inner.proc.lock().await = Some(Proc::Local(child));
                 }
                 Mode::Docker { image, remote } => {
-                    let id = self.start_container(image, *remote, &launch).await?;
-                    *self.inner.proc.lock().await = Some(Proc::Docker(id.clone()));
-                    if launch.own_port {
-                        let host_port = docker::published_port(&id, CONTAINER_PORT).await?;
-                        self.set_port(host_port);
+                    match self.start_container(image, *remote, &launch, port).await {
+                        Ok(id) => {
+                            *self.inner.proc.lock().await = Some(Proc::Docker(id));
+                        }
+                        Err(e) => {
+                            let text = format!("{e:#}");
+                            let collided = text.contains("port is already allocated")
+                                || text.contains("address already in use");
+                            if collided && launch.own_port && attempt < 3 {
+                                let p = self.inner.ports.alloc()?;
+                                self.set_port(p);
+                                continue;
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -311,7 +321,13 @@ impl Hie {
         );
     }
 
-    async fn start_container(&self, image: &str, remote: bool, launch: &Launch) -> Result<String> {
+    async fn start_container(
+        &self,
+        image: &str,
+        remote: bool,
+        launch: &Launch,
+        port: u16,
+    ) -> Result<String> {
         let name = format!(
             "hie-verify-{}-{}",
             std::process::id(),
@@ -331,9 +347,9 @@ impl Hie {
         if launch.own_port {
             args.push("-p".into());
             args.push(if remote {
-                format!("{CONTAINER_PORT}")
+                format!("{port}:{CONTAINER_PORT}")
             } else {
-                format!("127.0.0.1::{CONTAINER_PORT}")
+                format!("127.0.0.1:{port}:{CONTAINER_PORT}")
             });
         }
         if !remote {
@@ -358,7 +374,10 @@ impl Hie {
             ])
             .await?;
         }
-        docker::run(&["start", &id]).await?;
+        if let Err(e) = docker::run(&["start", &id]).await {
+            docker::remove(&id).await;
+            return Err(e);
+        }
         let file = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)

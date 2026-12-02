@@ -966,12 +966,14 @@ impl InstanceBuilder {
                 };
                 (Mode::Local { bin }, cx.port(&self.name)?)
             }
+            // The host port is chosen here and published explicitly, so the
+            // configuration's public_url can name it before the start.
             TargetKind::Image { tag } => (
                 Mode::Docker {
                     image: tag.clone(),
                     remote: crate::target::docker::is_remote(),
                 },
-                0,
+                cx.port(&self.name)?,
             ),
         };
         let launch = Launch {

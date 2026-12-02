@@ -57,6 +57,12 @@ summary = "HIE_SECRET_KEY_FILE names a mounted key: credentials sealed with it s
 profiles = ["container"]
 assertions = ["container.mounts.key_in_use", "container.mounts.secret_stored", "container.mounts.same_key", "container.mounts.secret_readable", "container.mounts.no_auto_key"]
 
+[[capability]]
+id = "container.bulk_callback"
+summary = "$bulk-submit from the container: the manifest URL names the published public_url, a consumer on another network fetches the manifest and files there, and the records settle"
+profiles = ["container"]
+assertions = ["container.bulk.manifest_url_public", "container.bulk.consumer_fetched", "container.bulk.settled"]
+
 # ==== end group: core ====
 
 # ==== group: sources ====

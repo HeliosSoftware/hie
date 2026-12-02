@@ -264,5 +264,52 @@ pub fn register(r: &mut Registry) {
                 Ok(())
             }),
     );
+    r.add(
+        scn!("container.bulk.callback")
+            .caps(&["container.bulk_callback"])
+            .about("a consumer outside the container fetches the manifest and files at the public URL the engine names, and the records settle from its receipts")
+            .profiles(C)
+            .budget(90)
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let source = crate::scenarios::delivery::ndjson_source(
+                    "obj",
+                    json!({"method": "bulk_submit", "bulk_from": "source_objects"}),
+                );
+                let hie = cx.hie("hie").hfs(&hfs).source(source).start().await?;
+                let body = crate::scenarios::delivery::ndjson(&[
+                    json!({"resourceType": "Patient", "id": "c1"}),
+                    json!({"resourceType": "Patient", "id": "c2"}),
+                ]);
+                cx.drop_file(&hie, "obj", "inbox/obj/drop.ndjson", &body).await?;
+                hie.check_now("obj").await?;
+                let loads = cx.wait_loads_settled(&hie, "obj", 1, Duration::from_secs(60)).await?;
+                let subs = hfs.submissions();
+                let sub = subs.values().next().cloned().unwrap_or_default();
+                let public = hie.url();
+                cx.check(
+                    "container.bulk.manifest_url_public",
+                    sub.manifest_url.as_deref().is_some_and(|u| u.starts_with(&format!("{public}/bulk/"))),
+                    format!("manifest URL {:?}, public URL {public}", sub.manifest_url),
+                )?;
+                cx.check(
+                    "container.bulk.consumer_fetched",
+                    sub.manifest.is_some()
+                        && !sub.fetches.is_empty()
+                        && sub.fetches.iter().all(|f| f.status == 200)
+                        && sub.fetches.iter().any(|f| f.body.as_ref() == body.as_slice()),
+                    format!(
+                        "fetches: {:?}",
+                        sub.fetches.iter().map(|f| (&f.url, f.status)).collect::<Vec<_>>()
+                    ),
+                )?;
+                cx.check_eq(
+                    "container.bulk.settled",
+                    (loads[0]["status"].as_str(), loads[0]["sent"].as_i64()),
+                    (Some("done"), Some(2)),
+                )?;
+                Ok(())
+            }),
+    );
     // scaffold: new scenarios go above this line
 }
