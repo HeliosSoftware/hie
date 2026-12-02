@@ -288,7 +288,11 @@ fn serve(state: &Mutex<S3State>, access: &Mutex<Access>, bucket: &str, req: &Req
                 op.op = "refused".into();
                 op.refused = Some("SignatureDoesNotMatch".into());
                 st.ops.push(op);
-                return error(403, "SignatureDoesNotMatch", "the credential scope names another service");
+                return error(
+                    403,
+                    "SignatureDoesNotMatch",
+                    "the credential scope names another service",
+                );
             }
             op.access_key = Some(signer.access_key);
             op.region = Some(signer.region);
@@ -328,7 +332,9 @@ fn serve(state: &Mutex<S3State>, access: &Mutex<Access>, bucket: &str, req: &Req
             let matching: Vec<(&String, &Object)> = st
                 .objects
                 .iter()
-                .filter(|(k, _)| k.starts_with(&prefix) && (after.is_empty() || k.as_str() > after.as_str()))
+                .filter(|(k, _)| {
+                    k.starts_with(&prefix) && (after.is_empty() || k.as_str() > after.as_str())
+                })
                 .collect();
             let truncated = matching.len() > page;
             let shown = &matching[..matching.len().min(page)];

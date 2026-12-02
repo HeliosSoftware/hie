@@ -236,15 +236,19 @@ fn serve(state: &Mutex<SourceFhirState>, auth: &Mutex<SourceAuth>, base: &str, r
             &json!({"resourceType": "Bundle", "type": "searchset", "total": total}),
         );
     }
-    let count: usize = get("_count").and_then(|c| c.parse().ok()).unwrap_or(50).max(1);
-    let offset: usize = get("_hv_offset")
+    let count: usize = get("_count")
         .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(50)
+        .max(1);
+    let offset: usize = get("_hv_offset").and_then(|c| c.parse().ok()).unwrap_or(0);
     let page: Vec<Value> = items.iter().skip(offset).take(count).cloned().collect();
     let mut links = vec![json!({"relation": "self", "url": format!("{base}{}", req.target())})];
     if offset + count < total {
-        let mut next: Vec<(String, String)> =
-            q.iter().filter(|(k, _)| k != "_hv_offset").cloned().collect();
+        let mut next: Vec<(String, String)> = q
+            .iter()
+            .filter(|(k, _)| k != "_hv_offset")
+            .cloned()
+            .collect();
         next.push(("_hv_offset".into(), (offset + count).to_string()));
         let qs: String = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(next)

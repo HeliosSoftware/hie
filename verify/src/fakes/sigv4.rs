@@ -246,7 +246,9 @@ fn verify_header(
         fields.get("SignedHeaders"),
         fields.get("Signature"),
     ) else {
-        return Err(Refusal::Malformed("Credential, SignedHeaders or Signature missing".into()));
+        return Err(Refusal::Malformed(
+            "Credential, SignedHeaders or Signature missing".into(),
+        ));
     };
     let Some((access_key, day, region, service)) = parse_credential(cred) else {
         return Err(Refusal::Malformed(format!("bad credential scope {cred}")));
@@ -255,7 +257,9 @@ fn verify_header(
         return Err(Refusal::Malformed("no x-amz-date".into()));
     };
     if !amz_date.starts_with(&day) {
-        return Err(Refusal::Malformed("the scope's day is not x-amz-date's".into()));
+        return Err(Refusal::Malformed(
+            "the scope's day is not x-amz-date's".into(),
+        ));
     }
     let signed: Vec<&str> = signed.split(';').collect();
     if !signed.contains(&"host") {
@@ -263,10 +267,7 @@ fn verify_header(
     }
     let payload_hash = match headers.get("x-amz-content-sha256") {
         Some(h) => {
-            if h != UNSIGNED_PAYLOAD
-                && !h.starts_with("STREAMING-")
-                && *h != sha256_hex(body)
-            {
+            if h != UNSIGNED_PAYLOAD && !h.starts_with("STREAMING-") && *h != sha256_hex(body) {
                 return Err(Refusal::SignatureDoesNotMatch(
                     "x-amz-content-sha256 is not the body's hash".into(),
                 ));
@@ -323,7 +324,9 @@ fn verify_presigned(
         q.get("X-Amz-SignedHeaders"),
         q.get("X-Amz-Signature"),
     ) else {
-        return Err(Refusal::Malformed("a pre-signed parameter is missing".into()));
+        return Err(Refusal::Malformed(
+            "a pre-signed parameter is missing".into(),
+        ));
     };
     let Some((access_key, day, region, service)) = parse_credential(cred) else {
         return Err(Refusal::Malformed(format!("bad credential scope {cred}")));
@@ -350,9 +353,15 @@ fn verify_presigned(
         payload_hash: UNSIGNED_PAYLOAD.to_string(),
     };
     let scope = format!("{day}/{region}/{service}/aws4_request");
-    let (canonical, sts) =
-        string_to_sign(&req, &service, amz_date, &scope, &signed, Some("X-Amz-Signature"))
-            .map_err(|e| Refusal::Malformed(e.to_string()))?;
+    let (canonical, sts) = string_to_sign(
+        &req,
+        &service,
+        amz_date,
+        &scope,
+        &signed,
+        Some("X-Amz-Signature"),
+    )
+    .map_err(|e| Refusal::Malformed(e.to_string()))?;
     let expected = hex::encode(hmac(
         &signing_key(&secret, &day, &region, &service),
         sts.as_bytes(),
@@ -396,7 +405,10 @@ pub fn presign_query(
         payload_hash: UNSIGNED_PAYLOAD.to_string(),
     };
     let (_, sts) = string_to_sign(&req, "s3", amz_date, &scope, &["host"], None)?;
-    let sig = hex::encode(hmac(&signing_key(secret, day, region, "s3"), sts.as_bytes()));
+    let sig = hex::encode(hmac(
+        &signing_key(secret, day, region, "s3"),
+        sts.as_bytes(),
+    ));
     Ok(format!("{base}&X-Amz-Signature={sig}"))
 }
 

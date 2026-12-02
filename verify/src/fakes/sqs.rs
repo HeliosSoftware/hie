@@ -211,10 +211,7 @@ pub fn s3_test_event(bucket: &str) -> Value {
 fn err(status: u16, kind: &str, message: &str) -> Reply {
     Reply::Http {
         status,
-        headers: vec![(
-            "content-type".into(),
-            "application/x-amz-json-1.0".into(),
-        )],
+        headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
         body: serde_json::to_vec(&json!({"__type": kind, "message": message}))
             .unwrap()
             .into(),
@@ -224,10 +221,7 @@ fn err(status: u16, kind: &str, message: &str) -> Reply {
 fn ok(v: &Value) -> Reply {
     Reply::Http {
         status: 200,
-        headers: vec![(
-            "content-type".into(),
-            "application/x-amz-json-1.0".into(),
-        )],
+        headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
         body: serde_json::to_vec(v).unwrap().into(),
     }
 }
@@ -246,7 +240,11 @@ async fn serve(state: &Arc<Mutex<SqsState>>, req: &Req) -> Reply {
         Ok(s) if s.service == "sqs" => s,
         Ok(_) => {
             refuse(state, req, "SignatureDoesNotMatch");
-            return err(403, "com.amazon.coral.service#IncompleteSignatureException", "the credential scope names another service");
+            return err(
+                403,
+                "com.amazon.coral.service#IncompleteSignatureException",
+                "the credential scope names another service",
+            );
         }
         Err(r) => {
             refuse(state, req, r.code());
@@ -261,7 +259,10 @@ async fn serve(state: &Arc<Mutex<SqsState>>, req: &Req) -> Reply {
     let body = req.json().unwrap_or(Value::Null);
     match target.as_str() {
         "AmazonSQS.ReceiveMessage" => {
-            let max = body["MaxNumberOfMessages"].as_u64().unwrap_or(1).clamp(1, 10) as usize;
+            let max = body["MaxNumberOfMessages"]
+                .as_u64()
+                .unwrap_or(1)
+                .clamp(1, 10) as usize;
             let mut st = state.lock().unwrap();
             let now = Instant::now();
             let vis = st.visibility;

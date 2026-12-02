@@ -26,10 +26,7 @@ pub fn frame_bytes(message: &[u8]) -> Vec<u8> {
 /// Takes every complete frame off the front of `buf`, leaving the rest.
 pub fn deframe(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(start) = buf.iter().position(|b| *b == START) else {
-            break;
-        };
+    while let Some(start) = buf.iter().position(|b| *b == START) {
         let Some(end) = buf[start..]
             .windows(2)
             .position(|w| w == END)
@@ -200,7 +197,8 @@ pub async fn self_test() -> anyhow::Result<()> {
             bail!("deframing cut at {cut} left {buf:02x?}");
         }
     }
-    let ack = parse_ack(b"MSH|^~\\&|HIE|HIE|LAB|NORTH|20261021||ACK^A01^ACK|X1|P|2.5.1\rMSA|AA|MSG1|\r")?;
+    let ack =
+        parse_ack(b"MSH|^~\\&|HIE|HIE|LAB|NORTH|20261021||ACK^A01^ACK|X1|P|2.5.1\rMSA|AA|MSG1|\r")?;
     if ack.code != "AA" || ack.control_id != "MSG1" {
         bail!("ACK parsing: {ack:?}");
     }
