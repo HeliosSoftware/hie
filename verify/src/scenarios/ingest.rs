@@ -1,5 +1,6 @@
 //! Scenario group: ingest. Storing before acknowledging (with SIGKILL at each
-//! boundary), duplicates and provenance, the six rejection kinds, Retry and
+//! boundary: archive, MLLP ACK, cursor, and an SQS message's archive and
+//! delete), duplicates and provenance, the six rejection kinds, Retry and
 //! reprocess, the code a record ran with, history kept across a delete and a
 //! reused id, the store a binary picks, and stores written by older binaries.
 //!
@@ -13,6 +14,9 @@ use anyhow::{Context, Result, bail};
 #[allow(unused_imports)]
 use serde_json::{Value, json};
 
+use crate::fakes::Fault;
+use crate::fakes::s3::{Access, FakeS3};
+use crate::fakes::sqs::{FakeSqs, s3_event as sqs_event};
 use crate::harness::Ctx;
 #[allow(unused_imports)]
 use crate::harness::lab_folder_source;
@@ -29,6 +33,7 @@ pub fn register(r: &mut Registry) {
     provenance(r);
     duplicates_and_history(r);
     acknowledgement(r);
+    sqs_acknowledgement(r);
     stores(r);
     upgrade(r);
     // scaffold: new scenarios go above this line
@@ -948,6 +953,269 @@ fn acknowledgement(r: &mut Registry) {
                 cx.check_eq("ingest.ack.cursor_ledger", hfs.ledger_len(), 6)?;
                 Ok(())
             }),
+    );
+}
+
+// ---- SQS: the delete is the acknowledgement -----------------------------------
+
+/// Where an S3 source with a notification queue is when the engine is killed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SqsCrash {
+    /// The load is stored and archived; the queue holds the message's delete.
+    BeforeDelete,
+    /// The load is stored; the bucket holds the archive copy (nothing is
+    /// archived or deleted yet).
+    BeforeArchive,
+    /// The queue has deleted the message.
+    AfterDelete,
+}
+
+const SQS_AK: &str = "AKIAHVRUNTIME0000001";
+
+fn is_sqs_delete(r: &crate::fakes::Req) -> bool {
+    r.header("x-amz-target") == Some("AmazonSQS.DeleteMessageBatch")
+}
+
+fn is_s3_copy(r: &crate::fakes::Req) -> bool {
+    r.method == "PUT" && r.header("x-amz-copy-source").is_some()
+}
+
+/// An S3 source on `in/` of the stand-in bucket, announced by `queue`, run
+/// by `runtime_modes.py`, signed with the stored credential `bucket-key`.
+fn sqs_source(id: &str, s3: &FakeS3, queue: &FakeSqs) -> Value {
+    json!({
+        "id": id,
+        "name": format!("Runtime {id}"),
+        "source": {"type": "s3", "bucket": s3.bucket, "endpoint": s3.engine_endpoint(),
+                   "region": "us-east-1", "prefix": "in/", "pattern": "*.csv",
+                   "credential": "bucket-key", "queue": queue.engine_url(),
+                   "relist_seconds": 3600, "poll_seconds": 1, "min_file_age_ms": 0},
+        "format": "csv",
+        "transform": "transforms/runtime_modes.py",
+        "delivery": {"batch_size": 100, "initial_backoff_ms": 100, "max_backoff_ms": 400,
+                     "alert_after_attempts": 3}
+    })
+}
+
+/// Every load of a source, newest first.
+async fn source_loads(hie: &Hie, source: &str) -> Result<Vec<Value>> {
+    Ok(hie
+        .get_json(&format!("/api/sources/{source}/loads?limit=1000"))
+        .await?["loads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// The receive operations of the queue that handed out `msg`.
+fn receives_of(q: &FakeSqs, msg: &str) -> usize {
+    q.ops()
+        .iter()
+        .filter(|o| o.op == "receive" && o.messages.iter().any(|m| m == msg))
+        .count()
+}
+
+fn sqs_kill(r: &mut Registry, id: &'static str, at: SqsCrash, about: &'static str) {
+    r.add(
+        scn!(id)
+            .caps(&["ingest.ack_sqs"])
+            .about(about)
+            .allow(Allow::UncleanStop) // killed on purpose
+            .allow(Allow::EventLifecycle)
+            .run(move |cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring: std::collections::BTreeMap<String, String> =
+                    [(SQS_AK.to_string(), secret.clone())].into_iter().collect();
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Signed(ring.clone()))
+                    .await?;
+                let q = cx.fake_sqs(ring).await?;
+                // A message not deleted comes back two seconds after its receive.
+                q.set_visibility(Duration::from_secs(2));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                hie.post(
+                    "/api/secrets",
+                    json!({"name": "bucket-key", "kind": "aws",
+                           "value": {"access_key_id": SQS_AK, "secret_access_key": secret}}),
+                )
+                .await?
+                .ok_json(201)?;
+                hie.post("/api/sources", sqs_source("sq", &s3, &q))
+                    .await?
+                    .ok_json(201)?;
+                // The full listing at start is over: what follows is announced.
+                let s = s3.clone();
+                cx.wait_until("the listing at start", T, move || {
+                    let s = s.clone();
+                    async move { Ok((!s.ops_of("list").is_empty()).then_some(())) }
+                })
+                .await?;
+                match at {
+                    SqsCrash::BeforeDelete => {
+                        q.faults
+                            .push(is_sqs_delete, Some(1), Fault::Hang(Duration::from_secs(60)))
+                    }
+                    SqsCrash::BeforeArchive => {
+                        s3.faults
+                            .push(is_s3_copy, Some(1), Fault::Hang(Duration::from_secs(60)))
+                    }
+                    SqsCrash::AfterDelete => {}
+                }
+                let csv = rows(&[("s1", "ok", ""), ("s2", "ok", ""), ("s3", "ok", "")]);
+                s3.put_object("in/a.csv", csv.clone());
+                let msg = q.send(&sqs_event("drops", "in/a.csv", csv.len()).to_string());
+                let (q2, s32, m2) = (q.clone(), s3.clone(), msg.clone());
+                cx.wait_until("the engine at the crash point", T, move || {
+                    let (q, s3, msg) = (q2.clone(), s32.clone(), m2.clone());
+                    async move {
+                        Ok(match at {
+                            SqsCrash::BeforeDelete => q.server.journal.count(is_sqs_delete) > 0,
+                            SqsCrash::BeforeArchive => s3.server.journal.count(is_s3_copy) > 0,
+                            SqsCrash::AfterDelete => q.deleted().contains(&msg),
+                        }
+                        .then_some(()))
+                    }
+                })
+                .await?;
+                let before = source_loads(&hie, "sq").await?;
+                match at {
+                    SqsCrash::BeforeDelete => cx.check(
+                        "ingest.ack_sqs.stored_before_delete",
+                        before.len() == 1
+                            && before[0]["records"] == 3
+                            && q.remaining().contains(&msg)
+                            && s3.keys().iter().any(|k| k.ends_with("-a.csv"))
+                            && !s3.keys().contains(&"in/a.csv".to_string()),
+                        format!(
+                            "loads {before:?}; queue {:?}; bucket {:?}",
+                            q.remaining(),
+                            s3.keys()
+                        ),
+                    )?,
+                    SqsCrash::BeforeArchive => cx.check(
+                        "ingest.ack_sqs.stored_before_archive",
+                        before.len() == 1
+                            && before[0]["records"] == 3
+                            && q.remaining().contains(&msg),
+                        format!("loads {before:?}; queue {:?}", q.remaining()),
+                    )?,
+                    SqsCrash::AfterDelete => cx.check(
+                        "ingest.ack_sqs.stored_before_deleted",
+                        before.len() == 1 && before[0]["records"] == 3,
+                        format!("loads {before:?}"),
+                    )?,
+                }
+                let receives_before = receives_of(&q, &msg);
+                hie.kill().await?;
+                wait_no_processes(&cx, &hie).await?;
+                hie.start().await?;
+                // Settled: the message gone from the queue, every row of the
+                // load sent, nothing processing.
+                let (h, q2, m2) = (hie.clone(), q.clone(), msg.clone());
+                let loads = cx
+                    .wait_until("the message deleted and the load sent", T, move || {
+                        let (h, q, msg) = (h.clone(), q2.clone(), m2.clone());
+                        async move {
+                            let _ = h.post_empty("/api/sources/sq/check-now").await?;
+                            let loads = source_loads(&h, "sq").await?;
+                            let settled = !q.remaining().contains(&msg)
+                                && loads.iter().any(|l| l["sent"] == 3)
+                                && loads.iter().all(|l| l["status"] != "processing");
+                            Ok(settled.then_some(loads))
+                        }
+                    })
+                    .await?;
+                let real: Vec<&Value> = loads
+                    .iter()
+                    .filter(|l| l["status"] != "duplicate")
+                    .collect();
+                cx.check(
+                    "ingest.ack_sqs.no_double_load",
+                    real.len() == 1
+                        && real[0]["records"] == 3
+                        && real[0]["sent"] == 3
+                        && loads
+                            .iter()
+                            .filter(|l| l["status"] == "duplicate")
+                            .all(|l| l["duplicate_of"] == real[0]["id"] && l["records"] == 0),
+                    format!("loads: {loads:?}"),
+                )?;
+                let ledger = hfs.ledger();
+                let mut keys: Vec<String> = ledger
+                    .values()
+                    .filter_map(|s| {
+                        s.resource["identifier"][0]["value"]
+                            .as_str()
+                            .map(str::to_string)
+                    })
+                    .collect();
+                keys.sort();
+                cx.check_eq(
+                    "ingest.ack_sqs.rows_delivered_once",
+                    keys,
+                    ["s1", "s2", "s3"].map(String::from).to_vec(),
+                )?;
+                let receives = receives_of(&q, &msg);
+                match at {
+                    SqsCrash::BeforeDelete => cx.check(
+                        "ingest.ack_sqs.redelivered_then_deleted",
+                        receives_before == 1 && receives == 2 && q.deleted() == vec![msg.clone()],
+                        format!(
+                            "receives {receives_before} then {receives}; deleted {:?}",
+                            q.deleted()
+                        ),
+                    )?,
+                    SqsCrash::BeforeArchive => {
+                        let keys = s3.keys();
+                        cx.check(
+                            "ingest.ack_sqs.archived_once_listed",
+                            !keys.contains(&"in/a.csv".to_string())
+                                && keys.iter().filter(|k| k.ends_with("-a.csv")).count() == 1
+                                && q.deleted() == vec![msg.clone()],
+                            format!("bucket {keys:?}; deleted {:?}", q.deleted()),
+                        )?;
+                    }
+                    SqsCrash::AfterDelete => cx.check(
+                        "ingest.ack_sqs.not_redelivered",
+                        receives_before == 1 && receives == 1 && loads.len() == 1,
+                        format!(
+                            "receives {receives_before} then {receives}; loads {}",
+                            loads.len()
+                        ),
+                    )?,
+                }
+                cx.note(format!(
+                    "{at:?}: {} load(s) after the restart: {:?}",
+                    loads.len(),
+                    loads
+                        .iter()
+                        .map(|l| l["status"].clone())
+                        .collect::<Vec<_>>()
+                ));
+                Ok(())
+            }),
+    );
+}
+
+fn sqs_acknowledgement(r: &mut Registry) {
+    sqs_kill(
+        r,
+        "ingest.ack.sqs_kill_before_delete",
+        SqsCrash::BeforeDelete,
+        "SIGKILL while the queue holds the delete of a message whose object is stored and archived: the message comes back, its object is gone, and it is deleted without a second load",
+    );
+    sqs_kill(
+        r,
+        "ingest.ack.sqs_kill_before_archive",
+        SqsCrash::BeforeArchive,
+        "SIGKILL once an announced object is stored but before it is archived or its message deleted: the listing at start finds it again as a duplicate of the stored load, and the message is deleted",
+    );
+    sqs_kill(
+        r,
+        "ingest.ack.sqs_kill_after_delete",
+        SqsCrash::AfterDelete,
+        "SIGKILL right after the queue deleted the message of a stored object: nothing comes back and nothing is loaded twice",
     );
 }
 

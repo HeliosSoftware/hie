@@ -1,6 +1,8 @@
 //! Scenario group: lifecycle. Clean stops on SIGTERM and SIGINT, idle and with
 //! a record in flight; SIGKILL while a batch is with HFS, then recovery without
-//! loss or a second create; pause and resume; a source replaced twice, and
+//! loss or a second create; SIGKILL at each step of a `$bulk-submit` (kick-off
+//! taken or not, status request, status poll) and of a manifest kick-off
+//! (taken or not), pinned by a request the HFS stand-in holds; pause and resume; a source replaced twice, and
 //! deleted and created again, while a record runs (one run per row, handed
 //! over in order); and two instances on one PostgreSQL store: holder and
 //! standby, a clean release, expiry after a kill (under libfaketime), state
@@ -13,11 +15,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::fakes::Fault;
+use crate::fakes::hfs::FakeHfs;
+use crate::fakes::hfs_bulk::FakeProvider;
+use crate::fakes::{Fault, Req};
 use crate::harness::Ctx;
 use crate::instance::Hie;
 #[allow(unused_imports)]
 use crate::registry::{Allow, Profile, Registry};
+use crate::scenarios::delivery::{ndjson, ndjson_source, param_str, provider, wait_for};
 use crate::scenarios::ingest::{
     events, json_of, records, rows, rt_source, wait_load, wait_no_processes, wait_path,
 };
@@ -29,6 +34,8 @@ const T: Duration = Duration::from_secs(20);
 pub fn register(r: &mut Registry) {
     signals(r);
     kills(r);
+    bulk_kills(r);
+    manifest_kills(r);
     pause(r);
     handover(r);
     multi(r);
@@ -150,6 +157,416 @@ fn kills(r: &mut Registry) {
                     "lifecycle.kill.created_once",
                     sorted,
                     ["r1", "r2", "r3", "r3-b"].map(String::from).to_vec(),
+                )?;
+                Ok(())
+            }),
+    );
+}
+
+// ---- SIGKILL on the bulk path ---------------------------------------------------
+
+/// Where a `$bulk-submit` is when the engine is killed: the HFS stand-in holds
+/// that request unanswered, so the crash point is pinned, never timed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BulkCrash {
+    /// HFS took the kick-off (fetched the manifest and stored the drop); its
+    /// answer never left.
+    KickoffTaken,
+    /// The kick-off reached HFS, which held it unread.
+    KickoffNotTaken,
+    /// HFS accepted the kick-off; the `$bulk-submit-status` request that
+    /// fetches the status URL is held.
+    StatusRequest,
+    /// The submission runs; a status poll is held.
+    StatusPoll,
+}
+
+const BULK_T: Duration = Duration::from_secs(25);
+
+fn is_kickoff(r: &Req) -> bool {
+    r.server == "hfs"
+        && r.method == "POST"
+        && r.path.trim_end_matches('/').ends_with("/$bulk-submit")
+}
+
+fn is_status_request(r: &Req) -> bool {
+    r.server == "hfs"
+        && r.method == "POST"
+        && r.path
+            .trim_end_matches('/')
+            .ends_with("/$bulk-submit-status")
+}
+
+fn is_status_poll(r: &Req) -> bool {
+    r.method == "GET" && r.path.starts_with("/status/")
+}
+
+/// Whether the request a crash point holds has reached the stand-in.
+fn held(hfs: &FakeHfs, at: BulkCrash) -> bool {
+    match at {
+        BulkCrash::KickoffTaken | BulkCrash::KickoffNotTaken => !hfs.manifest_kickoffs().is_empty(),
+        BulkCrash::StatusRequest => !hfs.status_requests().is_empty(),
+        BulkCrash::StatusPoll => !hfs.status_polls().is_empty(),
+    }
+}
+
+/// The `submissionId` of every kick-off that carried a manifest, in order.
+fn kickoff_ids(hfs: &FakeHfs) -> Vec<String> {
+    hfs.manifest_kickoffs()
+        .iter()
+        .map(|r| {
+            r.json()
+                .and_then(|b| param_str(&b, "submissionId"))
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn bulk_kill(r: &mut Registry, id: &'static str, at: BulkCrash, about: &'static str) {
+    r.add(
+        scn!(id)
+            .caps(&["lifecycle.kill_bulk"])
+            .about(about)
+            .allow(Allow::UncleanStop) // killed on purpose
+            .allow(Allow::EventLifecycle)
+            .run(move |cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let matcher: fn(&Req) -> bool = match at {
+                    BulkCrash::KickoffTaken | BulkCrash::KickoffNotTaken => is_kickoff,
+                    BulkCrash::StatusRequest => is_status_request,
+                    BulkCrash::StatusPoll => is_status_poll,
+                };
+                hfs.faults
+                    .push(matcher, Some(1), Fault::Hang(Duration::from_secs(60)));
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(ndjson_source("kb", json!({"method": "bulk_submit"})))
+                    .start()
+                    .await?;
+                let patients: Vec<Value> = ["kb1", "kb2", "kb3"]
+                    .iter()
+                    .map(|p| json!({"resourceType": "Patient", "id": p}))
+                    .collect();
+                cx.drop_file(&hie, "kb", "inbox/kb/d.ndjson", &ndjson(&patients))
+                    .await?;
+                let h = hfs.clone();
+                wait_for(&cx, "the request HFS holds", BULK_T, move || held(&h, at)).await?;
+                match at {
+                    BulkCrash::KickoffTaken => {
+                        // The stand-in applies the held kick-off as HFS would
+                        // have before its answer was lost.
+                        let req = hfs.manifest_kickoffs().remove(0);
+                        crate::fakes::hfs_bulk::handle_bulk_base(&hfs, &req).await;
+                        let subs = hfs.submissions();
+                        cx.check(
+                            "lifecycle.kill_bulk.taken_before_kill",
+                            subs.len() == 1
+                                && subs
+                                    .values()
+                                    .all(|s| s.completed && s.references.len() == 3),
+                            format!("submissions before the kill: {subs:?}"),
+                        )?;
+                    }
+                    BulkCrash::StatusRequest => {
+                        let subs = hfs.submissions();
+                        cx.check(
+                            "lifecycle.kill_bulk.accepted_before_kill",
+                            subs.len() == 1
+                                && subs.values().all(|s| s.completed && s.kickoffs == 1),
+                            format!("submissions before the kill: {subs:?}"),
+                        )?;
+                    }
+                    _ => {}
+                }
+                let polls_before = hfs.status_polls().len();
+                hie.kill().await?;
+                wait_no_processes(&cx, &hie).await?;
+                hie.start().await?;
+                let load = wait_named_load(&cx, &hie, "kb", "d.ndjson").await?;
+                cx.check_subset(
+                    "lifecycle.kill_bulk.settled",
+                    &load,
+                    &json!({"status": "done", "records": 3, "sent": 3, "rejected": 0}),
+                )?;
+                // Documented: the submissionId is derived from the files, so a
+                // drop sent again is refused by HFS instead of ingested twice.
+                let ids = kickoff_ids(&hfs);
+                let subs = hfs.submissions();
+                cx.check(
+                    "lifecycle.kill_bulk.same_submission",
+                    !ids.is_empty()
+                        && ids.iter().all(|i| !i.is_empty() && *i == ids[0])
+                        && subs.len() == 1,
+                    format!(
+                        "kick-off submissionIds {ids:?}; submissions at HFS {:?}",
+                        subs.keys().collect::<Vec<_>>()
+                    ),
+                )?;
+                let sub = subs.values().next().cloned().unwrap_or_default();
+                let manifest_reads = sub
+                    .fetches
+                    .iter()
+                    .filter(|f| f.url.ends_with("/manifest.json"))
+                    .count();
+                let ledger = hfs.ledger();
+                cx.check(
+                    "lifecycle.kill_bulk.ingested_once",
+                    manifest_reads == 1
+                        && ledger.len() == 3
+                        && ledger.values().all(|s| s.writes.len() == 1)
+                        && hfs.batches().is_empty(),
+                    format!(
+                        "manifest read {manifest_reads} time(s); ledger {:?}; batches {}",
+                        ledger
+                            .iter()
+                            .map(|(k, s)| (k.clone(), s.writes.len()))
+                            .collect::<Vec<_>>(),
+                        hfs.batches().len()
+                    ),
+                )?;
+                match at {
+                    BulkCrash::KickoffNotTaken => cx.check_eq(
+                        "lifecycle.kill_bulk.resent_after_restart",
+                        (ids.len(), sub.kickoffs),
+                        (2, 1),
+                    )?,
+                    BulkCrash::StatusPoll => cx.check(
+                        "lifecycle.kill_bulk.poll_resumed",
+                        ids.len() == 1 && hfs.status_polls().len() > polls_before,
+                        format!(
+                            "{} kick-off(s); status polls {polls_before} before the kill, {} after",
+                            ids.len(),
+                            hfs.status_polls().len()
+                        ),
+                    )?,
+                    _ => {}
+                }
+                cx.note(format!(
+                    "{at:?}: {} kick-off(s) carried the manifest, HFS answered {} of them",
+                    ids.len(),
+                    sub.kickoffs
+                ));
+                Ok(())
+            }),
+    );
+}
+
+fn bulk_kills(r: &mut Registry) {
+    bulk_kill(
+        r,
+        "lifecycle.kill.bulk_kickoff_taken",
+        BulkCrash::KickoffTaken,
+        "SIGKILL while HFS has taken a $bulk-submit kick-off whose answer never came: after a restart the drop is ingested once, under one submissionId, and the load settles",
+    );
+    bulk_kill(
+        r,
+        "lifecycle.kill.bulk_kickoff_not_taken",
+        BulkCrash::KickoffNotTaken,
+        "SIGKILL while HFS holds a $bulk-submit kick-off unread: after a restart it is sent again with the same submissionId and the drop is ingested once",
+    );
+    bulk_kill(
+        r,
+        "lifecycle.kill.bulk_status_request",
+        BulkCrash::StatusRequest,
+        "SIGKILL after HFS accepted a $bulk-submit kick-off, while the status URL is asked for: after a restart nothing is ingested twice and the load settles",
+    );
+    bulk_kill(
+        r,
+        "lifecycle.kill.bulk_status_poll",
+        BulkCrash::StatusPoll,
+        "SIGKILL while a $bulk-submit status poll is held: after a restart the same submission is polled to its receipts, nothing is submitted twice",
+    );
+}
+
+/// Waits until the load of `source` named `name` is settled.
+async fn wait_named_load(cx: &Ctx, hie: &Hie, source: &str, name: &str) -> Result<Value> {
+    crate::scenarios::delivery::wait_load(cx, hie, source, name, BULK_T).await
+}
+
+// ---- SIGKILL during a manifest kick-off -----------------------------------------
+
+fn manifest_def(id: &str) -> Value {
+    json!({"id": id, "name": format!("Manifest {id}"),
+           "source": {"type": "manifest", "poll_seconds": 1},
+           "format": "ndjson", "delivery": {"method": "bulk_submit"}})
+}
+
+/// The documented sentence of a manifest the FHIR server never received.
+const NOT_RECEIVED: &str = "the FHIR server did not receive this manifest; send it again";
+
+/// Starts a manifest source under libfaketime whose first kick-off HFS holds,
+/// sends a manifest with a `request_id`, and kills the engine while the
+/// kick-off is held; with `taken`, the stand-in first applies the kick-off as
+/// HFS would have. Returns the instance (started again), the stand-ins, the
+/// request body and the answer the killed request got.
+async fn manifest_kill(
+    cx: &Ctx,
+    source: &str,
+    taken: bool,
+) -> Result<(Hie, FakeHfs, FakeProvider, Value, String)> {
+    let hfs = cx.fake_hfs().await?;
+    hfs.faults
+        .push(is_kickoff, Some(1), Fault::Hang(Duration::from_secs(60)));
+    let prov = provider(cx).await?;
+    prov.export(
+        "kx",
+        &[
+            ("Patient", vec![json!({"resourceType": "Patient", "id": "kx-p1"}), json!({"resourceType": "Patient", "id": "kx-p2"})]),
+            ("Observation", vec![json!({"resourceType": "Observation", "id": "kx-o1", "status": "final", "code": {"text": "x"}})]),
+        ],
+    );
+    let hie = cx
+        .hie("hie")
+        .hfs(&hfs)
+        .source(manifest_def(source))
+        .faketime(chrono::Utc::now())
+        .start()
+        .await?;
+    let body = json!({"manifest_url": prov.url("/kx/manifest.json"), "request_id": "crash-1"});
+    let (h, b, path) = (
+        hie.clone(),
+        body.clone(),
+        format!("/api/sources/{source}/manifests"),
+    );
+    let sent = tokio::spawn(async move { h.post(&path, b).await });
+    let h = hfs.clone();
+    wait_for(cx, "the kick-off HFS holds", BULK_T, move || {
+        !h.manifest_kickoffs().is_empty()
+    })
+    .await?;
+    if taken {
+        let req = hfs.manifest_kickoffs().remove(0);
+        crate::fakes::hfs_bulk::handle_bulk_base(&hfs, &req).await;
+    }
+    hie.kill().await?;
+    let answer = match sent.await {
+        Ok(Ok(resp)) => format!("answered {}: {}", resp.status, resp.text()),
+        Ok(Err(e)) => format!("no answer: {e:#}"),
+        Err(e) => format!("no answer: {e}"),
+    };
+    hie.start().await?;
+    Ok((hie, hfs, prov, body, answer))
+}
+
+/// The loads `GET /api/sources/{id}/loads` lists.
+async fn listed(hie: &Hie, source: &str) -> Result<Vec<Value>> {
+    Ok(hie
+        .get_json(&format!("/api/sources/{source}/loads"))
+        .await?["loads"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
+/// Waits until the source lists one load that is no longer `processing`.
+async fn wait_listed_closed(cx: &Ctx, hie: &Hie, source: &str) -> Result<Value> {
+    let (h, s) = (hie.clone(), source.to_string());
+    cx.wait_until("the manifest load listed and closed", BULK_T, move || {
+        let (h, s) = (h.clone(), s.clone());
+        async move {
+            let loads = listed(&h, &s).await?;
+            Ok(match loads.as_slice() {
+                [l] if l["status"] != "processing" => Some(l.clone()),
+                _ => None,
+            })
+        }
+    })
+    .await
+}
+
+fn manifest_kills(r: &mut Registry) {
+    r.add(
+        scn!("lifecycle.kill.manifest_kickoff_taken")
+            .caps(&["lifecycle.kill_manifest"])
+            .about("SIGKILL while HFS has taken a manifest kick-off whose answer never came: the load stays unlisted (a retry with its request_id is in progress) until twice the kick-off timeout, then its source lists it, confirms it at HFS and settles it, with nothing sent again")
+            .allow(Allow::UncleanStop) // killed on purpose
+            .allow(Allow::EventLifecycle)
+            .allow(Allow::ExtraWrites) // HFS holds the provider's resources, not records
+            .run(|cx| async move {
+                let (hie, hfs, prov, body, answer) = manifest_kill(&cx, "mk", true).await?;
+                cx.check("lifecycle.kill_manifest.no_answer", answer.starts_with("no answer"), &answer)?;
+                cx.check_eq("lifecycle.kill_manifest.unlisted_in_send_window", listed(&hie, "mk").await?.len(), 0)?;
+                let again = hie.post("/api/sources/mk/manifests", body.clone()).await?;
+                cx.check(
+                    "lifecycle.kill_manifest.retry_in_progress",
+                    again.status == 409
+                        && again.json().is_ok_and(|v| v["code"] == "request_in_progress")
+                        && hfs.manifest_kickoffs().len() == 1,
+                    format!("{}: {}; kick-offs {}", again.status, again.text(), hfs.manifest_kickoffs().len()),
+                )?;
+                cx.clock(&hie).advance(Duration::from_secs(61))?;
+                let load = wait_listed_closed(&cx, &hie, "mk").await?;
+                cx.check(
+                    "lifecycle.kill_manifest.confirmed",
+                    load["status"] == "done"
+                        && load["sent"] == 3
+                        && load["rejected"] == 0
+                        && load["manifest"]["kickoff"] == "accepted"
+                        && load["manifest"]["request_id"] == "crash-1"
+                        && !hfs.status_requests().is_empty(),
+                    format!("load: {load}; status requests {}", hfs.status_requests().len()),
+                )?;
+                let id = load["id"].clone();
+                let last = hie.post("/api/sources/mk/manifests", body).await?;
+                cx.check(
+                    "lifecycle.kill_manifest.retry_answers_load",
+                    last.status == 200 && last.json().is_ok_and(|v| v["id"] == id),
+                    format!("{}: {}", last.status, last.text()),
+                )?;
+                let ledger = hfs.ledger();
+                cx.check(
+                    "lifecycle.kill_manifest.sent_once",
+                    hfs.manifest_kickoffs().len() == 1
+                        && hfs.submissions().len() == 1
+                        && prov.reads("/kx/manifest.json") == 1
+                        && ledger.len() == 3
+                        && ledger.values().all(|s| s.writes.len() == 1),
+                    format!(
+                        "kick-offs {}; submissions {}; manifest reads {}; ledger {:?}",
+                        hfs.manifest_kickoffs().len(),
+                        hfs.submissions().len(),
+                        prov.reads("/kx/manifest.json"),
+                        ledger.iter().map(|(k, s)| (k.clone(), s.writes.len())).collect::<Vec<_>>()
+                    ),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("lifecycle.kill.manifest_kickoff_not_taken")
+            .caps(&["lifecycle.kill_manifest_lost"])
+            .about("SIGKILL while HFS holds a manifest kick-off unread: after twice the kick-off timeout the source lists the load, HFS does not know it, and it ends unreadable as not received, with nothing sent again")
+            .allow(Allow::UncleanStop) // killed on purpose
+            .allow(Allow::EventLifecycle)
+            .allow(Allow::UnaccountedInputs)
+            .run(|cx| async move {
+                let (hie, hfs, prov, _body, answer) = manifest_kill(&cx, "ml", false).await?;
+                cx.check("lifecycle.kill_manifest_lost.no_answer", answer.starts_with("no answer"), &answer)?;
+                cx.check_eq("lifecycle.kill_manifest_lost.unlisted_in_send_window", listed(&hie, "ml").await?.len(), 0)?;
+                cx.clock(&hie).advance(Duration::from_secs(61))?;
+                let load = wait_listed_closed(&cx, &hie, "ml").await?;
+                cx.check_subset(
+                    "lifecycle.kill_manifest_lost.not_received",
+                    &load,
+                    &json!({"status": "unreadable", "failed": true, "error": NOT_RECEIVED,
+                            "manifest": {"kickoff": "not_received", "request_id": "crash-1"}}),
+                )?;
+                cx.check(
+                    "lifecycle.kill_manifest_lost.nothing_sent_again",
+                    hfs.manifest_kickoffs().len() == 1
+                        && hfs.submissions().is_empty()
+                        && prov.reads("/kx/manifest.json") == 0
+                        && hfs.ledger_len() == 0
+                        && !hfs.status_requests().is_empty(),
+                    format!(
+                        "kick-offs {}; submissions {}; manifest reads {}; status requests {}",
+                        hfs.manifest_kickoffs().len(),
+                        hfs.submissions().len(),
+                        prov.reads("/kx/manifest.json"),
+                        hfs.status_requests().len()
+                    ),
                 )?;
                 Ok(())
             }),

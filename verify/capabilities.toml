@@ -1446,6 +1446,12 @@ profiles = ["sqlite", "postgres"]
 assertions = ["ingest.ack.mllp_aa", "ingest.ack.mllp_stored", "ingest.ack.mllp_delivered"]
 
 [[capability]]
+id = "ingest.ack_sqs"
+summary = "An SQS message is the acknowledgement of its object: deleted only once the object is stored and archived; a SIGKILL before the archive or the delete brings the object back as a duplicate or the message back to be deleted, never a second load; after the delete nothing comes back"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack_sqs.stored_before_delete", "ingest.ack_sqs.stored_before_archive", "ingest.ack_sqs.stored_before_deleted", "ingest.ack_sqs.no_double_load", "ingest.ack_sqs.rows_delivered_once", "ingest.ack_sqs.redelivered_then_deleted", "ingest.ack_sqs.archived_once_listed", "ingest.ack_sqs.not_redelivered"]
+
+[[capability]]
 id = "ingest.ack_cursor"
 summary = "A database source's cursor moves only once rows are stored: a SIGKILL mid-pass loses no row"
 profiles = ["sqlite", "postgres"]
@@ -1581,6 +1587,24 @@ id = "lifecycle.kill_recovery"
 summary = "SIGKILL while HFS holds a batch: after a restart every row is delivered and each resource created once"
 profiles = ["sqlite", "postgres"]
 assertions = ["lifecycle.kill.no_loss", "lifecycle.kill.created_once"]
+
+[[capability]]
+id = "lifecycle.kill_bulk"
+summary = "SIGKILL at each step of a $bulk-submit (kick-off taken by HFS or not, status URL asked for, status poll): after a restart HFS ingests the drop once under one submissionId and the load settles from the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill_bulk.taken_before_kill", "lifecycle.kill_bulk.accepted_before_kill", "lifecycle.kill_bulk.settled", "lifecycle.kill_bulk.same_submission", "lifecycle.kill_bulk.ingested_once", "lifecycle.kill_bulk.resent_after_restart", "lifecycle.kill_bulk.poll_resumed"]
+
+[[capability]]
+id = "lifecycle.kill_manifest"
+summary = "SIGKILL while HFS has taken a manifest kick-off: the load stays unlisted and a retry with its request_id is in progress until twice the kick-off timeout; then its source lists it, confirms it at HFS and settles it, and the retry answers that load; nothing is sent twice"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill_manifest.no_answer", "lifecycle.kill_manifest.unlisted_in_send_window", "lifecycle.kill_manifest.retry_in_progress", "lifecycle.kill_manifest.confirmed", "lifecycle.kill_manifest.retry_answers_load", "lifecycle.kill_manifest.sent_once"]
+
+[[capability]]
+id = "lifecycle.kill_manifest_lost"
+summary = "SIGKILL while a manifest kick-off is held unread: after twice the kick-off timeout its source lists the load, HFS does not know it, and it ends unreadable as not received, with nothing sent again"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill_manifest_lost.no_answer", "lifecycle.kill_manifest_lost.unlisted_in_send_window", "lifecycle.kill_manifest_lost.not_received", "lifecycle.kill_manifest_lost.nothing_sent_again"]
 
 [[capability]]
 id = "lifecycle.pause"
