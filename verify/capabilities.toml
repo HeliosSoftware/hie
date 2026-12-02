@@ -375,6 +375,36 @@ assertions = ["delivery.bulk.backoff.sent", "delivery.bulk.backoff.attempts", "d
 covers = ["event:submission.attempt_failed"]
 
 [[capability]]
+id = "delivery.bulk.objects.presigned"
+summary = "$bulk-submit of a credentialed bucket's objects: pre-signed GETs valid url_ttl_seconds, read by HFS from the bucket, never served by the engine, no secret or signature leaked, archived after the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects.presigned.manifest_urls", "delivery.bulk.objects.presigned.no_secret_in_url", "delivery.bulk.objects.presigned.read_from_store", "delivery.bulk.objects.presigned.engine_never_serves", "delivery.bulk.objects.presigned.kept_until_receipts", "delivery.bulk.objects.presigned.settled", "delivery.bulk.objects.presigned.archived", "delivery.bulk.objects.presigned.signature_hidden"]
+
+[[capability]]
+id = "delivery.bulk.objects.public"
+summary = "$bulk-submit of an anonymous bucket's objects: public URLs, path style under endpoint with the key encoded once, nothing signed or written, nothing served by the engine"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["delivery.bulk.objects.public.settled", "delivery.bulk.objects.public.urls", "delivery.bulk.objects.public.read_from_bucket", "delivery.bulk.objects.public.unsigned", "delivery.bulk.objects.public.engine_never_serves"]
+
+[[capability]]
+id = "delivery.bulk.objects.store_staged"
+summary = "$bulk-submit of zip entries from a writable, signing bucket: staged in the bucket under {archive_prefix}/unpacked/, handed over pre-signed, cleared from unpacked/ after the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects.store_staged.written", "delivery.bulk.objects.store_staged.presigned", "delivery.bulk.objects.store_staged.engine_keeps_nothing", "delivery.bulk.objects.store_staged.sent", "delivery.bulk.objects.store_staged.cleared_after_receipts"]
+
+[[capability]]
+id = "delivery.bulk.objects.engine_staged"
+summary = "$bulk-submit from a read-only bucket: loose objects pre-signed, zip entries kept under bulk_dir and served by the engine, the bucket untouched, the engine's copies removed after the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects.engine_staged.mixed_manifest", "delivery.bulk.objects.engine_staged.served", "delivery.bulk.objects.engine_staged.sent", "delivery.bulk.objects.engine_staged.removed_after_receipts", "delivery.bulk.objects.engine_staged.bucket_untouched"]
+
+[[capability]]
+id = "delivery.bulk.objects.unshareable"
+summary = "$bulk-submit: a refusal is kept with its URLs cut to their origin; a store object retried after its source became a folder is rejected with the reason, never served, without stalling the folder's files"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["delivery.bulk.objects.unshareable.refusal_cut_to_origin", "delivery.bulk.objects.unshareable.refused_once", "delivery.bulk.objects.unshareable.retried", "delivery.bulk.objects.unshareable.rejected", "delivery.bulk.objects.unshareable.never_served", "delivery.bulk.objects.unshareable.not_stalled", "delivery.bulk.objects.unshareable.history"]
+
+[[capability]]
 id = "delivery.bulk.token_refresh"
 summary = "$bulk-submit: a status poll answered 401 drops the token; the next poll carries a fresh one"
 profiles = ["sqlite", "postgres"]
