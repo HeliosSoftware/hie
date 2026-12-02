@@ -585,29 +585,13 @@ impl Hie {
     }
 
     async fn cleanup_container(&self, id: &str) {
-        if let Mode::Docker { image, remote } = self.launch().mode {
+        if let Mode::Docker { remote, .. } = self.launch().mode {
             if remote {
                 // Copy the work directory back for the oracles and artifacts.
                 let _ = docker::run(&[
                     "cp",
                     &format!("{id}:{CONTAINER_WORK}/."),
                     &self.dir().display().to_string(),
-                ])
-                .await;
-            } else {
-                // Files written as root in the bind mount: hand them back.
-                let uid = unsafe { libc::getuid() };
-                let gid = unsafe { libc::getgid() };
-                let _ = docker::run(&[
-                    "run",
-                    "--rm",
-                    "--entrypoint",
-                    "sh",
-                    "-v",
-                    &format!("{}:/w", self.dir().display()),
-                    &image,
-                    "-c",
-                    &format!("chown -R {uid}:{gid} /w"),
                 ])
                 .await;
             }
@@ -618,26 +602,65 @@ impl Hie {
     /// Ends the instance at the end of a scenario if it still runs: SIGTERM and
     /// a clean exit within 10 s, recorded for the process-hygiene oracle.
     pub async fn finish(&self) -> Option<ExitRec> {
-        if self.is_running().await {
+        let rec = if self.is_running().await {
             self.stop().await.ok()
         } else {
             None
+        };
+        self.hand_back_files().await;
+        rec
+    }
+
+    /// Files a local container wrote as root in the bind mount go back to
+    /// this user once the scenario is over (not between restarts: the
+    /// engine refuses a key file that belongs to someone else).
+    async fn hand_back_files(&self) {
+        if let Mode::Docker {
+            image,
+            remote: false,
+        } = self.launch().mode
+        {
+            // Files written as root in the bind mount: hand them back.
+            let uid = unsafe { libc::getuid() };
+            let gid = unsafe { libc::getgid() };
+            let _ = docker::run(&[
+                "run",
+                "--rm",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{}:/w", self.dir().display()),
+                &image,
+                "-c",
+                &format!("chown -R {uid}:{gid} /w"),
+            ])
+            .await;
         }
     }
 
     // ---- files inside the instance -------------------------------------
 
     pub async fn write_file(&self, rel: &str, bytes: &[u8]) -> Result<()> {
-        if let Some(id) = self.remote_container().await {
-            let tmp = self.path(&format!("tmp/.upload-{}", rand::random::<u32>()));
-            std::fs::create_dir_all(tmp.parent().unwrap())?;
-            std::fs::write(&tmp, bytes)?;
+        // A running container owns its work directory (it runs as root, and
+        // a remote one has no bind mount): write through it.
+        if let Some(id) = self.running_container().await {
+            let upload =
+                std::env::temp_dir().join(format!("hie-verify-upload-{}", rand::random::<u64>()));
+            std::fs::write(&upload, bytes)?;
             let dst = format!("{CONTAINER_WORK}/{rel}");
+            let part = format!("{dst}.part{}", rand::random::<u32>());
             if let Some(parent) = Path::new(&dst).parent() {
                 let _ = docker::exec(&id, &["mkdir", "-p", &parent.display().to_string()]).await;
             }
-            docker::run(&["cp", &tmp.display().to_string(), &format!("{id}:{dst}")]).await?;
-            let _ = std::fs::remove_file(tmp);
+            let copied =
+                docker::run(&["cp", &upload.display().to_string(), &format!("{id}:{part}")]).await;
+            let _ = std::fs::remove_file(&upload);
+            copied?;
+            // Renamed in place, so a poll never sees half a file.
+            let mv = docker::exec(&id, &["mv", "-f", &part, &dst]).await?;
+            if !mv.status.success() {
+                bail!("moving {rel} into place in the container failed");
+            }
             return Ok(());
         }
         let p = self.path(rel);
@@ -717,12 +740,19 @@ impl Hie {
     }
 
     pub async fn remove_file(&self, rel: &str) -> Result<()> {
-        if let Some(id) = self.remote_container().await {
+        if let Some(id) = self.running_container().await {
             docker::exec(&id, &["rm", "-f", &format!("{CONTAINER_WORK}/{rel}")]).await?;
             return Ok(());
         }
         std::fs::remove_file(self.path(rel))?;
         Ok(())
+    }
+
+    async fn running_container(&self) -> Option<String> {
+        match self.inner.proc.lock().await.as_ref() {
+            Some(Proc::Docker(id)) => Some(id.clone()),
+            _ => None,
+        }
     }
 
     async fn remote_container(&self) -> Option<String> {
