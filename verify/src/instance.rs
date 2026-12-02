@@ -585,16 +585,14 @@ impl Hie {
     }
 
     async fn cleanup_container(&self, id: &str) {
-        if let Mode::Docker { remote, .. } = self.launch().mode {
-            if remote {
-                // Copy the work directory back for the oracles and artifacts.
-                let _ = docker::run(&[
-                    "cp",
-                    &format!("{id}:{CONTAINER_WORK}/."),
-                    &self.dir().display().to_string(),
-                ])
-                .await;
-            }
+        if let Mode::Docker { remote: true, .. } = self.launch().mode {
+            // Copy the work directory back for the oracles and artifacts.
+            let _ = docker::run(&[
+                "cp",
+                &format!("{id}:{CONTAINER_WORK}/."),
+                &self.dir().display().to_string(),
+            ])
+            .await;
         }
         docker::remove(id).await;
     }
