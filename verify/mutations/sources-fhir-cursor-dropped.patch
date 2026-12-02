@@ -1,0 +1,16 @@
+# mutation: a FHIR-server search ignores its cursor
+# scenario: sources.fhir_server.paging
+# profile: sqlite
+diff --git a/src/source.rs b/src/source.rs
+index 9b6f9bd..5e6a8f6 100644
+--- a/src/source.rs
++++ b/src/source.rs
+@@ -1158,7 +1158,7 @@ impl FhirServerSource {
+             "{}/{resource_type}?_sort=_lastUpdated&_count={}",
+             self.base, self.page_size
+         );
+-        if let Some(c) = &cursor {
++        if let Some(c) = cursor.as_ref().filter(|_| false) {
+             url.push_str(&format!("&_lastUpdated=gt{c}"));
+         }
+         let mut bytes = Vec::new();

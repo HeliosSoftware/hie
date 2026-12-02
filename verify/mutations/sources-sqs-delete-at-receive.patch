@@ -1,0 +1,16 @@
+# mutation: SQS announcements are deleted when received, before the store
+# scenario: sources.sqs.notifications
+# profile: sqlite
+diff --git a/src/source.rs b/src/source.rs
+index 9b6f9bd..f8ddfe5 100644
+--- a/src/source.rs
++++ b/src/source.rs
+@@ -711,7 +711,7 @@ impl ObjectSource {
+                 .to_string();
+             keys.push((notice.key, name, notice.size.unwrap_or(0)));
+         }
+-        self.receipts.lock().expect("receipts").extend(receipts);
++        queue.delete(&receipts).await?;
+         keys.sort();
+         keys.dedup_by(|a, b| a.0 == b.0);
+         Ok(keys)
