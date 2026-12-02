@@ -62,17 +62,22 @@ fn runtime(r: &mut Registry) {
                 hie.check_now("sel").await?;
                 cx.wait_loads_settled(&hie, "sel", 1, std::time::Duration::from_secs(20))
                     .await?;
-                let db = hie.path("data/hie.db");
-                let in_file = if db.exists() {
-                    let c = rusqlite::Connection::open(&db)?;
-                    c.query_row("SELECT COUNT(*) FROM files WHERE feed_id = 'sel'", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .unwrap_or(0)
-                } else {
-                    0
-                };
-                cx.check_eq("ingest.store_selection.sqlite_file_used", in_file, 1)?;
+                // Restarted without the variable, the configured SQLite store
+                // must hold the load it took.
+                hie.stop().await?;
+                hie.update_launch(|l| {
+                    l.env.remove("HIE_TEST_DATABASE_URL");
+                });
+                hie.start().await?;
+                let listed = hie.get_json("/api/sources/sel/loads").await?;
+                let n = listed["loads"]
+                    .as_array()
+                    .or_else(|| listed.as_array())
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                cx.check_eq("ingest.store_selection.sqlite_file_used", n, 1)?;
+                // And the PostgreSQL database it was never configured with
+                // gained no tables.
                 let (client, conn) =
                     tokio_postgres::connect(&throwaway, tokio_postgres::NoTls).await?;
                 tokio::spawn(async move {
@@ -80,7 +85,7 @@ fn runtime(r: &mut Registry) {
                 });
                 let schemas = client
                     .query(
-                        "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'hie_test_%'",
+                        "SELECT table_schema, table_name FROM information_schema.tables                          WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
                         &[],
                     )
                     .await?;
