@@ -127,17 +127,38 @@ pub async fn run(repo: &Path, only: &[String], log: &str) -> Result<i32> {
             errors.push(format!("{}: the patch no longer applies to src/", m.name));
             continue;
         }
-        let st = Command::new("cargo")
-            .args(["build", "--bin", "hie", "-p", "helios-hie", "--target-dir"])
-            .arg(&target_dir)
+        let no_secrets = m.profile == "no-secrets";
+        let mut build = Command::new("cargo");
+        build.args(["build", "--bin", "hie", "-p", "helios-hie"]);
+        if no_secrets {
+            build.arg("--no-default-features");
+        }
+        let st = build
+            .arg("--target-dir")
+            .arg(if no_secrets {
+                target_dir.join("no-secrets")
+            } else {
+                target_dir.clone()
+            })
             .current_dir(&tree)
             .status()?;
         if !st.success() {
             errors.push(format!("{}: the mutant does not build", m.name));
             continue;
         }
-        let bin = target_dir.join("debug/hie");
+        let bin = if no_secrets {
+            target_dir.join("no-secrets/debug/hie")
+        } else {
+            target_dir.join("debug/hie")
+        };
         let mut cmd = Command::new(&me);
+        cmd.env_remove("HIE_VERIFY_BINARY")
+            .env_remove("HIE_VERIFY_NO_SECRETS_BINARY");
+        if no_secrets {
+            // The no-secrets profile runs the mutant; the default build is
+            // only the bundle's launcher and is not exercised.
+            cmd.arg("--no-secrets-binary").arg(&bin);
+        }
         cmd.arg("run")
             .arg("--binary")
             .arg(&bin)

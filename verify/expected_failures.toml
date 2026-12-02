@@ -1,0 +1,18 @@
+# Confirmed engine bugs, kept as strict expected failures: each scenario must
+# fail at exactly the named assertion (its first failure) on the listed
+# profiles. A pass, or a failure at another assertion, fails the run.
+#
+# Fields: id, scenario, assertion, profiles, review_date (YYYY-MM-DD),
+# summary, engine_refs (`src/<file>.rs:<line>[-<line>]`).
+
+# ==== group: sources ====
+
+# ==== end group: sources ====
+
+# ==== group: delivery ====
+
+# ==== end group: delivery ====
+
+# ==== group: runtime ====
+
+# ==== end group: runtime ====

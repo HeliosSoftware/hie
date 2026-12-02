@@ -89,8 +89,12 @@ pub struct Selection {
     capabilities: Vec<String>,
     /// A built `hie` binary (its runtime is taken from this checkout or the
     /// directory next to it).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, env = "HIE_VERIFY_BINARY")]
     binary: Option<PathBuf>,
+    /// A built `--no-default-features` `hie` binary for the no-secrets
+    /// profile (default: built from this checkout).
+    #[arg(long, global = true, env = "HIE_VERIFY_NO_SECRETS_BINARY")]
+    no_secrets_binary: Option<PathBuf>,
     /// A release archive (`hie-<version>-<target>.tar.gz`).
     #[arg(long, global = true)]
     archive: Option<PathBuf>,
@@ -465,6 +469,9 @@ async fn prepare_env(
         let (bin, _) = build_engine(repo, false)?;
         Target::binary(bin, repo.to_path_buf())
     };
+    if need_ns && target.no_secrets_bin.is_none() {
+        target.no_secrets_bin = sel.no_secrets_binary.clone();
+    }
     if need_ns && target.no_secrets_bin.is_none() && sel.image.is_none() {
         let (_, ns) = build_engine(repo, true)?;
         target.no_secrets_bin = ns;

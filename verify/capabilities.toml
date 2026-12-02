@@ -5,6 +5,10 @@
 # kind, a metric, ...) that no entry `covers`.
 #
 # Fields: id, summary, profiles, assertions, covers, supersedes (tests/ files).
+# Capability ids start with their scenario group (`sources.`, `delivery.`, ...).
+# Each group keeps its entries between its own markers.
+
+# ==== group: core ====
 
 [[capability]]
 id = "api.health"
@@ -20,3 +24,57 @@ profiles = ["sqlite", "postgres"]
 assertions = ["delivery.rest.load_done", "delivery.rest.all_sent", "delivery.rest.one_batch", "delivery.rest.put_entries", "delivery.rest.ledger"]
 covers = ["delivery_method:rest"]
 supersedes = ["tests/pipeline.rs"]
+
+# ==== end group: core ====
+
+# ==== group: sources ====
+# Declarations to cover: source_type:{folder,s3,fhir_server,database,mllp,manifest},
+# format:{csv,ndjson,fhir_bundle,fhir,hl7v2}, fhir_auth:{bearer,client_credentials},
+# alert_kind:{listener,unreadable_file}, route:POST /api/sources/test, env:AWS_*.
+
+# ==== end group: sources ====
+
+# ==== group: delivery ====
+# Declarations to cover: delivery_method:bulk_submit, bulk_from:{auto,source_objects,transformed},
+# event:{record.delivered,record.attempt_failed,record.recovered,submission.*},
+# alert_kind:delivery, route:GET /bulk/{token}/manifest.json,
+# route:GET /bulk/{token}/files/{file_id}, route:POST /api/sources/{id}/manifests.
+
+# ==== end group: delivery ====
+
+# ==== group: alerts-events ====
+# Declarations to cover: alert_condition:{silence,missing_by,rejected_share,unreachable},
+# alert_kind:rejected_records, env:HIE_ALERT_WEBHOOK_{URL,SECRET}, metric:hie_alerts_total,
+# event:{load.received,load.finished,load.duplicate,load.unreadable,record.rejected},
+# route:{GET,POST /api/alert-rules; GET,PUT,DELETE /api/alert-rules/{id}; GET /api/alerts;
+# GET /api/events; GET /api/checks/{id}; POST /api/sources/{id}/check-now;
+# GET /api/sources/{id}/stats; GET /api/sources/{id}/failures}.
+
+# ==== end group: alerts-events ====
+
+# ==== group: api-cli ====
+# Declarations to cover: route:{GET,POST /api/sources; GET,PUT,DELETE /api/sources/{id};
+# POST /api/sources/{id}/pause; POST /api/sources/{id}/resume; GET /api/monitoring/status;
+# GET /metrics; GET /api/sources/{id}/files; GET /api/sources/{id}/loads; GET /api/loads;
+# GET /api/loads/{file_id}}, metric:{hie_records,hie_source_paused,
+# hie_source_last_received_timestamp_seconds}, cli:{run,check},
+# env:{HIE_CONFIG,HIE_LOG,HIE_RUNTIME_DIR,HIE_RUNTIME_URL,HIE_INSTANCE_ID}.
+
+# ==== end group: api-cli ====
+
+# ==== group: auth-secrets ====
+# Declarations to cover: scope:{hie/read,hie/manage,hie/transforms,hie/*},
+# env:HIE_AUTH_{ENABLED,JWKS_URL,ISSUER,AUDIENCE,ALGORITHMS,JWKS_MIN_REFRESH_INTERVAL},
+# env:HIE_FHIR_{TOKEN_URL,CLIENT_ID,CLIENT_SECRET,SCOPE}, env:HIE_SECRET_KEY{,_FILE},
+# alert_kind:{credential,definition}, route:{GET,POST /api/secrets; GET,PUT,DELETE /api/secrets/{id}}.
+
+# ==== end group: auth-secrets ====
+
+# ==== group: runtime ====
+# Declarations to cover: route:{GET /api/transforms; GET,PUT /api/transforms/{name};
+# POST /api/transforms/{name}/try; GET /api/records; GET /api/records/{id};
+# POST /api/records/{id}/reprocess; POST /api/loads/{file_id}/retry},
+# event:{load.retried,record.retried}, env:{HIE_TERMINOLOGY_SERVER,HIE_TERMINOLOGY_TOKEN,
+# HIE_DATABASE_URL,HIE_TEST_DATABASE_URL}.
+
+# ==== end group: runtime ====
