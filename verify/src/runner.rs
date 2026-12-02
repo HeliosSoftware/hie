@@ -1,0 +1,431 @@
+//! Runs a selection of scenarios in parallel, each in a fresh environment:
+//! its body, the guard (oracles), goldens, expected failures, artifacts.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::harness::{Ctx, RunEnv};
+use crate::registry::{Profile, Scenario};
+use crate::report::{self, Failure, FailureKind, Format, RunReport, ScenarioResult, Status};
+
+/// A strict expected failure: the scenario must fail at exactly this assertion.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ExpectedFailure {
+    pub id: String,
+    pub scenario: String,
+    pub assertion: String,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    pub review_date: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub engine_refs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ExpectedFailures {
+    #[serde(default)]
+    pub expected_failure: Vec<ExpectedFailure>,
+}
+
+impl ExpectedFailures {
+    pub fn load(repo: &std::path::Path) -> Result<ExpectedFailures> {
+        let p = repo.join("verify/expected_failures.toml");
+        if !p.exists() {
+            return Ok(ExpectedFailures::default());
+        }
+        Ok(toml::from_str(&std::fs::read_to_string(p)?)?)
+    }
+
+    pub fn find(&self, scenario: &str, profile: Profile) -> Option<&ExpectedFailure> {
+        self.expected_failure.iter().find(|x| {
+            x.scenario == scenario
+                && (x.profiles.is_empty() || x.profiles.iter().any(|p| p == profile.name()))
+        })
+    }
+}
+
+pub struct RunOpts {
+    pub jobs: usize,
+    pub retries: u32,
+    pub soak: u32,
+    pub format: Format,
+    pub xfails: ExpectedFailures,
+}
+
+/// What one scenario run produced besides its result (for differential runs).
+pub struct RunOutput {
+    pub result: ScenarioResult,
+    pub transcripts: BTreeMap<String, Value>,
+}
+
+pub async fn run_all(
+    env: Arc<RunEnv>,
+    items: Vec<(Scenario, Profile)>,
+    opts: &RunOpts,
+) -> (
+    Vec<ScenarioResult>,
+    BTreeMap<String, BTreeMap<String, Value>>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(opts.jobs.max(1)));
+    let mut set = tokio::task::JoinSet::new();
+    let rounds = opts.soak.max(1);
+    for (idx, (s, p)) in items.into_iter().enumerate() {
+        let env = env.clone();
+        let sem = sem.clone();
+        let xf = opts.xfails.find(s.id, p).cloned();
+        let retries = opts.retries;
+        set.spawn(async move {
+            let mut results = Vec::new();
+            let mut transcripts = BTreeMap::new();
+            for round in 0..rounds {
+                let mut attempt = 0;
+                loop {
+                    let permit = sem.clone().acquire_owned().await.expect("semaphore");
+                    let out =
+                        run_one(env.clone(), s.clone(), p, round * 100 + attempt, xf.clone()).await;
+                    drop(permit);
+                    let ok = out.result.ok();
+                    transcripts = out.transcripts;
+                    results.push(out.result);
+                    if ok || attempt >= retries {
+                        break;
+                    }
+                    attempt += 1;
+                }
+            }
+            (idx, results, format!("{}/{}", s.id, p.name()), transcripts)
+        });
+    }
+    let mut collected = Vec::new();
+    let mut all_transcripts = BTreeMap::new();
+    while let Some(j) = set.join_next().await {
+        if let Ok((idx, results, key, tr)) = j {
+            for r in &results {
+                report::print_result(opts.format, r);
+            }
+            collected.push((idx, results));
+            all_transcripts.insert(key, tr);
+        }
+    }
+    collected.sort_by_key(|(i, _)| *i);
+    (
+        collected.into_iter().flat_map(|(_, r)| r).collect(),
+        all_transcripts,
+    )
+}
+
+fn slug(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub async fn run_one(
+    env: Arc<RunEnv>,
+    s: Scenario,
+    profile: Profile,
+    attempt: u32,
+    xf: Option<ExpectedFailure>,
+) -> RunOutput {
+    let started = Instant::now();
+    let base = env
+        .out
+        .join(format!("{}.{}.{attempt}", slug(s.id), profile.name()));
+    let root = base.join("work");
+    let artifacts = base.join("artifacts");
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::create_dir_all(&artifacts);
+    let location = format!("{}:{}", s.file, s.line);
+    let repro_cmd = format!(
+        "{} --scenario {} --profile {}",
+        env.repro_prefix,
+        s.id,
+        profile.name()
+    );
+    let mut result = ScenarioResult {
+        scenario: s.id.to_string(),
+        profile: profile.name().to_string(),
+        capabilities: s.capabilities.iter().map(|c| c.to_string()).collect(),
+        status: Status::Pass,
+        attempt,
+        duration_ms: 0,
+        budget_ms: s.budget.as_millis(),
+        failures: Vec::new(),
+        assertions: Vec::new(),
+        location,
+        repro_cmd,
+        artifact_dir: artifacts.display().to_string(),
+        expected_failure: xf.as_ref().map(|x| x.id.clone()),
+    };
+
+    // An isolated database per scenario on PostgreSQL.
+    let mut pg_db = None;
+    if profile.uses_postgres() {
+        match &env.pg {
+            Some(pg) => match pg.create_db().await {
+                Ok(url) => pg_db = Some(url),
+                Err(e) => {
+                    result.status = Status::Error;
+                    result.failures.push(Failure::setup(format!("{e:#}")));
+                    return RunOutput {
+                        result,
+                        transcripts: BTreeMap::new(),
+                    };
+                }
+            },
+            None => {
+                result.status = Status::Error;
+                result.failures.push(Failure::setup(
+                    "the postgres profile needs PostgreSQL (none was provisioned)",
+                ));
+                return RunOutput {
+                    result,
+                    transcripts: BTreeMap::new(),
+                };
+            }
+        }
+    }
+
+    let cx = Ctx::new(
+        env.clone(),
+        s.clone(),
+        profile,
+        root.clone(),
+        artifacts.clone(),
+        pg_db.clone(),
+    );
+    let run = s.run.clone().expect("run fn");
+    let body = tokio::time::timeout(s.budget, run(cx.clone())).await;
+    let mut failures: Vec<Failure> = Vec::new();
+    let mut setup_error = false;
+    match body {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let f = report::classify(&e);
+            setup_error = f.kind == FailureKind::Setup;
+            failures.push(f);
+        }
+        Err(_) => failures.push(Failure::timeout(format!(
+            "the scenario did not finish within its budget of {:?}",
+            s.budget
+        ))),
+    }
+
+    // The guard: observe, stop, then the oracles.
+    if !setup_error {
+        let mut obs = Vec::new();
+        for h in cx.instances() {
+            obs.push(crate::oracles::observe(&h).await);
+        }
+        for (h, o) in cx.instances().iter().zip(obs.iter_mut()) {
+            o.exit = h.finish().await;
+        }
+        let violations = crate::oracles::check_all(&cx, &obs).await;
+        failures.extend(crate::oracles::failures(violations));
+        if failures.is_empty() && env.check_goldens {
+            failures.extend(crate::golden::compare(&cx, &env));
+        }
+        if failures.is_empty() {
+            cx.transcript(
+                "event_log",
+                Value::Array(
+                    obs.iter()
+                        .flat_map(|o| o.events.clone())
+                        .map(strip_event)
+                        .collect(),
+                ),
+            );
+        }
+    } else {
+        for h in cx.instances() {
+            let _ = h.finish().await;
+        }
+    }
+    for f in &mut failures {
+        if f.location.is_none() {
+            f.location = Some(result.location.clone());
+        }
+    }
+
+    result.assertions = cx.assertions();
+    result.status = if setup_error {
+        Status::Error
+    } else if let Some(x) = &xf {
+        match failures.first() {
+            None => {
+                failures.push(Failure::new(
+                    FailureKind::Xpass,
+                    format!(
+                        "expected failure {} ({}) passed: the bug may be fixed; remove it from verify/expected_failures.toml",
+                        x.id, x.summary
+                    ),
+                ));
+                Status::Xpass
+            }
+            Some(f) if f.assertion.as_deref() == Some(x.assertion.as_str()) => Status::Xfail,
+            Some(_) => Status::Fail,
+        }
+    } else if failures.is_empty() {
+        Status::Pass
+    } else {
+        Status::Fail
+    };
+    result.failures = failures;
+    result.duration_ms = started.elapsed().as_millis();
+    write_artifacts(&cx, &result);
+    let transcripts = cx.transcripts();
+    // Clean up passing runs unless asked to keep them.
+    if result.ok() && !env.keep {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    if let (Some(pg), Some(url)) = (&env.pg, &pg_db)
+        && (result.ok() || !env.keep)
+    {
+        pg.drop_db(url).await;
+    }
+    RunOutput {
+        result,
+        transcripts,
+    }
+}
+
+/// Events without the fields that vary between two runs of the same input.
+fn strip_event(mut e: Value) -> Value {
+    if let Some(o) = e.as_object_mut() {
+        o.remove("at");
+        o.remove("id");
+        if let Some(d) = o.get_mut("detail").and_then(Value::as_object_mut) {
+            d.remove("next_attempt_at");
+        }
+    }
+    e
+}
+
+fn write_artifacts(cx: &Ctx, result: &ScenarioResult) {
+    let dir = cx.artifacts().to_path_buf();
+    let jsonl = |name: &str, items: Vec<Value>| {
+        let mut s = String::new();
+        for i in items {
+            s.push_str(&i.to_string());
+            s.push('\n');
+        }
+        let _ = std::fs::write(dir.join(name), s);
+    };
+    jsonl(
+        "api_trace.jsonl",
+        cx.trace()
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+            .collect(),
+    );
+    let mut hfs = Vec::new();
+    for h in cx.hfs_list() {
+        for r in h.all.all() {
+            hfs.push(serde_json::to_value(&r).unwrap_or(Value::Null));
+        }
+    }
+    jsonl("hfs_requests.jsonl", hfs);
+    let mut hooks = Vec::new();
+    for w in cx.webhooks() {
+        for r in w.server.journal.all() {
+            hooks.push(serde_json::to_value(&r).unwrap_or(Value::Null));
+        }
+    }
+    jsonl("webhooks.jsonl", hooks);
+    let mut other = Vec::new();
+    for s in cx.servers() {
+        if s.name().starts_with("hfs") || s.name() == "webhook" {
+            continue;
+        }
+        for r in s.requests() {
+            other.push(serde_json::to_value(&r).unwrap_or(Value::Null));
+        }
+    }
+    jsonl("stand_in_requests.jsonl", other);
+    for h in cx.instances() {
+        let _ = std::fs::copy(
+            h.path("hie.yaml"),
+            dir.join(format!("{}.hie.yaml", h.name())),
+        );
+    }
+    if cx.instances().len() == 1 {
+        let h = &cx.instances()[0];
+        let _ = std::fs::copy(h.log_file(), dir.join("hie.log"));
+        let _ = std::fs::copy(h.path("hie.yaml"), dir.join("hie.yaml"));
+    }
+    let _ = std::fs::write(
+        dir.join("result.json"),
+        serde_json::to_vec_pretty(result).unwrap_or_default(),
+    );
+    let notes = cx.notes();
+    if !notes.is_empty() {
+        let _ = std::fs::write(dir.join("notes.txt"), notes.join("\n"));
+    }
+}
+
+/// Builds the final report and prints its summary.
+pub fn finish_report(
+    results: Vec<ScenarioResult>,
+    target: &str,
+    tier: Option<&str>,
+    started: Instant,
+    notes: Vec<String>,
+) -> RunReport {
+    RunReport {
+        tier: tier.map(str::to_string),
+        target: target.to_string(),
+        started_at: chrono::Utc::now().to_rfc3339(),
+        duration_ms: started.elapsed().as_millis(),
+        results,
+        notes,
+    }
+}
+
+pub fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+}
+
+pub fn results_path(repo: &std::path::Path, tag: &str) -> PathBuf {
+    repo.join("target/hie-verify/results")
+        .join(format!("{tag}.json"))
+}
+
+pub fn budget_note(tier: crate::registry::Tier, took: Duration) -> Option<String> {
+    tier.budget().map(|b| {
+        if took <= b {
+            format!(
+                "tier {} took {:.1} s, within its budget of {} s",
+                tier.name(),
+                took.as_secs_f64(),
+                b.as_secs()
+            )
+        } else {
+            format!(
+                "tier {} took {:.1} s, OVER its budget of {} s",
+                tier.name(),
+                took.as_secs_f64(),
+                b.as_secs()
+            )
+        }
+    })
+}

@@ -1,0 +1,22 @@
+# The capability catalog: every public capability of HIE, the profiles it must
+# be proven in, and the named assertions that prove it. `cargo verify coverage
+# --strict` fails when a capability has no executed passing assertion in a
+# required profile, and when the engine declares something (a route, an event
+# kind, a metric, ...) that no entry `covers`.
+#
+# Fields: id, summary, profiles, assertions, covers, supersedes (tests/ files).
+
+[[capability]]
+id = "api.health"
+summary = "GET /health: status, service, version, uptime, timestamps, secrets backend and key id; open without a token"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["api.health.status_ok", "api.health.service", "api.health.fields", "api.health.secrets_backend"]
+covers = ["route:GET /health"]
+
+[[capability]]
+id = "delivery.rest.batch"
+summary = "REST delivery: batch Bundles of PUT entries, one per record"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.load_done", "delivery.rest.all_sent", "delivery.rest.one_batch", "delivery.rest.put_entries", "delivery.rest.ledger"]
+covers = ["delivery_method:rest"]
+supersedes = ["tests/pipeline.rs"]

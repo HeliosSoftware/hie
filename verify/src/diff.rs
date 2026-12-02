@@ -1,0 +1,256 @@
+//! JSON-path differences, and the differential mode: the same scenarios,
+//! seeds and fault schedules against a baseline and a candidate, compared on
+//! their normalised transcripts.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Every difference between two JSON values, as `$.path: expected X, got Y`.
+pub fn json_diff(expected: &Value, actual: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    walk("$", expected, actual, &mut out);
+    out
+}
+
+fn short(v: &Value) -> String {
+    let s = v.to_string();
+    if s.len() > 160 {
+        format!(
+            "{}…",
+            &s[..s.char_indices().nth(160).map(|(i, _)| i).unwrap_or(s.len())]
+        )
+    } else {
+        s
+    }
+}
+
+fn walk(path: &str, e: &Value, a: &Value, out: &mut Vec<String>) {
+    match (e, a) {
+        (Value::Object(eo), Value::Object(ao)) => {
+            for (k, ev) in eo {
+                let p = format!("{path}.{k}");
+                match ao.get(k) {
+                    Some(av) => walk(&p, ev, av, out),
+                    None => out.push(format!("{p}: expected {}, missing", short(ev))),
+                }
+            }
+            for (k, av) in ao {
+                if !eo.contains_key(k) {
+                    out.push(format!("{path}.{k}: unexpected {}", short(av)));
+                }
+            }
+        }
+        (Value::Array(ea), Value::Array(aa)) => {
+            for i in 0..ea.len().max(aa.len()) {
+                let p = format!("{path}[{i}]");
+                match (ea.get(i), aa.get(i)) {
+                    (Some(x), Some(y)) => walk(&p, x, y, out),
+                    (Some(x), None) => out.push(format!("{p}: expected {}, missing", short(x))),
+                    (None, Some(y)) => out.push(format!("{p}: unexpected {}", short(y))),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ if e == a => {}
+        _ => out.push(format!("{path}: expected {}, got {}", short(e), short(a))),
+    }
+}
+
+/// Differences where `expected`'s members are missing or different in
+/// `actual`; members only in `actual` are fine.
+pub fn subset_diff(path: &str, expected: &Value, actual: &Value, out: &mut Vec<String>) {
+    match (expected, actual) {
+        (Value::Object(eo), Value::Object(ao)) => {
+            for (k, ev) in eo {
+                let p = format!("{path}.{k}");
+                match ao.get(k) {
+                    Some(av) => subset_diff(&p, ev, av, out),
+                    None => out.push(format!("{p}: expected {}, missing", short(ev))),
+                }
+            }
+        }
+        _ if expected == actual => {}
+        _ => out.push(format!(
+            "{path}: expected {}, got {}",
+            short(expected),
+            short(actual)
+        )),
+    }
+}
+
+/// An intended difference between the baseline and the candidate.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AllowedDelta {
+    pub scenario: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// A JSON path prefix in the transcript (`golden.hfs_requests[0].body`).
+    pub field: String,
+    #[serde(default)]
+    pub old: Option<Value>,
+    #[serde(default)]
+    pub new: Option<Value>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct AllowFile {
+    #[serde(default)]
+    pub allow: Vec<AllowedDelta>,
+}
+
+pub fn load_allow(path: Option<&Path>) -> Result<AllowFile> {
+    match path {
+        None => Ok(AllowFile::default()),
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            Ok(serde_yaml::from_str(&text)?)
+        }
+    }
+}
+
+/// The transcripts of one side: `scenario/profile` → name → value.
+pub type Transcripts = BTreeMap<String, BTreeMap<String, Value>>;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DiffFinding {
+    pub scenario: String,
+    pub profile: String,
+    pub transcript: String,
+    pub differences: Vec<String>,
+}
+
+/// Compares two sides. Returns the unexpected differences and the scenarios
+/// only one side has.
+pub fn compare(
+    base: &Transcripts,
+    cand: &Transcripts,
+    allow: &AllowFile,
+) -> (Vec<DiffFinding>, Vec<String>) {
+    let mut findings = Vec::new();
+    let mut only = Vec::new();
+    for (key, ct) in cand {
+        let Some(bt) = base.get(key) else {
+            only.push(format!(
+                "{key}: new in the candidate (absent from the baseline)"
+            ));
+            continue;
+        };
+        let (scenario, profile) = key.split_once('/').unwrap_or((key, ""));
+        let names: std::collections::BTreeSet<&String> = bt.keys().chain(ct.keys()).collect();
+        for name in names {
+            let e = bt.get(name).cloned().unwrap_or(Value::Null);
+            let a = ct.get(name).cloned().unwrap_or(Value::Null);
+            let diffs: Vec<String> = json_diff(&e, &a)
+                .into_iter()
+                .filter(|d| !allowed(allow, scenario, profile, name, d))
+                .collect();
+            if !diffs.is_empty() {
+                findings.push(DiffFinding {
+                    scenario: scenario.to_string(),
+                    profile: profile.to_string(),
+                    transcript: name.clone(),
+                    differences: diffs,
+                });
+            }
+        }
+    }
+    for key in base.keys() {
+        if !cand.contains_key(key) {
+            only.push(format!("{key}: only in the baseline"));
+        }
+    }
+    (findings, only)
+}
+
+fn allowed(allow: &AllowFile, scenario: &str, profile: &str, name: &str, d: &str) -> bool {
+    allow.allow.iter().any(|a| {
+        a.scenario == scenario
+            && a.profile.as_deref().is_none_or(|p| p == profile)
+            && {
+                let full = format!("$.{}", a.field.trim_start_matches("$."));
+                let path = d.split(':').next().unwrap_or_default();
+                let local = format!("$.{name}{}", path.trim_start_matches('$'));
+                local.starts_with(&full) || path.starts_with(&full)
+            }
+            && a.new.as_ref().is_none_or(|n| d.contains(&n.to_string()))
+    })
+}
+
+/// Resolves `--baseline <ref|path>` to a binary and its bundle directory,
+/// building a ref in a scratch worktree cached by SHA.
+pub fn resolve_baseline(
+    repo: &Path,
+    spec: &str,
+    features_off: bool,
+) -> Result<(PathBuf, PathBuf, String)> {
+    let p = Path::new(spec);
+    if p.is_file() {
+        let bundle = p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let bundle = if bundle.join("hie_runtime").is_dir() {
+            bundle
+        } else {
+            repo.to_path_buf()
+        };
+        return Ok((p.to_path_buf(), bundle, spec.to_string()));
+    }
+    if p.is_dir() && p.join("hie").is_file() {
+        return Ok((p.join("hie"), p.to_path_buf(), spec.to_string()));
+    }
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &format!("{spec}^{{commit}}")])
+        .current_dir(repo)
+        .output()?;
+    if !out.status.success() {
+        bail!("--baseline {spec}: not a file, a directory with `hie`, or a git ref");
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let dir = repo.join("target/hie-verify-baselines").join(&sha);
+    let tree = dir.join("src");
+    if !tree.join("Cargo.toml").is_file() {
+        std::fs::create_dir_all(&dir)?;
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(repo)
+            .status();
+        let st = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                &tree.display().to_string(),
+                &sha,
+            ])
+            .current_dir(repo)
+            .status()?;
+        if !st.success() {
+            bail!("could not check out {sha} into {}", tree.display());
+        }
+    }
+    let target_dir = dir.join("target");
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--bin", "hie", "-p", "helios-hie", "--target-dir"])
+        .arg(&target_dir)
+        .current_dir(&tree);
+    if features_off {
+        cmd.arg("--no-default-features");
+    }
+    eprintln!(
+        "hie-verify: building the baseline {sha} in {}",
+        tree.display()
+    );
+    let st = cmd.status()?;
+    if !st.success() {
+        bail!("building the baseline {sha} failed");
+    }
+    Ok((target_dir.join("debug/hie"), tree, sha))
+}

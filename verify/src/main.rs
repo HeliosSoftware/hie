@@ -1,0 +1,720 @@
+//! `cargo verify`: black-box verification of HIE. One front door: builds
+//! `hie` if needed, runs the `core` tier with the global oracles, then checks
+//! capability coverage. Exit 0 pass, 1 regression/oracle/coverage/golden
+//! failure, 2 environment or harness error.
+
+mod coverage;
+mod diff;
+mod fakes;
+mod golden;
+mod harness;
+mod instance;
+mod mutate;
+mod normalize;
+mod oracles;
+mod pg;
+mod registry;
+mod report;
+mod runner;
+mod scaffold;
+mod scenarios;
+mod selfcheck;
+mod target;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+
+use crate::harness::RunEnv;
+use crate::registry::{Profile, Registry, Tier};
+use crate::report::Format;
+use crate::target::Target;
+
+#[derive(Parser)]
+#[command(
+    name = "hie-verify",
+    about = "Black-box verification of the HIE binary and image"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Cmd>,
+    #[command(flatten)]
+    sel: Selection,
+}
+
+// Parsed once at start-up; boxing the variants buys nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run scenarios (default: the core tier, then coverage).
+    Run(RunArgs),
+    /// Run the same scenarios against a baseline and the candidate and diff
+    /// their normalised transcripts.
+    Diff(DiffArgs),
+    /// Hand a store written by an older binary to the candidate.
+    Upgrade(UpgradeArgs),
+    /// Check capability coverage against the catalog and the engine's source.
+    Coverage(CoverageArgs),
+    /// Apply each curated mutation and require its scenario to fail.
+    Mutate(MutateArgs),
+    /// Check the tool itself: isolation, normaliser, oracles, stand-ins.
+    SelfCheck(SelfCheckArgs),
+    /// Create a new scenario skeleton for a capability.
+    Scaffold(ScaffoldArgs),
+    /// List scenarios (with their capabilities and profiles).
+    List(Selection),
+}
+
+/// Which scenarios, profiles and target.
+#[derive(Args, Clone, Default)]
+pub struct Selection {
+    /// smoke, core (default), full, container, real-services, elapsed.
+    #[arg(long, global = true)]
+    tier: Option<String>,
+    /// Restrict to profiles (repeatable): sqlite, postgres, no-secrets, ...
+    #[arg(long = "profile", global = true)]
+    profiles: Vec<String>,
+    /// `postgres` is the same as `--profile postgres`.
+    #[arg(long, global = true)]
+    backend: Option<String>,
+    /// Scenario ids or prefixes ending in `*` (repeatable).
+    #[arg(long = "scenario", short = 's', global = true)]
+    scenarios: Vec<String>,
+    /// Capability ids (repeatable): every scenario that names one.
+    #[arg(long = "capability", global = true)]
+    capabilities: Vec<String>,
+    /// A built `hie` binary (its runtime is taken from this checkout or the
+    /// directory next to it).
+    #[arg(long, global = true)]
+    binary: Option<PathBuf>,
+    /// A release archive (`hie-<version>-<target>.tar.gz`).
+    #[arg(long, global = true)]
+    archive: Option<PathBuf>,
+    /// A Docker image tag (the container profile).
+    #[arg(long, global = true)]
+    image: Option<String>,
+    /// text (default), json, ndjson.
+    #[arg(long, global = true, default_value = "text")]
+    format: String,
+    /// Also write JUnit XML here.
+    #[arg(long, global = true)]
+    junit: Option<PathBuf>,
+    /// Retries after a failure (CI: 0). A failed first run stays visible.
+    #[arg(long, global = true, default_value_t = 0)]
+    retries: u32,
+    /// Run every selected scenario N times; all must pass.
+    #[arg(long, global = true, default_value_t = 1)]
+    soak: u32,
+    /// Parallel scenarios (default min(cpus, 8)).
+    #[arg(long, global = true)]
+    jobs: Option<usize>,
+    /// Keep the work directories of passing scenarios.
+    #[arg(long, global = true)]
+    keep: bool,
+    /// The engine's log filter (HIE_LOG).
+    #[arg(long, global = true, default_value = "info,hie=debug")]
+    log: String,
+    /// An admin URL for PostgreSQL (else HIE_VERIFY_POSTGRES_URL, else a
+    /// container is started).
+    #[arg(long, global = true, env = "HIE_VERIFY_POSTGRES_URL")]
+    postgres_url: Option<String>,
+    /// Rewrite the goldens of these scenarios (comma-separated, or `all`)
+    /// after their assertions pass.
+    #[arg(long, global = true)]
+    update_goldens: Option<String>,
+    /// Skip the coverage check after the run.
+    #[arg(long, global = true)]
+    no_coverage: bool,
+    /// List the selection and exit.
+    #[arg(long, global = true)]
+    list: bool,
+}
+
+#[derive(Args)]
+struct RunArgs {}
+
+#[derive(Args)]
+struct DiffArgs {
+    /// A git ref (built in a scratch worktree, cached by SHA), a binary, or a
+    /// directory holding `hie`.
+    #[arg(long)]
+    baseline: String,
+    /// Intended differences (scenario, profile, field, old/new values).
+    #[arg(long)]
+    allow_diff: Option<PathBuf>,
+    /// Zero differences unless allowed (the default for refactors).
+    #[arg(long, default_value_t = true)]
+    strict_diff: bool,
+}
+
+#[derive(Args)]
+struct UpgradeArgs {
+    /// The older binary or ref that writes the store first.
+    #[arg(long)]
+    from: String,
+}
+
+#[derive(Args)]
+struct CoverageArgs {
+    /// Fail on any uncovered capability or unknown declaration.
+    #[arg(long)]
+    strict: bool,
+    /// Results files to read (default: every file in target/hie-verify/results).
+    #[arg(long = "results")]
+    results: Vec<PathBuf>,
+    /// Only judge these profiles' requirements (comma-separated).
+    #[arg(long)]
+    profiles: Option<String>,
+    /// Skip the live cross-check against /metrics and `hie --help`.
+    #[arg(long)]
+    no_live: bool,
+}
+
+#[derive(Args)]
+struct MutateArgs {
+    /// Only this mutation (file stem).
+    #[arg(long)]
+    only: Vec<String>,
+}
+
+#[derive(Args)]
+struct SelfCheckArgs {}
+
+#[derive(Args)]
+struct ScaffoldArgs {
+    /// The scenario id (`group.name`).
+    name: String,
+    #[arg(long)]
+    capability: String,
+    /// The scenario group file (sources, delivery, ...).
+    #[arg(long, default_value = "")]
+    group: String,
+}
+
+/// The workspace root.
+pub fn repo_root() -> PathBuf {
+    if let Ok(r) = std::env::var("HIE_VERIFY_REPO") {
+        return PathBuf::from(r);
+    }
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    here.parent().unwrap_or(here).to_path_buf()
+}
+
+fn main() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let code = match rt.block_on(real_main()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("hie-verify: {e:#}");
+            2
+        }
+    };
+    // Leave no throwaway container behind.
+    rt.block_on(async {
+        if let Some(pg) = PG.get() {
+            pg.shutdown().await;
+        }
+    });
+    std::process::exit(code);
+}
+
+static PG: std::sync::OnceLock<Arc<pg::Pg>> = std::sync::OnceLock::new();
+
+async fn real_main() -> Result<i32> {
+    let cli = Cli::parse();
+    let repo = repo_root();
+    match cli.command {
+        None => run_cmd(&repo, cli.sel, true).await,
+        Some(Cmd::Run(_)) => {
+            let cov = !cli.sel.no_coverage;
+            run_cmd(&repo, cli.sel, cov).await
+        }
+        Some(Cmd::List(sel)) => {
+            let sel = merge(cli.sel, sel);
+            list(&sel)
+        }
+        Some(Cmd::Diff(d)) => diff_cmd(&repo, cli.sel, d).await,
+        Some(Cmd::Upgrade(u)) => upgrade_cmd(&repo, cli.sel, u).await,
+        Some(Cmd::Coverage(c)) => {
+            let profiles = c
+                .profiles
+                .map(|p| p.split(',').map(str::to_string).collect::<Vec<_>>());
+            coverage::run(&repo, c.strict, &c.results, profiles.as_deref(), !c.no_live).await
+        }
+        Some(Cmd::Mutate(m)) => mutate::run(&repo, &m.only, &cli.sel.log).await,
+        Some(Cmd::SelfCheck(_)) => selfcheck::run(&repo).await,
+        Some(Cmd::Scaffold(s)) => scaffold::run(&repo, &s.name, &s.capability, &s.group),
+    }
+}
+
+fn merge(a: Selection, b: Selection) -> Selection {
+    Selection {
+        tier: b.tier.or(a.tier),
+        profiles: if b.profiles.is_empty() {
+            a.profiles
+        } else {
+            b.profiles
+        },
+        scenarios: if b.scenarios.is_empty() {
+            a.scenarios
+        } else {
+            b.scenarios
+        },
+        capabilities: if b.capabilities.is_empty() {
+            a.capabilities
+        } else {
+            b.capabilities
+        },
+        ..b
+    }
+}
+
+fn tier_of(sel: &Selection) -> Result<Tier> {
+    match &sel.tier {
+        None => Ok(if sel.image.is_some() {
+            Tier::Container
+        } else {
+            Tier::Core
+        }),
+        Some(t) => Tier::parse(t).with_context(|| format!("unknown tier {t}")),
+    }
+}
+
+fn profiles_of(sel: &Selection, tier: Tier) -> Result<Vec<Profile>> {
+    let mut names = sel.profiles.clone();
+    if let Some(b) = &sel.backend {
+        names.push(b.clone());
+    }
+    if names.is_empty() {
+        return Ok(tier.profiles().to_vec());
+    }
+    names
+        .iter()
+        .map(|n| Profile::parse(n).with_context(|| format!("unknown profile {n}")))
+        .collect()
+}
+
+fn matches_id(patterns: &[String], id: &str) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|p| match p.strip_suffix('*') {
+            Some(prefix) => id.starts_with(prefix),
+            None => p == id,
+        })
+}
+
+/// The `(scenario, profile)` pairs a selection runs.
+pub fn select(
+    reg: &Registry,
+    sel: &Selection,
+) -> Result<(Tier, Vec<(registry::Scenario, Profile)>)> {
+    let tier = tier_of(sel)?;
+    let profiles = profiles_of(sel, tier)?;
+    let explicit = !sel.scenarios.is_empty() || !sel.capabilities.is_empty();
+    let mut out = Vec::new();
+    for p in &profiles {
+        for s in &reg.scenarios {
+            if !matches_id(&sel.scenarios, s.id) {
+                continue;
+            }
+            if !sel.capabilities.is_empty()
+                && !s
+                    .capabilities
+                    .iter()
+                    .any(|c| sel.capabilities.iter().any(|x| x == c))
+            {
+                continue;
+            }
+            // Explicit picks run in any of their profiles; tiers decide otherwise.
+            let chosen = if explicit {
+                s.profiles.contains(p)
+            } else if !sel.profiles.is_empty() || sel.backend.is_some() {
+                s.profiles.contains(p)
+                    && (tier == Tier::Full
+                        || s.selected(tier, Profile::Sqlite)
+                        || s.selected(Tier::Full, *p))
+            } else {
+                s.selected(tier, *p)
+            };
+            if chosen {
+                out.push((s.clone(), *p));
+            }
+        }
+    }
+    Ok((tier, out))
+}
+
+fn list(sel: &Selection) -> Result<i32> {
+    let reg = Registry::all();
+    let (_, items) = select(&reg, sel)?;
+    for (s, p) in items {
+        println!(
+            "{:<60} {:<10} {}{}  [{}]",
+            s.id,
+            p.name(),
+            if s.smoke { "smoke " } else { "" },
+            if s.slow { "slow " } else { "" },
+            s.capabilities.join(", ")
+        );
+    }
+    Ok(0)
+}
+
+/// Finds `libfaketime.so.1`.
+fn faketime_lib() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("HIE_VERIFY_FAKETIME_LIB") {
+        return Some(PathBuf::from(p));
+    }
+    [
+        "/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1",
+        "/usr/lib/aarch64-linux-gnu/faketime/libfaketime.so.1",
+        "/usr/lib/faketime/libfaketime.so.1",
+        "/usr/local/lib/faketime/libfaketime.so.1",
+        "/usr/lib64/faketime/libfaketime.so.1",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+}
+
+/// Builds `hie` (and the no-secrets build when needed) from the workspace.
+fn build_engine(repo: &Path, no_secrets: bool) -> Result<(PathBuf, Option<PathBuf>)> {
+    let st = std::process::Command::new("cargo")
+        .args(["build", "--bin", "hie", "-p", "helios-hie"])
+        .current_dir(repo)
+        .status()
+        .context("running cargo build")?;
+    if !st.success() {
+        bail!("cargo build --bin hie failed");
+    }
+    let bin = repo.join("target/debug/hie");
+    let ns = if no_secrets {
+        let td = repo.join("target/hie-verify/no-secrets");
+        let st = std::process::Command::new("cargo")
+            .args([
+                "build",
+                "--bin",
+                "hie",
+                "-p",
+                "helios-hie",
+                "--no-default-features",
+                "--target-dir",
+            ])
+            .arg(&td)
+            .current_dir(repo)
+            .status()?;
+        if !st.success() {
+            bail!("cargo build --bin hie --no-default-features failed");
+        }
+        Some(td.join("debug/hie"))
+    } else {
+        None
+    };
+    Ok((bin, ns))
+}
+
+fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
+    let stem = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().trim_end_matches(".tar.gz").to_string())
+        .unwrap_or_else(|| "archive".into());
+    let dir = repo.join("target/hie-verify/archives").join(&stem);
+    if !dir.join("hie").is_file() {
+        std::fs::create_dir_all(&dir)?;
+        let st = std::process::Command::new("tar")
+            .arg("-xzf")
+            .arg(archive)
+            .arg("-C")
+            .arg(&dir)
+            .arg("--strip-components=1")
+            .status()?;
+        if !st.success() {
+            bail!("could not unpack {}", archive.display());
+        }
+    }
+    Ok(dir)
+}
+
+/// Resolves the target and the shared environment for a selection.
+async fn prepare_env(
+    repo: &Path,
+    sel: &Selection,
+    profiles: &BTreeSet<Profile>,
+) -> Result<Arc<RunEnv>> {
+    let need_ns = profiles.contains(&Profile::NoSecrets);
+    let mut target = if let Some(img) = &sel.image {
+        target::docker::available().await?;
+        Target::image(img.clone())
+    } else if let Some(a) = &sel.archive {
+        let dir = unpack_archive(repo, a)?;
+        Target::binary(dir.join("hie"), dir)
+    } else if let Some(b) = &sel.binary {
+        let bundle = b
+            .parent()
+            .filter(|d| d.join("hie_runtime").is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| repo.to_path_buf());
+        Target::binary(b.clone(), bundle)
+    } else {
+        let (bin, _) = build_engine(repo, false)?;
+        Target::binary(bin, repo.to_path_buf())
+    };
+    if need_ns && target.no_secrets_bin.is_none() && sel.image.is_none() {
+        let (_, ns) = build_engine(repo, true)?;
+        target.no_secrets_bin = ns;
+    }
+    let pg = if profiles.iter().any(|p| p.uses_postgres()) {
+        let pg = Arc::new(pg::Pg::provision(sel.postgres_url.clone()).await?);
+        let _ = PG.set(pg.clone());
+        Some(pg)
+    } else {
+        None
+    };
+    let container = sel.image.is_some();
+    let (update_goldens, update_all) = match &sel.update_goldens {
+        None => (BTreeSet::new(), false),
+        Some(s) if s == "all" => (BTreeSet::new(), true),
+        Some(s) => (s.split(',').map(str::to_string).collect(), false),
+    };
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
+    let out = repo
+        .join("target/hie-verify/runs")
+        .join(format!("{stamp}-{}", std::process::id()));
+    std::fs::create_dir_all(&out)?;
+    Ok(Arc::new(RunEnv {
+        target,
+        repo: repo.to_path_buf(),
+        out,
+        update_goldens,
+        update_all_goldens: update_all,
+        log_level: sel.log.clone(),
+        pg,
+        faketime_lib: faketime_lib(),
+        fake_bind: if container {
+            "0.0.0.0".into()
+        } else {
+            "127.0.0.1".into()
+        },
+        engine_host: if container {
+            target::docker::callback_host()
+        } else {
+            "127.0.0.1".into()
+        },
+        keep: sel.keep,
+        check_goldens: true,
+        repro_prefix: repro_prefix(sel),
+    }))
+}
+
+fn repro_prefix(sel: &Selection) -> String {
+    let mut s = "cargo verify run".to_string();
+    if let Some(i) = &sel.image {
+        s.push_str(&format!(" --image {i}"));
+    }
+    if let Some(b) = &sel.binary {
+        s.push_str(&format!(" --binary {}", b.display()));
+    }
+    if let Some(a) = &sel.archive {
+        s.push_str(&format!(" --archive {}", a.display()));
+    }
+    s.push_str(" --keep");
+    s
+}
+
+async fn run_cmd(repo: &Path, sel: Selection, coverage_after: bool) -> Result<i32> {
+    let reg = Registry::all();
+    let (tier, items) = select(&reg, &sel)?;
+    if sel.list {
+        return list(&sel);
+    }
+    if items.is_empty() {
+        bail!("the selection holds no scenario");
+    }
+    let format = Format::parse(&sel.format).context("--format is text, json or ndjson")?;
+    let profiles: BTreeSet<Profile> = items.iter().map(|(_, p)| *p).collect();
+    let env = prepare_env(repo, &sel, &profiles).await?;
+    let opts = runner::RunOpts {
+        jobs: sel.jobs.unwrap_or_else(runner::default_jobs),
+        retries: sel.retries,
+        soak: sel.soak,
+        format,
+        xfails: runner::ExpectedFailures::load(repo)?,
+    };
+    if format == Format::Text {
+        println!(
+            "hie-verify: {} scenario run(s), tier {}, target {}, {} job(s){}",
+            items.len(),
+            tier.name(),
+            env.target.label,
+            opts.jobs,
+            if sel.soak > 1 {
+                format!(", soak {}", sel.soak)
+            } else {
+                String::new()
+            }
+        );
+    }
+    let started = Instant::now();
+    let (results, _) = runner::run_all(env.clone(), items, &opts).await;
+    let mut notes = Vec::new();
+    let explicit = !sel.scenarios.is_empty() || !sel.capabilities.is_empty();
+    if !explicit
+        && sel.soak <= 1
+        && let Some(n) = runner::budget_note(tier, started.elapsed())
+    {
+        notes.push(n);
+    }
+    let mut report = runner::finish_report(
+        results,
+        &env.target.label,
+        Some(tier.name()),
+        started,
+        notes,
+    );
+    // Results feed `coverage`, one file per tier and profile set.
+    let tag = if explicit {
+        "selection".to_string()
+    } else {
+        format!(
+            "{}-{}",
+            tier.name(),
+            profiles
+                .iter()
+                .map(|p| p.name())
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    };
+    report.save(&runner::results_path(repo, &tag))?;
+    report.save(&env.out.join("results.json"))?;
+    if let Some(j) = &sel.junit {
+        report::write_junit(&report, j)?;
+    }
+    let mut code = report.exit_code();
+    if coverage_after && !explicit && code == 0 && sel.image.is_none() && sel.soak <= 1 {
+        report
+            .notes
+            .push("coverage: checked against this run's profiles".into());
+        let ps: Vec<String> = profiles.iter().map(|p| p.name().to_string()).collect();
+        let c = coverage::run(
+            repo,
+            true,
+            &[runner::results_path(repo, &tag)],
+            Some(&ps),
+            false,
+        )
+        .await?;
+        code = code.max(c);
+    }
+    report::print_summary(format, &report, if explicit { None } else { tier.budget() });
+    Ok(code)
+}
+
+async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
+    let reg = Registry::all();
+    let (tier, items) = select(&reg, &sel)?;
+    let format = Format::parse(&sel.format).context("--format")?;
+    let profiles: BTreeSet<Profile> = items.iter().map(|(_, p)| *p).collect();
+    let allow = diff::load_allow(d.allow_diff.as_deref())?;
+    let (bbin, bbundle, label) = diff::resolve_baseline(repo, &d.baseline, false)?;
+    let cand_env = prepare_env(repo, &sel, &profiles).await?;
+    let mut base_sel = sel.clone();
+    base_sel.binary = Some(bbin.clone());
+    base_sel.image = None;
+    base_sel.archive = None;
+    let mut base_env = prepare_env(repo, &base_sel, &profiles).await?;
+    {
+        let e = Arc::get_mut(&mut base_env).expect("fresh env");
+        e.target = Target::binary(bbin, bbundle);
+        e.target.label = format!("baseline {label}");
+        e.check_goldens = false;
+        if profiles.contains(&Profile::NoSecrets) {
+            let (nb, _, _) = diff::resolve_baseline(repo, &d.baseline, true)?;
+            e.target.no_secrets_bin = Some(nb);
+        }
+    }
+    let opts = runner::RunOpts {
+        jobs: sel.jobs.unwrap_or_else(runner::default_jobs),
+        retries: 0,
+        soak: 1,
+        format,
+        xfails: runner::ExpectedFailures::load(repo)?,
+    };
+    println!(
+        "hie-verify diff: baseline {label} against {}",
+        cand_env.target.label
+    );
+    let started = Instant::now();
+    println!("-- baseline");
+    let (base_results, base_tr) = runner::run_all(base_env.clone(), items.clone(), &opts).await;
+    println!("-- candidate");
+    let (cand_results, cand_tr) = runner::run_all(cand_env.clone(), items, &opts).await;
+    let (findings, only) = diff::compare(&base_tr, &cand_tr, &allow);
+    // The baseline is not the oracle: the candidate must pass on its own.
+    let mut report = runner::finish_report(
+        cand_results,
+        &cand_env.target.label,
+        Some(tier.name()),
+        started,
+        Vec::new(),
+    );
+    for b in &base_results {
+        if !b.ok() {
+            report.notes.push(format!(
+                "baseline: {} ({}) did not pass there ({:?}); its transcript still counts",
+                b.scenario, b.profile, b.status
+            ));
+        }
+    }
+    for o in &only {
+        report.notes.push(o.clone());
+    }
+    let mut code = report.exit_code();
+    if !findings.is_empty() {
+        println!(
+            "\n{} transcript difference(s) against the baseline:",
+            findings.len()
+        );
+        for f in &findings {
+            println!("DIFF {} {} {}", f.scenario, f.profile, f.transcript);
+            for line in f.differences.iter().take(30) {
+                println!("      {line}");
+            }
+        }
+        if d.strict_diff {
+            code = code.max(1);
+        }
+    }
+    let _ = std::fs::write(
+        cand_env.out.join("diff.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({"findings": findings, "only": only}))?,
+    );
+    report.save(&runner::results_path(repo, "diff"))?;
+    if let Some(j) = &sel.junit {
+        report::write_junit(&report, j)?;
+    }
+    report::print_summary(format, &report, None);
+    Ok(code)
+}
+
+async fn upgrade_cmd(repo: &Path, sel: Selection, u: UpgradeArgs) -> Result<i32> {
+    let (old_bin, old_bundle, label) = diff::resolve_baseline(repo, &u.from, false)?;
+    // The upgrade scenarios read the older binary from this variable.
+    // SAFETY: set before any scenario task starts.
+    unsafe {
+        std::env::set_var("HIE_VERIFY_UPGRADE_FROM", &old_bin);
+        std::env::set_var("HIE_VERIFY_UPGRADE_FROM_BUNDLE", &old_bundle);
+        std::env::set_var("HIE_VERIFY_UPGRADE_LABEL", &label);
+    }
+    let mut sel = sel;
+    if sel.scenarios.is_empty() {
+        sel.scenarios.push("ingest.upgrade*".into());
+    }
+    run_cmd(repo, sel, false).await
+}
