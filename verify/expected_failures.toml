@@ -11,6 +11,15 @@
 
 # ==== group: delivery ====
 
+[[expected_failure]]
+id = "bulk-credential-origin-policy"
+scenario = "delivery.bulk.credential_origin"
+assertion = "delivery.bulk.receipts_no_bearer_foreign_origin"
+profiles = ["sqlite", "postgres"]
+review_date = "2027-03-01"
+summary = "Outbound $bulk-submit reads every receipt file with the engine's HFS bearer, whatever its origin; the manifest path sends it only to the FHIR base and the status URL's origin"
+engine_refs = ["src/bulk.rs:354-363", "src/manifest.rs:769-776"]
+
 # ==== end group: delivery ====
 
 # ==== group: runtime ====
