@@ -7,6 +7,7 @@
 mod bulk;
 mod destination;
 mod manifest;
+mod objects;
 mod rest;
 mod stamp;
 
@@ -71,6 +72,7 @@ pub fn register(r: &mut Registry) {
     );
     rest::register(r);
     bulk::register(r);
+    objects::register(r);
     manifest::register(r);
     stamp::register(r);
     destination::register(r);
