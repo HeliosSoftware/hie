@@ -6,8 +6,11 @@
 //! files the engine moves, and what each stand-in received.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +19,7 @@ use serde_json::{Value, json};
 use crate::fakes::mllp::{self, MllpClient};
 use crate::fakes::s3::{Access, FakeS3};
 use crate::fakes::source_fhir::{FakeSourceFhir, SourceAuth};
+use crate::fakes::Fault;
 use crate::fakes::sqs::{self, FakeSqs};
 use crate::harness::{Ctx, lab_folder_source};
 use crate::instance::Hie;
@@ -1312,8 +1316,1161 @@ fn zips(r: &mut Registry) {
     );
 }
 
-fn s3(_r: &mut Registry) {}
-fn sqs_notifications(_r: &mut Registry) {}
+// ==== S3 =====================================================================
+
+const AK: &str = "AKIAHVSOURCES0000001";
+const AK2: &str = "AKIAHVSOURCES0000002";
+const ROUTING_SECRET: &str = "hv-routing-secret-0000000000000000000000";
+
+fn keyring(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Stores an AWS credential through the API; returns its id.
+async fn store_credential(hie: &Hie, name: &str, ak: &str, secret: &str) -> Result<String> {
+    let v = hie
+        .post(
+            "/api/secrets",
+            json!({"name": name, "kind": "aws",
+                   "value": {"access_key_id": ak, "secret_access_key": secret}}),
+        )
+        .await?
+        .ok_json(201)?;
+    Ok(v["id"]
+        .as_str()
+        .context("the stored credential's id")?
+        .to_string())
+}
+
+/// Sets (or, with `null`, removes) members of an object.
+fn merge(target: &mut Value, extra: Value) {
+    if let (Some(t), Value::Object(e)) = (target.as_object_mut(), extra) {
+        for (k, v) in e {
+            if v.is_null() {
+                t.remove(&k);
+            } else {
+                t.insert(k, v);
+            }
+        }
+    }
+}
+
+/// An S3 source on a stand-in bucket: CSV rows under `in/`, fast settings,
+/// `extra` merged into `source`.
+fn s3_source(id: &str, s3: &FakeS3, extra: Value) -> Value {
+    let mut source = json!({"type": "s3", "bucket": s3.bucket, "endpoint": s3.engine_endpoint(),
+                            "prefix": "in/", "pattern": "*.csv", "poll_seconds": 1,
+                            "min_file_age_ms": 0});
+    merge(&mut source, extra);
+    json!({
+        "id": id,
+        "name": format!("Source {id}"),
+        "source": source,
+        "format": "csv",
+        "transform": "transforms/sources_row.py",
+        "delivery": {"batch_size": 100, "initial_backoff_ms": 100, "max_backoff_ms": 400,
+                     "alert_after_attempts": 3}
+    })
+}
+
+async fn create_source(hie: &Hie, def: Value) -> Result<()> {
+    hie.post("/api/sources", def).await?.ok_json(201)?;
+    Ok(())
+}
+
+/// Polls `probe` until `done` holds or `limit` passes and returns the last
+/// value, so the caller's named assertion reports what was seen.
+async fn eventually<T, F, Fut>(
+    limit: Duration,
+    mut probe: F,
+    done: impl Fn(&T) -> bool,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let v = probe().await?;
+        if done(&v) || tokio::time::Instant::now() >= deadline {
+            return Ok(v);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The keys of a bucket once they equal `want` (or after `WAIT`).
+async fn keys_become(s3: &FakeS3, want: &[String]) -> Result<Vec<String>> {
+    let s = s3.clone();
+    eventually(
+        WAIT,
+        || {
+            let s = s.clone();
+            async move { Ok(s.keys()) }
+        },
+        |k| k.as_slice() == want,
+    )
+    .await
+}
+
+/// A TCP listener that counts connections and closes each at once: shows
+/// where a client went without answering it.
+struct Sink {
+    port: u16,
+    hits: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Sink {
+    async fn start(cx: &Ctx) -> Result<Sink> {
+        let l = tokio::net::TcpListener::bind(format!("{}:0", cx.fake_bind())).await?;
+        let port = l.local_addr()?.port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                h.fetch_add(1, Ordering::SeqCst);
+                drop(s);
+            }
+        });
+        Ok(Sink { port, hits, task })
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Starts an instance with `env`, tests an S3 connection signed with a
+/// stored credential, and returns the region and addressing style of the
+/// listing the bucket received (`None` when none arrived).
+async fn routed(
+    cx: &Ctx,
+    s3: &FakeS3,
+    case: &str,
+    env: &[(&str, &str)],
+    extra: Value,
+) -> Result<Option<(String, String)>> {
+    let mut b = cx.hie(&format!("env-{case}"));
+    for (k, v) in env {
+        b = b.env(k, v);
+    }
+    let hie = b.start().await?;
+    let name = format!("key-{case}");
+    store_credential(&hie, &name, AK, ROUTING_SECRET).await?;
+    let before = s3.ops().len();
+    let mut source = json!({"type": "s3", "bucket": s3.bucket, "credential": name,
+                            "endpoint": s3.engine_endpoint()});
+    merge(&mut source, extra);
+    hie.post("/api/sources/test", json!({ "source": source }))
+        .await?
+        .ok_json(200)?;
+    let op = s3.ops().into_iter().skip(before).find(|o| o.op == "list");
+    hie.stop().await?;
+    Ok(op.map(|o| (o.region.unwrap_or_default(), o.style)))
+}
+
+/// Tests an S3 connection with no source endpoint from an instance with
+/// `env`, and reports which of `sinks` the client reached (the TLS
+/// handshake fails there, so the test is abandoned).
+async fn endpoint_probe(
+    cx: &Ctx,
+    case: &str,
+    env: &[(&str, &str)],
+    sinks: &[&Sink],
+) -> Result<Vec<bool>> {
+    let mut b = cx.hie(&format!("env-{case}"));
+    for (k, v) in env {
+        b = b.env(k, v);
+    }
+    let hie = b.start().await?;
+    let name = format!("key-{case}");
+    store_credential(&hie, &name, AK, ROUTING_SECRET).await?;
+    let h = hie.clone();
+    let probe = tokio::spawn(async move {
+        h.post(
+            "/api/sources/test",
+            json!({"source": {"type": "s3", "bucket": "drops", "credential": name,
+                              "region": "us-east-1"}}),
+        )
+        .await
+    });
+    let hits = eventually(
+        WAIT,
+        || async { Ok(sinks.iter().map(|s| s.hits()).collect::<Vec<_>>()) },
+        |h: &Vec<usize>| h.iter().any(|n| *n > 0),
+    )
+    .await?;
+    probe.abort();
+    hie.stop().await?;
+    Ok(hits.into_iter().map(|n| n > 0).collect())
+}
+
+fn s3(r: &mut Registry) {
+    r.add(
+        scn!("sources.s3.credentialed")
+            .caps(&["sources.s3.credentialed"])
+            .about("an S3 source signs every request with its stored credential, takes what its prefix and pattern name, and archives each object as processed/{load id}-{name}")
+            .smoke()
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK, &secret)])))
+                    .await?;
+                s3.put_object("in/a.csv", b"id,name\n1,A\n2,B\n".to_vec());
+                s3.put_object("in/deeper/b.csv", b"id,name\n3,C\n".to_vec());
+                s3.put_object("in/notes.txt", b"not taken".to_vec());
+                s3.put_object("processed/old.csv", b"id,name\n9,Z\n".to_vec());
+                s3.put_object("other/c.csv", b"id,name\n8,Y\n".to_vec());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    s3_source("s3", &s3, json!({"credential": "bucket-key", "region": "eu-west-1"})),
+                )
+                .await?;
+                let loads = cx.wait_loads_settled(&hie, "s3", 2, WAIT).await?;
+                cx.check_eq(
+                    "sources.s3.taken",
+                    names(&loads),
+                    vec!["a.csv".to_string(), "b.csv".to_string()],
+                )?;
+                let id_of = |n: &str| {
+                    named(&loads, n)
+                        .and_then(|l| l["id"].as_i64())
+                        .unwrap_or_default()
+                };
+                let (aid, bid) = (id_of("a.csv"), id_of("b.csv"));
+                let mut want = vec![
+                    "in/notes.txt".to_string(),
+                    "other/c.csv".to_string(),
+                    format!("processed/{aid}-a.csv"),
+                    format!("processed/{bid}-b.csv"),
+                    "processed/old.csv".to_string(),
+                ];
+                want.sort();
+                cx.check_eq("sources.s3.archived", keys_become(&s3, &want).await?, want)?;
+                let mut copies: Vec<(Option<String>, String)> = s3
+                    .ops_of("copy")
+                    .into_iter()
+                    .map(|o| (o.from, o.key))
+                    .collect();
+                copies.sort();
+                cx.check_eq(
+                    "sources.s3.archived_by_copy",
+                    copies,
+                    vec![
+                        (Some("in/a.csv".to_string()), format!("processed/{aid}-a.csv")),
+                        (Some("in/deeper/b.csv".to_string()), format!("processed/{bid}-b.csv")),
+                    ],
+                )?;
+                let ops = s3.ops();
+                cx.check(
+                    "sources.s3.every_request_signed",
+                    ops.iter().all(|o| {
+                        o.refused.is_none()
+                            && o.access_key.as_deref() == Some(AK)
+                            && o.region.as_deref() == Some("eu-west-1")
+                            && !o.presigned
+                            && o.style == "path"
+                    }),
+                    format!("requests {ops:?}"),
+                )?;
+                cx.check_eq("sources.s3.rows_delivered", hfs.ledger_len(), 3)?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.credential_revision")
+            .caps(&["sources.s3.credentialed"])
+            .about("a refused key fails the check with the listing reason; a new revision of the credential is used from the next pass")
+            .run(|cx| async move {
+                let old = cx.canary("old-secret");
+                let new = cx.canary("new-secret");
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK2, &new)])))
+                    .await?;
+                s3.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                let id = store_credential(&hie, "bucket-key", AK, &old).await?;
+                create_source(
+                    &hie,
+                    on_demand(s3_source(
+                        "s3",
+                        &s3,
+                        json!({"credential": "bucket-key", "region": "eu-west-1"}),
+                    )),
+                )
+                .await?;
+                let c = check(&cx, &hie, "s3").await?;
+                cx.check_eq(
+                    "sources.s3.refused_key_fails_listing",
+                    (c["status"].as_str(), c["reason"].as_str()),
+                    (
+                        Some("failed"),
+                        Some("listing the source failed; the engine log has the details"),
+                    ),
+                )?;
+                let refused: Vec<Option<String>> =
+                    s3.ops_of("refused").into_iter().map(|o| o.refused).collect();
+                cx.check(
+                    "sources.s3.refused_key_seen",
+                    !refused.is_empty()
+                        && refused
+                            .iter()
+                            .all(|r| r.as_deref() == Some("InvalidAccessKeyId")),
+                    format!("refusals {refused:?}"),
+                )?;
+                hie.put(
+                    &format!("/api/secrets/{id}"),
+                    json!({"value": {"access_key_id": AK2, "secret_access_key": new}}),
+                )
+                .await?
+                .ok_json(200)?;
+                let before = s3.ops().len();
+                let c = check(&cx, &hie, "s3").await?;
+                cx.check_eq(
+                    "sources.s3.new_revision_next_pass",
+                    (c["status"].as_str(), found_names(&c)),
+                    (Some("found"), vec!["a.csv".to_string()]),
+                )?;
+                settle(&cx, &hie, "s3", 1).await?;
+                let after: Vec<Option<String>> = s3
+                    .ops()
+                    .into_iter()
+                    .skip(before)
+                    .map(|o| o.access_key)
+                    .collect();
+                cx.check(
+                    "sources.s3.signed_with_new_revision",
+                    !after.is_empty() && after.iter().all(|k| k.as_deref() == Some(AK2)),
+                    format!("access keys after the change {after:?}"),
+                )?;
+                let meta = hie.get_json(&format!("/api/secrets/{id}")).await?;
+                cx.check_subset(
+                    "sources.s3.credential_metadata",
+                    &meta,
+                    &json!({"id": id, "name": "bucket-key", "kind": "aws", "revision": 2, "hint": "0002"}),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.anonymous")
+            .caps(&["sources.s3.anonymous"])
+            .about("an anonymous source sends no signature; read-only it writes nothing, writable it archives unsigned")
+            .no_secrets_too()
+            .run(|cx| async move {
+                let ro = cx
+                    .fake_s3("s3-public", "open-data", Access::Public { writes: false })
+                    .await?;
+                let rw = cx
+                    .fake_s3("s3-public-rw", "open-drop", Access::Public { writes: true })
+                    .await?;
+                ro.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
+                rw.put_object("in/b.csv", b"id,name\n2,B\n".to_vec());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                create_source(
+                    &hie,
+                    s3_source("ro", &ro, json!({"anonymous": true, "read_only": true})),
+                )
+                .await?;
+                create_source(&hie, s3_source("rw", &rw, json!({"anonymous": true}))).await?;
+                cx.wait_loads_settled(&hie, "ro", 1, WAIT).await?;
+                let rwl = cx.wait_loads_settled(&hie, "rw", 1, WAIT).await?;
+                let signed = ro
+                    .server
+                    .journal
+                    .count(|r| r.header("authorization").is_some())
+                    + rw.server
+                        .journal
+                        .count(|r| r.header("authorization").is_some());
+                let refused = ro.ops_of("refused").len() + rw.ops_of("refused").len();
+                cx.check_eq("sources.s3.anonymous_unsigned", (signed, refused), (0, 0))?;
+                cx.check_eq(
+                    "sources.s3.anonymous_read_only_untouched",
+                    (ro.writes().len(), ro.keys()),
+                    (0, vec!["in/a.csv".to_string()]),
+                )?;
+                let want = vec![format!("processed/{}-b.csv", rwl[0]["id"])];
+                cx.check_eq(
+                    "sources.s3.anonymous_archived",
+                    keys_become(&rw, &want).await?,
+                    want,
+                )?;
+                cx.check_eq("sources.s3.anonymous_delivered", hfs.ledger_len(), 2)?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.read_only")
+            .caps(&["sources.s3.read_only"])
+            .about("a read-only source writes nothing, skips what it took by name and size, and records nothing for the same content under a new name")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let s3 = cx
+                    .fake_s3("s3", "theirs", Access::Signed(keyring(&[(AK, &secret)])))
+                    .await?;
+                let a = b"id,name\n1,A\n".to_vec();
+                s3.put_object("in/a.csv", a.clone());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "their-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    on_demand(s3_source(
+                        "ro",
+                        &s3,
+                        json!({"credential": "their-key", "read_only": true}),
+                    )),
+                )
+                .await?;
+                let c = check(&cx, &hie, "ro").await?;
+                cx.check_eq(
+                    "sources.s3.read_only_taken",
+                    found_names(&c),
+                    vec!["a.csv".to_string()],
+                )?;
+                settle(&cx, &hie, "ro", 1).await?;
+                let gets = s3.ops_of("get").len();
+                let c = check(&cx, &hie, "ro").await?;
+                cx.check_eq(
+                    "sources.s3.read_only_known_skipped",
+                    (c["status"].as_str(), s3.ops_of("get").len()),
+                    (Some("nothing_new"), gets),
+                )?;
+                s3.put_object("in/copy.csv", a);
+                let c = check(&cx, &hie, "ro").await?;
+                let loads = loads_of(&hie, "ro").await?;
+                cx.check_eq(
+                    "sources.s3.read_only_same_content_not_recorded",
+                    (c["status"].as_str(), loads.len()),
+                    (Some("nothing_new"), 1),
+                )?;
+                s3.put_object("in/b.csv", b"id,name\n2,B\n".to_vec());
+                let c = check(&cx, &hie, "ro").await?;
+                cx.check_eq(
+                    "sources.s3.read_only_new_taken",
+                    found_names(&c),
+                    vec!["b.csv".to_string()],
+                )?;
+                settle(&cx, &hie, "ro", 2).await?;
+                cx.check_eq(
+                    "sources.s3.read_only_writes_nothing",
+                    (s3.writes().len(), s3.keys()),
+                    (
+                        0,
+                        vec![
+                            "in/a.csv".to_string(),
+                            "in/b.csv".to_string(),
+                            "in/copy.csv".to_string(),
+                        ],
+                    ),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.routing_env")
+            .caps(&["sources.s3.routing_env"])
+            .about("AWS_REGION, then AWS_DEFAULT_REGION, fill a region the source does not set; AWS_ENDPOINT_URL wins over AWS_ENDPOINT; a source endpoint forces path style; an http endpoint from the environment is refused")
+            .run(|cx| async move {
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK, ROUTING_SECRET)])))
+                    .await?;
+                let none = json!({});
+                let region = |v: Option<(String, String)>| v.map(|(r, _)| r);
+                cx.check_eq(
+                    "sources.s3.default_region",
+                    region(routed(&cx, &s3, "none", &[], none.clone()).await?),
+                    Some("us-east-1".to_string()),
+                )?;
+                cx.check_eq(
+                    "sources.s3.aws_region_first",
+                    region(
+                        routed(
+                            &cx,
+                            &s3,
+                            "both",
+                            &[("AWS_REGION", "eu-north-1"), ("AWS_DEFAULT_REGION", "ap-south-1")],
+                            none.clone(),
+                        )
+                        .await?,
+                    ),
+                    Some("eu-north-1".to_string()),
+                )?;
+                cx.check_eq(
+                    "sources.s3.default_region_fallback",
+                    region(
+                        routed(&cx, &s3, "default", &[("AWS_DEFAULT_REGION", "ap-south-1")], none.clone())
+                            .await?,
+                    ),
+                    Some("ap-south-1".to_string()),
+                )?;
+                cx.check_eq(
+                    "sources.s3.empty_routing_value_unset",
+                    region(
+                        routed(
+                            &cx,
+                            &s3,
+                            "empty",
+                            &[("AWS_REGION", ""), ("AWS_DEFAULT_REGION", "ap-south-1")],
+                            none.clone(),
+                        )
+                        .await?,
+                    ),
+                    Some("ap-south-1".to_string()),
+                )?;
+                cx.check_eq(
+                    "sources.s3.source_region_wins",
+                    region(
+                        routed(
+                            &cx,
+                            &s3,
+                            "own",
+                            &[("AWS_REGION", "eu-north-1")],
+                            json!({"region": "sa-east-1"}),
+                        )
+                        .await?,
+                    ),
+                    Some("sa-east-1".to_string()),
+                )?;
+                cx.check_eq(
+                    "sources.s3.source_endpoint_path_style",
+                    routed(
+                        &cx,
+                        &s3,
+                        "vhost",
+                        &[
+                            ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "true"),
+                            ("AWS_ENDPOINT_URL", "https://127.0.0.1:9"),
+                        ],
+                        none.clone(),
+                    )
+                    .await?
+                    .map(|(_, style)| style),
+                    Some("path".to_string()),
+                )?;
+                // Without a source endpoint: where the client goes.
+                let (a, b) = (Sink::start(&cx).await?, Sink::start(&cx).await?);
+                let host = cx.engine_host().to_string();
+                let url_a = format!("https://{host}:{}", a.port);
+                let url_b = format!("https://{host}:{}", b.port);
+                let seen = endpoint_probe(
+                    &cx,
+                    "url-wins",
+                    &[("AWS_ENDPOINT_URL", &url_a), ("AWS_ENDPOINT", &url_b)],
+                    &[&a, &b],
+                )
+                .await?;
+                cx.check_eq("sources.s3.endpoint_url_wins", seen, vec![true, false])?;
+                let c = Sink::start(&cx).await?;
+                let url_c = format!("https://{host}:{}", c.port);
+                let seen =
+                    endpoint_probe(&cx, "endpoint", &[("AWS_ENDPOINT", &url_c)], &[&c]).await?;
+                cx.check_eq("sources.s3.endpoint_fallback", seen, vec![true])?;
+                // A plain-http endpoint from the environment is refused.
+                let hie = cx
+                    .hie("env-http")
+                    .env("AWS_ENDPOINT_URL", &s3.engine_endpoint())
+                    .start()
+                    .await?;
+                store_credential(&hie, "key-http", AK, ROUTING_SECRET).await?;
+                let before = s3.server.journal.len();
+                let answer = tokio::time::timeout(
+                    WAIT,
+                    hie.post(
+                        "/api/sources/test",
+                        json!({"source": {"type": "s3", "bucket": "drops", "credential": "key-http"}}),
+                    ),
+                )
+                .await;
+                let reachable = match answer {
+                    Ok(Ok(r)) => r.json().ok().and_then(|v| v["reachable"].as_bool()),
+                    _ => None,
+                };
+                cx.check_eq(
+                    "sources.s3.env_http_endpoint_refused",
+                    (reachable, s3.server.journal.len() - before),
+                    (Some(false), 0),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.ambient_keys_ignored")
+            .caps(&["sources.s3.ambient_keys_ignored"])
+            .about("AWS credential variables are named in a warning, never read: stored credentials sign, anonymous stays unsigned")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ambient_secret = cx.canary("ambient-secret");
+                let ambient_token = cx.canary("ambient-token");
+                let identity = cx.root().join("web-identity-token");
+                std::fs::write(&identity, cx.canary("ambient-identity"))?;
+                let ambient = "AKIAHVAMBIENT0000001";
+                // The bucket would take the ambient key too: only what signs tells.
+                let s3 = cx
+                    .fake_s3(
+                        "s3",
+                        "drops",
+                        Access::Signed(keyring(&[(AK, &secret), (ambient, &ambient_secret)])),
+                    )
+                    .await?;
+                let public = cx
+                    .fake_s3("s3-public", "open-data", Access::Public { writes: false })
+                    .await?;
+                s3.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
+                public.put_object("in/b.csv", b"id,name\n2,B\n".to_vec());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .env("AWS_ACCESS_KEY_ID", ambient)
+                    .env("AWS_SECRET_ACCESS_KEY", &ambient_secret)
+                    .env("AWS_SESSION_TOKEN", &ambient_token)
+                    .env("AWS_PROFILE", "hv-ambient")
+                    .env("AWS_WEB_IDENTITY_TOKEN_FILE", &identity.to_string_lossy())
+                    .env("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/hv-ambient")
+                    .env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/hv-ambient")
+                    .start()
+                    .await?;
+                cx.wait_log(
+                    &hie,
+                    "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, AWS_PROFILE, AWS_WEB_IDENTITY_TOKEN_FILE, AWS_ROLE_ARN, AWS_CONTAINER_CREDENTIALS_RELATIVE_URI set but no longer read",
+                    WAIT,
+                )
+                .await?;
+                cx.passed("sources.s3.ambient_keys_named");
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(&hie, s3_source("cred", &s3, json!({"credential": "bucket-key"})))
+                    .await?;
+                create_source(
+                    &hie,
+                    s3_source("anon", &public, json!({"anonymous": true, "read_only": true})),
+                )
+                .await?;
+                cx.wait_loads_settled(&hie, "cred", 1, WAIT).await?;
+                cx.wait_loads_settled(&hie, "anon", 1, WAIT).await?;
+                let keys: Vec<Option<String>> =
+                    s3.ops().into_iter().map(|o| o.access_key).collect();
+                cx.check(
+                    "sources.s3.stored_key_signs",
+                    !keys.is_empty() && keys.iter().all(|k| k.as_deref() == Some(AK)),
+                    format!("access keys {keys:?}"),
+                )?;
+                let tokens = s3
+                    .server
+                    .journal
+                    .count(|r| r.header("x-amz-security-token").is_some());
+                let signed = public
+                    .server
+                    .journal
+                    .count(|r| r.header("authorization").is_some());
+                cx.check_eq(
+                    "sources.s3.no_ambient_token_or_signature",
+                    (tokens, signed),
+                    (0, 0),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.definition_rules")
+            .caps(&["sources.s3.definition"])
+            .about("an S3 definition names exactly one of credential and anonymous, a queue URL only with credentials, relist_seconds of at least 1; refusals write nothing")
+            .no_secrets_too()
+            .run(|cx| async move {
+                let hie = cx.hie("hie").start().await?;
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Public { writes: false })
+                    .await?;
+                let queue = "http://127.0.0.1:9/123456789012/drops";
+                let cases = [
+                    ("both", json!({"anonymous": true, "credential": "k"}), "anonymous and credential do not go together"),
+                    ("neither", json!({}), "say how to reach the bucket"),
+                    ("blank", json!({"credential": "  "}), "credential must be the name (1 to 64 characters)"),
+                    ("long", json!({"credential": "k".repeat(65)}), "credential must be the name (1 to 64 characters)"),
+                    ("queue_not_url", json!({"credential": "k", "queue": "drops"}), "queue must be the SQS queue URL"),
+                    ("anonymous_queue", json!({"anonymous": true, "queue": queue}), "anonymous and queue do not go together"),
+                    ("relist_zero", json!({"credential": "k", "queue": queue, "relist_seconds": 0}), "relist_seconds must be at least 1"),
+                ];
+                let mut got = Vec::new();
+                for (case, extra, needle) in cases.iter() {
+                    let def = s3_source("bad", &s3, extra.clone());
+                    for route in ["/api/sources", "/api/sources/test"] {
+                        let r = hie.post(route, def.clone()).await?;
+                        let v = r.json().unwrap_or_default();
+                        got.push((
+                            format!("{case} {route}"),
+                            r.status,
+                            v["code"].as_str().unwrap_or_default().to_string(),
+                            v["error"].as_str().is_some_and(|e| e.contains(needle)),
+                        ));
+                    }
+                }
+                let want: Vec<(String, u16, String, bool)> = got
+                    .iter()
+                    .map(|(c, ..)| (c.clone(), 400, "invalid_definition".to_string(), true))
+                    .collect();
+                cx.check_eq("sources.s3.definition_refusals", got, want)?;
+                let unknown = hie
+                    .post("/api/sources", s3_source("bad", &s3, json!({"credential": "nobody"})))
+                    .await?;
+                cx.check_eq(
+                    "sources.s3.unknown_credential_refused",
+                    (unknown.status, unknown.json()?["code"].as_str().map(str::to_string)),
+                    (400, Some("invalid_definition".to_string())),
+                )?;
+                if cx.profile() == Profile::NoSecrets {
+                    let t = hie
+                        .post(
+                            "/api/sources/test",
+                            s3_source("bad", &s3, json!({"credential": "nobody"})),
+                        )
+                        .await?;
+                    cx.check_eq(
+                        "sources.s3.no_secrets_test_unavailable",
+                        (t.status, t.json()?["code"].as_str().map(str::to_string)),
+                        (503, Some("secrets_unavailable".to_string())),
+                    )?;
+                }
+                create_source(
+                    &hie,
+                    s3_source("open", &s3, json!({"anonymous": true, "read_only": true})),
+                )
+                .await?;
+                cx.passed("sources.s3.anonymous_needs_no_secret_store");
+                cx.check_eq(
+                    "sources.s3.refusals_wrote_nothing",
+                    files_in(&hie, "sources"),
+                    vec!["open.yaml".to_string()],
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.file_refused_at_start")
+            .caps(&["sources.s3.definition"])
+            .about("a source file naming both credential and anonymous stops hie check, naming the file")
+            .allow(Allow::NonZeroExit)
+            .run(|cx| async move {
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Public { writes: false })
+                    .await?;
+                let out = cx
+                    .hie("hie")
+                    .source(s3_source(
+                        "both",
+                        &s3,
+                        json!({"anonymous": true, "credential": "k"}),
+                    ))
+                    .args(&["check"])
+                    .run_to_end()
+                    .await?;
+                cx.check(
+                    "sources.s3.file_refused_check",
+                    out.code.is_some_and(|c| c != 0)
+                        && out.all().contains("both.yaml")
+                        && out
+                            .all()
+                            .contains("anonymous and credential do not go together"),
+                    format!("hie check: {:?}\n{}", out.code, out.all()),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.zip_drop")
+            .caps(&["sources.s3.credentialed", "sources.s3.read_only", "sources.zip"])
+            .about("a zip in a bucket: its entries are loads; writable, the zip is archived; read-only, nothing is written")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let own = cx
+                    .fake_s3("s3", "drops", Access::Signed(ring.clone()))
+                    .await?;
+                let theirs = cx
+                    .fake_s3("s3-theirs", "their-drops", Access::Signed(ring))
+                    .await?;
+                let zip = zip_of(&[("a.csv", b"id,name\n1,A\n"), ("b.csv", b"id,name\n2,B\n")])?;
+                own.put_object("in/drop.zip", zip.clone());
+                theirs.put_object("in/drop.zip", zip);
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    s3_source("own", &own, json!({"credential": "bucket-key", "pattern": "*.zip"})),
+                )
+                .await?;
+                create_source(
+                    &hie,
+                    s3_source(
+                        "theirs",
+                        &theirs,
+                        json!({"credential": "bucket-key", "pattern": "*.zip", "read_only": true}),
+                    ),
+                )
+                .await?;
+                let want = vec![
+                    "drop.zip".to_string(),
+                    "drop.zip!/a.csv".to_string(),
+                    "drop.zip!/b.csv".to_string(),
+                ];
+                let mine = cx.wait_loads_settled(&hie, "own", 3, WAIT).await?;
+                let other = cx.wait_loads_settled(&hie, "theirs", 3, WAIT).await?;
+                cx.check_eq(
+                    "sources.s3.zip_entries",
+                    (names(&mine), names(&other)),
+                    (want.clone(), want),
+                )?;
+                let zid = named(&mine, "drop.zip")
+                    .map(|l| l["id"].clone())
+                    .unwrap_or_default();
+                let w = vec![format!("processed/{zid}-drop.zip")];
+                cx.check_eq("sources.s3.zip_archived", keys_become(&own, &w).await?, w)?;
+                cx.check_eq(
+                    "sources.s3.zip_read_only_untouched",
+                    (theirs.writes().len(), theirs.keys()),
+                    (0, vec!["in/drop.zip".to_string()]),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.s3.fetch_failures")
+            .caps(&["sources.s3.credentialed"])
+            .about("an object gone before its fetch is skipped and taken once back; a refused fetch fails the check with the reading reason and the next pass takes it")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK, &secret)])))
+                    .await?;
+                s3.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
+                s3.put_object("in/gone.csv", b"id,name\n2,G\n".to_vec());
+                s3.faults
+                    .on("GET", "/drops/in/gone.csv", Some(1), Fault::Status(404));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    on_demand(s3_source("s3", &s3, json!({"credential": "bucket-key"}))),
+                )
+                .await?;
+                let c = check(&cx, &hie, "s3").await?;
+                cx.check_eq(
+                    "sources.s3.gone_object_skipped",
+                    (
+                        c["status"].as_str(),
+                        found_names(&c),
+                        s3.keys().contains(&"in/gone.csv".to_string()),
+                    ),
+                    (Some("found"), vec!["a.csv".to_string()], true),
+                )?;
+                let c = check(&cx, &hie, "s3").await?;
+                cx.check_eq(
+                    "sources.s3.gone_object_taken_later",
+                    found_names(&c),
+                    vec!["gone.csv".to_string()],
+                )?;
+                s3.put_object("in/c.csv", b"id,name\n3,C\n".to_vec());
+                s3.faults
+                    .on("GET", "/drops/in/c.csv", Some(1), Fault::Status(403));
+                let c = check(&cx, &hie, "s3").await?;
+                cx.check_eq(
+                    "sources.s3.refused_fetch_fails",
+                    (c["status"].as_str(), c["reason"].as_str()),
+                    (
+                        Some("failed"),
+                        Some("reading an object from the source failed; the engine log has the details"),
+                    ),
+                )?;
+                let c = check(&cx, &hie, "s3").await?;
+                cx.check_eq(
+                    "sources.s3.refused_fetch_recovers",
+                    found_names(&c),
+                    vec!["c.csv".to_string()],
+                )?;
+                settle(&cx, &hie, "s3", 3).await?;
+                Ok(())
+            }),
+    );
+
+}
+
+// ==== SQS notifications ======================================================
+
+/// A delete hook that records the names of a source's loads at that moment.
+fn hook_loads(hie: &Hie, source: &str) -> sqs::Hook {
+    let (h, s) = (hie.clone(), source.to_string());
+    Arc::new(move || {
+        let (h, s) = (h.clone(), s.clone());
+        Box::pin(async move {
+            match loads_of(&h, &s).await {
+                Ok(loads) => json!(names(&loads)),
+                Err(e) => json!({"error": e.to_string()}),
+            }
+        })
+    })
+}
+
+/// The ids among `ids` some delete removed, and whether each such delete
+/// came when the message's object was already a load.
+fn deleted_after_store(q: &FakeSqs, ids: &[(&str, &str)]) -> (Vec<String>, bool) {
+    let mut seen = Vec::new();
+    let mut ok = true;
+    for op in q.ops().into_iter().filter(|o| o.op == "delete") {
+        for (id, name) in ids {
+            if op.messages.iter().any(|m| m == id) {
+                ok &= op
+                    .observed
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|n| n == name));
+                seen.push(id.to_string());
+            }
+        }
+    }
+    seen.sort();
+    (seen, ok)
+}
+
+fn sqs_notifications(r: &mut Registry) {
+    r.add(
+        scn!("sources.sqs.notifications")
+            .caps(&["sources.sqs"])
+            .about("with a queue, a pass takes only announced objects (raw or SNS-wrapped events, encoded keys), deletes noise at once and announcements once their objects are stored")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let q = cx.fake_sqs(ring).await?;
+                s3.put_object("in/early.csv", b"id,name\n0,E\n".to_vec());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    s3_source(
+                        "q",
+                        &s3,
+                        json!({"credential": "bucket-key", "region": "eu-west-1",
+                               "queue": q.engine_url(), "relist_seconds": 3600}),
+                    ),
+                )
+                .await?;
+                cx.wait_loads_settled(&hie, "q", 1, WAIT).await?;
+                cx.passed("sources.sqs.listed_at_start");
+                q.set_before_delete(Some(hook_loads(&hie, "q")));
+                let lists = s3.ops_of("list").len();
+                let raw = b"id,name\n1,R\n".to_vec();
+                let spaced = b"id,name\n2,S\n".to_vec();
+                s3.put_object("in/raw.csv", raw.clone());
+                s3.put_object("in/with space.csv", spaced.clone());
+                s3.put_object("other/foreign.csv", b"id,name\n3,F\n".to_vec());
+                let raw_id = q.send(&sqs::s3_event("drops", "in/raw.csv", raw.len()).to_string());
+                let space_id = q.send(
+                    &sqs::sns_wrapped(&sqs::s3_event("drops", "in/with space.csv", spaced.len()))
+                        .to_string(),
+                );
+                q.send(&sqs::s3_test_event("drops").to_string());
+                let mut removed = sqs::s3_event("drops", "in/raw.csv", raw.len());
+                removed["Records"][0]["eventName"] = json!("ObjectRemoved:Delete");
+                q.send(&removed.to_string());
+                q.send("not json at all");
+                q.send(&sqs::s3_event("drops", "other/foreign.csv", 12).to_string());
+                q.send(&sqs::s3_event("drops", "in/gone.csv", 12).to_string());
+                let loads = cx.wait_loads_settled(&hie, "q", 3, WAIT).await?;
+                cx.check_eq(
+                    "sources.sqs.announced_taken",
+                    names(&loads),
+                    vec![
+                        "early.csv".to_string(),
+                        "raw.csv".to_string(),
+                        "with space.csv".to_string(),
+                    ],
+                )?;
+                let qq = q.clone();
+                let left = eventually(
+                    WAIT,
+                    || {
+                        let q = qq.clone();
+                        async move { Ok(q.remaining()) }
+                    },
+                    Vec::is_empty,
+                )
+                .await?;
+                cx.check_eq("sources.sqs.queue_drained", left, Vec::<String>::new())?;
+                let (seen, ok) =
+                    deleted_after_store(&q, &[(&raw_id, "raw.csv"), (&space_id, "with space.csv")]);
+                let mut want = vec![raw_id.clone(), space_id.clone()];
+                want.sort();
+                cx.check_eq("sources.sqs.deleted_after_store", (seen, ok), (want, true))?;
+                cx.check_eq("sources.sqs.no_listing_between", s3.ops_of("list").len(), lists)?;
+                cx.check(
+                    "sources.sqs.foreign_untouched",
+                    s3.keys().contains(&"other/foreign.csv".to_string()),
+                    "an object outside the prefix was taken",
+                )?;
+                let ops = q.ops();
+                cx.check(
+                    "sources.sqs.queue_signed",
+                    !ops.is_empty()
+                        && ops.iter().all(|o| {
+                            o.refused.is_none()
+                                && o.access_key.as_deref() == Some(AK)
+                                && o.region.as_deref() == Some("eu-west-1")
+                        }),
+                    format!("queue requests {ops:?}"),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.sqs.failed_pass_keeps_messages")
+            .caps(&["sources.sqs"])
+            .about("a pass that fails deletes no announcement; once redelivered they are taken and deleted after the store")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let q = cx.fake_sqs(ring).await?;
+                q.set_visibility(Duration::from_secs(1));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    on_demand(s3_source(
+                        "q",
+                        &s3,
+                        json!({"credential": "bucket-key", "queue": q.engine_url(),
+                               "relist_seconds": 3600}),
+                    )),
+                )
+                .await?;
+                // The listing at start, on an empty bucket.
+                let c = check(&cx, &hie, "q").await?;
+                cx.check_eq(
+                    "sources.sqs.empty_at_start",
+                    c["status"].as_str(),
+                    Some("nothing_new"),
+                )?;
+                q.set_before_delete(Some(hook_loads(&hie, "q")));
+                let (a, b) = (b"id,name\n1,A\n".to_vec(), b"id,name\n2,B\n".to_vec());
+                s3.put_object("in/a.csv", a.clone());
+                s3.put_object("in/b.csv", b.clone());
+                let a_id = q.send(&sqs::s3_event("drops", "in/a.csv", a.len()).to_string());
+                let b_id = q.send(&sqs::s3_event("drops", "in/b.csv", b.len()).to_string());
+                s3.faults
+                    .on("GET", "/drops/in/b.csv", Some(1), Fault::Status(403));
+                let c = check(&cx, &hie, "q").await?;
+                cx.check_eq(
+                    "sources.sqs.failed_pass",
+                    (c["status"].as_str(), c["reason"].as_str()),
+                    (
+                        Some("failed"),
+                        Some("reading an object from the source failed; the engine log has the details"),
+                    ),
+                )?;
+                cx.check_eq(
+                    "sources.sqs.failed_pass_deletes_nothing",
+                    (q.deleted(), q.remaining().len()),
+                    (Vec::<String>::new(), 2),
+                )?;
+                let qq = q.clone();
+                let bid = b_id.clone();
+                cx.wait_until(
+                    "the announcement of b.csv to be visible again",
+                    WAIT,
+                    move || {
+                        let (q, id) = (qq.clone(), bid.clone());
+                        async move { Ok(q.visible(&id).then_some(())) }
+                    },
+                )
+                .await?;
+                let c = check(&cx, &hie, "q").await?;
+                cx.check_eq(
+                    "sources.sqs.redelivered_taken",
+                    found_names(&c),
+                    vec!["b.csv".to_string()],
+                )?;
+                let (seen, ok) = deleted_after_store(&q, &[(&a_id, "a.csv"), (&b_id, "b.csv")]);
+                let mut want = vec![a_id.clone(), b_id.clone()];
+                want.sort();
+                cx.check_eq(
+                    "sources.sqs.redelivered_deleted_after_store",
+                    (seen, ok),
+                    (want, true),
+                )?;
+                settle(&cx, &hie, "q", 2).await?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.sqs.relist")
+            .caps(&["sources.sqs"])
+            .about("with a queue, the bucket is still listed every relist_seconds: an object whose event was lost is taken")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let q = cx.fake_sqs(ring).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    s3_source(
+                        "q",
+                        &s3,
+                        json!({"credential": "bucket-key", "queue": q.engine_url(),
+                               "relist_seconds": 2}),
+                    ),
+                )
+                .await?;
+                let s = s3.clone();
+                cx.wait_until("the listing at start", WAIT, move || {
+                    let s = s.clone();
+                    async move { Ok((!s.ops_of("list").is_empty()).then_some(())) }
+                })
+                .await?;
+                s3.put_object("in/lost.csv", b"id,name\n1,L\n".to_vec());
+                let loads = cx.wait_loads_settled(&hie, "q", 1, WAIT).await?;
+                let receives = q.ops().iter().filter(|o| o.op == "receive").count();
+                cx.check_eq(
+                    "sources.sqs.lost_event_relisted",
+                    (names(&loads), s3.ops_of("list").len() >= 2, receives > 0),
+                    (vec!["lost.csv".to_string()], true, true),
+                )?;
+                Ok(())
+            }),
+    );
+}
 fn fhir_server(_r: &mut Registry) {}
 fn databases(_r: &mut Registry) {}
 fn mllp_sources(_r: &mut Registry) {}

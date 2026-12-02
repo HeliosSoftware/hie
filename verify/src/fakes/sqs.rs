@@ -53,6 +53,10 @@ pub struct SqsState {
     pub keys: BTreeMap<String, String>,
     pub next_id: u64,
     pub before_delete: Option<Hook>,
+    /// Every receipt handle ever handed out. As on SQS, deleting with one of
+    /// them succeeds even when the message is gone already; only a handle the
+    /// queue never issued fails.
+    pub issued: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -78,6 +82,7 @@ impl FakeSqs {
             keys,
             next_id: 1,
             before_delete: None,
+            issued: Default::default(),
         }));
         let faults = Faults::default();
         let (st, f) = (state.clone(), faults.clone());
@@ -136,6 +141,16 @@ impl FakeSqs {
             .iter()
             .map(|m| m.id.clone())
             .collect()
+    }
+
+    /// Whether a message is in the queue and visible now.
+    pub fn visible(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.id == id && m.visible_at <= Instant::now())
     }
 
     pub fn receives_of(&self, id: &str) -> u32 {
@@ -252,6 +267,7 @@ async fn serve(state: &Arc<Mutex<SqsState>>, req: &Req) -> Reply {
             let vis = st.visibility;
             let mut out = Vec::new();
             let mut ids = Vec::new();
+            let mut issued = Vec::new();
             for m in st.messages.iter_mut() {
                 if out.len() >= max {
                     break;
@@ -263,10 +279,12 @@ async fn serve(state: &Arc<Mutex<SqsState>>, req: &Req) -> Reply {
                 m.visible_at = now + vis;
                 let receipt = format!("rh-{}-{}-{:08x}", m.id, m.receives, rand::random::<u32>());
                 m.receipts.push(receipt.clone());
+                issued.push(receipt.clone());
                 ids.push(m.id.clone());
                 out.push(json!({"MessageId": m.id, "ReceiptHandle": receipt,
                                 "MD5OfBody": "", "Body": m.body}));
             }
+            st.issued.extend(issued);
             st.ops.push(SqsOp {
                 seq: req.seq,
                 op: "receive".into(),
@@ -305,6 +323,9 @@ async fn serve(state: &Arc<Mutex<SqsState>>, req: &Req) -> Reply {
                         let m = st.messages.remove(i);
                         ids.push(m.id);
                         successful.push(json!({ "Id": entry_id }));
+                    }
+                    None if st.issued.contains(receipt) => {
+                        successful.push(json!({ "Id": entry_id }))
                     }
                     None => failed.push(json!({"Id": entry_id, "SenderFault": true,
                         "Code": "ReceiptHandleIsInvalid", "Message": "The receipt handle is not valid"})),
