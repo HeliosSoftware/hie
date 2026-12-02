@@ -1673,6 +1673,10 @@ fn s3(r: &mut Registry) {
                             .all(|r| r.as_deref() == Some("InvalidAccessKeyId")),
                     format!("refusals {refused:?}"),
                 )?;
+                // The first check may have been answered by the pass at start,
+                // which leaves one more pass (with the old key) behind: let it
+                // run before the key changes.
+                idle(&cx, &hie, "s3").await?;
                 hie.put(
                     &format!("/api/secrets/{id}"),
                     json!({"value": {"access_key_id": AK2, "secret_access_key": new}}),
@@ -1865,20 +1869,6 @@ fn s3(r: &mut Registry) {
                     Some("ap-south-1".to_string()),
                 )?;
                 cx.check_eq(
-                    "sources.s3.empty_routing_value_unset",
-                    region(
-                        routed(
-                            &cx,
-                            &s3,
-                            "empty",
-                            &[("AWS_REGION", ""), ("AWS_DEFAULT_REGION", "ap-south-1")],
-                            none.clone(),
-                        )
-                        .await?,
-                    ),
-                    Some("ap-south-1".to_string()),
-                )?;
-                cx.check_eq(
                     "sources.s3.source_region_wins",
                     region(
                         routed(
@@ -1950,6 +1940,52 @@ fn s3(r: &mut Registry) {
                     "sources.s3.env_http_endpoint_refused",
                     (reachable, s3.server.journal.len() - before),
                     (Some(false), 0),
+                )?;
+                Ok(())
+            }),
+    );
+
+    // Asserts docs/sources.md ("an empty one is refused, since it cannot be
+    // unset"). Fails on a38c4a1, which reads an empty value as unset: a bug
+    // candidate for the lead, deliberately not an expected failure.
+    r.add(
+        scn!("sources.s3.empty_routing_value_refused")
+            .caps(&["sources.s3.routing_env"])
+            .about("an empty AWS_REGION or AWS_DEFAULT_REGION, for a source that sets no region, is refused by the connection test and by a create, and the bucket is never reached")
+            .run(|cx| async move {
+                let s3 = cx
+                    .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK, ROUTING_SECRET)])))
+                    .await?;
+                let mut got = Vec::new();
+                for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+                    let case = var.to_lowercase().replace('_', "-");
+                    let hie = cx.hie(&format!("env-{case}")).env(var, "").start().await?;
+                    store_credential(&hie, "key", AK, ROUTING_SECRET).await?;
+                    let before = s3.server.journal.len();
+                    let test = hie
+                        .post(
+                            "/api/sources/test",
+                            json!({"source": {"type": "s3", "bucket": s3.bucket, "credential": "key",
+                                              "endpoint": s3.engine_endpoint()}}),
+                        )
+                        .await?;
+                    let reachable = test.json().ok().and_then(|v| v["reachable"].as_bool());
+                    let test_refused = test.status == 400 || reachable == Some(false);
+                    let reached = s3.server.journal.len() - before;
+                    let created = hie
+                        .post("/api/sources", s3_source("empty", &s3, json!({"credential": "key"})))
+                        .await?
+                        .status;
+                    hie.stop().await?;
+                    got.push((var.to_string(), test_refused, reached, created));
+                }
+                cx.check_eq(
+                    "sources.s3.empty_routing_value_refused",
+                    got,
+                    vec![
+                        ("AWS_REGION".to_string(), true, 0, 400),
+                        ("AWS_DEFAULT_REGION".to_string(), true, 0, 400),
+                    ],
                 )?;
                 Ok(())
             }),
@@ -2302,6 +2338,15 @@ fn deleted_after_store(q: &FakeSqs, ids: &[(&str, &str)]) -> (Vec<String>, bool)
     (seen, ok)
 }
 
+/// For an on-demand source just created: waits until no pass is left to run.
+/// A check asked before the pass at start reads its checks is answered by
+/// that pass and still leaves a poke behind, which runs one more pass; a
+/// second check is answered by that pass or a later one, and leaves none.
+pub(crate) async fn quiet(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
+    idle(cx, hie, source).await?;
+    idle(cx, hie, source).await
+}
+
 fn sqs_notifications(r: &mut Registry) {
     r.add(
         scn!("sources.sqs.notifications")
@@ -2469,6 +2514,153 @@ fn sqs_notifications(r: &mut Registry) {
     );
 
     r.add(
+        scn!("sources.sqs.failed_message_redelivered")
+            .caps(&["sources.sqs.redelivery"])
+            .about("the announcement of an object a failed pass could not fetch comes back once its visibility timeout ends, the object is taken from it without a listing, and only then is the message deleted")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let q = cx.fake_sqs(ring).await?;
+                q.set_visibility(Duration::from_secs(1));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    on_demand(s3_source(
+                        "q",
+                        &s3,
+                        json!({"credential": "bucket-key", "queue": q.engine_url(),
+                               "relist_seconds": 3600}),
+                    )),
+                )
+                .await?;
+                quiet(&cx, &hie, "q").await?;
+                let lists = s3.ops_of("list").len();
+                q.set_before_delete(Some(hook_loads(&hie, "q")));
+                let b = b"id,name\n2,B\n".to_vec();
+                s3.faults
+                    .on("GET", "/drops/in/b.csv", None, Fault::Status(403));
+                s3.put_object("in/b.csv", b.clone());
+                let b_id = q.send(&sqs::s3_event("drops", "in/b.csv", b.len()).to_string());
+                let c = check(&cx, &hie, "q").await?;
+                cx.check_eq(
+                    "sources.sqs.redelivery_pass_failed",
+                    (c["status"].as_str(), q.deleted(), q.remaining()),
+                    (Some("failed"), Vec::<String>::new(), vec![b_id.clone()]),
+                )?;
+                s3.faults.clear();
+                // The message hides for its visibility timeout, then comes back.
+                let qq = q.clone();
+                let id = b_id.clone();
+                cx.wait_until("the announcement visible again", WAIT, move || {
+                    let (q, id) = (qq.clone(), id.clone());
+                    async move { Ok(q.visible(&id).then_some(())) }
+                })
+                .await?;
+                let loads = settle(&cx, &hie, "q", 1).await?;
+                cx.check_eq(
+                    "sources.sqs.redelivered_taken",
+                    names(&loads),
+                    vec!["b.csv".to_string()],
+                )?;
+                let qq = q.clone();
+                let left = eventually(
+                    WAIT,
+                    || {
+                        let q = qq.clone();
+                        async move { Ok(q.remaining()) }
+                    },
+                    Vec::is_empty,
+                )
+                .await?;
+                let (seen, ok) = deleted_after_store(&q, &[(&b_id, "b.csv")]);
+                let received = q
+                    .ops()
+                    .iter()
+                    .filter(|o| o.op == "receive" && o.messages.contains(&b_id))
+                    .count();
+                cx.check_eq(
+                    "sources.sqs.redelivered_deleted_after_store",
+                    (left, seen, ok, received >= 2, s3.ops_of("list").len()),
+                    (Vec::<String>::new(), vec![b_id.clone()], true, true, lists),
+                )?;
+                Ok(())
+            }),
+    );
+
+    // Asserts docs/sources.md ("their messages are deleted once the objects
+    // are in the store, so a pass that fails leaves them to be delivered
+    // again"). Fails on a38c4a1: the receipts a failed pass took stay in the
+    // source and the next successful pass deletes them with its own
+    // (src/source.rs ObjectSource::announced / settle_notifications). A bug
+    // candidate for the lead, deliberately not an expected failure.
+    r.add(
+        scn!("sources.sqs.failed_receipts_not_reused")
+            .caps(&["sources.sqs.redelivery"])
+            .about("a later pass that succeeds deletes only the announcements of what it stored: the message of an object a failed pass could not fetch stays in the queue")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let q = cx.fake_sqs(ring).await?;
+                // Long enough that the failed pass's message is not received
+                // again during the scenario.
+                q.set_visibility(Duration::from_secs(120));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                create_source(
+                    &hie,
+                    on_demand(s3_source(
+                        "q",
+                        &s3,
+                        json!({"credential": "bucket-key", "queue": q.engine_url(),
+                               "relist_seconds": 3600}),
+                    )),
+                )
+                .await?;
+                quiet(&cx, &hie, "q").await?;
+                q.set_before_delete(Some(hook_loads(&hie, "q")));
+                let b = b"id,name\n2,B\n".to_vec();
+                s3.faults
+                    .on("GET", "/drops/in/b.csv", None, Fault::Status(403));
+                s3.put_object("in/b.csv", b.clone());
+                let b_id = q.send(&sqs::s3_event("drops", "in/b.csv", b.len()).to_string());
+                let c = check(&cx, &hie, "q").await?;
+                cx.check_eq(
+                    "sources.sqs.receipts_pass_failed",
+                    (c["status"].as_str(), q.deleted()),
+                    (Some("failed"), Vec::<String>::new()),
+                )?;
+                s3.faults.clear();
+                let c_bytes = b"id,name\n3,C\n".to_vec();
+                s3.put_object("in/c.csv", c_bytes.clone());
+                let c_id = q.send(&sqs::s3_event("drops", "in/c.csv", c_bytes.len()).to_string());
+                let loads = settle(&cx, &hie, "q", 1).await?;
+                let qq = q.clone();
+                let id = c_id.clone();
+                eventually(
+                    WAIT,
+                    || {
+                        let (q, id) = (qq.clone(), id.clone());
+                        async move { Ok(q.remaining().contains(&id)) }
+                    },
+                    |left| !left,
+                )
+                .await?;
+                let (seen, ok) = deleted_after_store(&q, &[(&b_id, "b.csv")]);
+                cx.check_eq(
+                    "sources.sqs.failed_pass_message_kept",
+                    (names(&loads), q.remaining(), seen, ok),
+                    (vec!["c.csv".to_string()], vec![b_id.clone()], Vec::<String>::new(), true),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("sources.sqs.relist")
             .caps(&["sources.sqs"])
             .about("with a queue, the bucket is still listed every relist_seconds: an object whose event was lost is taken")
@@ -2552,6 +2744,86 @@ pub(crate) async fn record_ids(hie: &Hie, load: &Value) -> Result<Vec<String>> {
         .collect();
     ids.sort();
     Ok(ids)
+}
+
+/// Two on-demand `fhir_server` sources whose servers answer every request with
+/// an error that echoes what the engine sent: `bearer` (a bearer token, echoed
+/// by the FHIR server) and `cc` (client credentials, the client secret echoed
+/// by the token endpoint). Their first passes have failed. Returns the
+/// instance, the token and the secret.
+async fn echoing_servers(cx: &Ctx) -> Result<(Hie, String, String)> {
+    let token = cx.canary("source-token");
+    let secret = cx.canary("source-client-secret");
+    let outcome = |text: String| Fault::StatusBody {
+        status: 400,
+        content_type: "application/fhir+json".into(),
+        body: json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error",
+                     "code": "security", "diagnostics": text}]})
+        .to_string(),
+        headers: vec![],
+    };
+    let bearer = cx
+        .fake_source_fhir(SourceAuth::Bearer(token.clone()))
+        .await?;
+    bearer.faults.push(
+        |r| r.method == "GET",
+        None,
+        outcome(format!(
+            "request refused; it carried Authorization: Bearer {token}"
+        )),
+    );
+    let cc = cx
+        .fake_source_fhir(SourceAuth::ClientCredentials {
+            client_id: "hie-puller".into(),
+            client_secret: secret.clone(),
+            expires_in: 3600,
+        })
+        .await?;
+    cc.faults.on(
+        "POST",
+        "/token",
+        None,
+        Fault::StatusBody {
+            status: 401,
+            content_type: "application/json".into(),
+            body: json!({"error": "invalid_client",
+                         "error_description": format!("client hie-puller with secret {secret} is locked")})
+            .to_string(),
+            headers: vec![],
+        },
+    );
+    let hfs = cx.fake_hfs().await?;
+    let hie = cx
+        .hie("hie")
+        .hfs(&hfs)
+        .env("HV_SOURCE_TOKEN", &token)
+        .env("HV_SOURCE_SECRET", &secret)
+        .start()
+        .await?;
+    create_source(
+        &hie,
+        on_demand(fhir_source(
+            "bearer",
+            &bearer,
+            &["Patient"],
+            json!({"auth": {"method": "bearer", "token_env": "HV_SOURCE_TOKEN"}}),
+        )),
+    )
+    .await?;
+    create_source(
+        &hie,
+        on_demand(fhir_source(
+            "cc",
+            &cc,
+            &["Patient"],
+            json!({"auth": {"method": "client_credentials", "token_url": cc.token_url(),
+                            "client_id": "hie-puller", "client_secret_env": "HV_SOURCE_SECRET"}}),
+        )),
+    )
+    .await?;
+    idle(cx, &hie, "bearer").await?;
+    idle(cx, &hie, "cc").await?;
+    Ok((hie, token, secret))
 }
 
 fn fhir_server(r: &mut Registry) {
@@ -2839,6 +3111,177 @@ fn fhir_server(r: &mut Registry) {
                             .iter()
                             .all(|r| r.bearer() == issued.first().map(String::as_str)),
                     format!("{} searches, {} tokens issued", searches.len(), issued.len()),
+                )?;
+                Ok(())
+            }),
+    );
+
+    // Asserts the SPEC's "client-credentials + 401 refresh": a token the server
+    // refuses with 401 is dropped and a new one fetched, once. Fails on
+    // a38c4a1: FhirServerSource::get (src/source.rs) keeps the cached token
+    // until it expires and never calls TokenSource::invalidate. A bug
+    // candidate for the lead, deliberately not an expected failure.
+    r.add(
+        scn!("sources.fhir_server.refresh_on_401")
+            .caps(&["sources.fhir_server.auth"])
+            .about("a client_credentials token the server refuses with 401 is discarded, a new one is fetched once, and the same pass pulls with it")
+            .run(|cx| async move {
+                let secret = cx.canary("source-client-secret");
+                let f = cx
+                    .fake_source_fhir(SourceAuth::ClientCredentials {
+                        client_id: "hie-puller".into(),
+                        client_secret: secret.clone(),
+                        expires_in: 3600,
+                    })
+                    .await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .env("HV_SOURCE_SECRET", &secret)
+                    .start()
+                    .await?;
+                create_source(
+                    &hie,
+                    on_demand(fhir_source(
+                        "pull",
+                        &f,
+                        &["Patient"],
+                        json!({"auth": {"method": "client_credentials", "token_url": f.token_url(),
+                                        "client_id": "hie-puller",
+                                        "client_secret_env": "HV_SOURCE_SECRET"}}),
+                    )),
+                )
+                .await?;
+                quiet(&cx, &hie, "pull").await?;
+                let first = f.issued();
+                cx.check_eq("sources.fhir_server.first_token", first.len(), 1)?;
+                f.revoke(&first[0]);
+                f.add("Patient", "r1", &at(1));
+                let before = f.server.journal.len();
+                let c = check(&cx, &hie, "pull").await?;
+                let after: Vec<_> = f.server.journal.all().into_iter().skip(before).collect();
+                let fetched = after
+                    .iter()
+                    .filter(|r| r.method == "POST" && r.path == "/token")
+                    .count();
+                let refused_uses = after
+                    .iter()
+                    .filter(|r| r.method == "GET" && r.bearer() == Some(first[0].as_str()))
+                    .count();
+                cx.check_eq(
+                    "sources.fhir_server.refreshed_on_401",
+                    (c["status"].as_str(), fetched, refused_uses),
+                    (Some("found"), 1, 1),
+                )?;
+                let loads = settle(&cx, &hie, "pull", 1).await?;
+                cx.check_eq(
+                    "sources.fhir_server.pulled_after_refresh",
+                    record_ids(&hie, &loads[0]).await?,
+                    vec!["r1".to_string()],
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.echoed_secrets_out_of_api")
+            .caps(&["sources.fhir_server.error_bodies"])
+            .about("when the server or its token endpoint answers an error whose body echoes the bearer token or the client secret, the failed pass reports a fixed sentence and no API answer (sources, checks, loads, events, alerts, monitoring) carries either")
+            // The engine log is asserted by sources.fhir_server.echoed_secrets_withheld.
+            .allow(Allow::Canary { canary: "source-token", channel: "log" })
+            .allow(Allow::Canary { canary: "source-client-secret", channel: "log" })
+            .run(|cx| async move {
+                let (hie, token, secret) = echoing_servers(&cx).await?;
+                let mut api = BTreeMap::new();
+                for path in [
+                    "/api/sources",
+                    "/api/sources/bearer",
+                    "/api/sources/cc",
+                    "/api/loads",
+                    "/api/events?source=bearer",
+                    "/api/events?source=cc",
+                    "/api/alerts",
+                    "/api/monitoring/status",
+                ] {
+                    let body = String::from_utf8_lossy(&hie.get(path).await?.body).to_string();
+                    api.insert(path.to_string(), body.contains(&token) || body.contains(&secret));
+                }
+                let fixed = "listing the source failed; the engine log has the details";
+                let mut checks = Vec::new();
+                for id in ["bearer", "cc"] {
+                    let c = check(&cx, &hie, id).await?;
+                    let text = c.to_string();
+                    api.insert(
+                        format!("/api/checks/{}", c["id"]),
+                        text.contains(&token) || text.contains(&secret),
+                    );
+                    checks.push((c["status"].as_str().map(str::to_string), c["reason"].as_str().map(str::to_string)));
+                }
+                cx.check_eq(
+                    "sources.fhir_server.error_pass_fixed_reason",
+                    checks,
+                    vec![(Some("failed".to_string()), Some(fixed.to_string())); 2],
+                )?;
+                let leaked: Vec<String> =
+                    api.into_iter().filter(|(_, l)| *l).map(|(p, _)| p).collect();
+                cx.check_eq("sources.fhir_server.echo_not_in_api", leaked, Vec::<String>::new())?;
+                Ok(())
+            }),
+    );
+
+    // Asserts that what a server echoes stays out of the engine log and of the
+    // connection test's answer. Fails on a38c4a1: FhirServerSource::get
+    // (src/source.rs) puts up to 300 characters of the error body in the
+    // error, which the pass logs and the test returns in `newest_at`
+    // (src/manager.rs test); TokenSource::fetch (src/credentials.rs) does the
+    // same with 200 characters of the token endpoint's body. A bug candidate
+    // for the lead, deliberately not an expected failure.
+    r.add(
+        scn!("sources.fhir_server.echoed_secrets_withheld")
+            .caps(&["sources.fhir_server.error_bodies"])
+            .about("a bearer token or client secret the server or its token endpoint echoes in an error body reaches neither the engine log nor the connection test's answer")
+            .run(|cx| async move {
+                let (hie, token, secret) = echoing_servers(&cx).await?;
+                let mut seen = BTreeMap::new();
+                for id in ["bearer", "cc"] {
+                    let def = hie.get_json(&format!("/api/sources/{id}")).await?;
+                    let r = hie
+                        .post("/api/sources/test", json!({"source": def["definition"]["source"]}))
+                        .await?;
+                    let body = String::from_utf8_lossy(&r.body).to_string();
+                    seen.insert(
+                        format!("POST /api/sources/test ({id})"),
+                        body.contains(&token) || body.contains(&secret),
+                    );
+                }
+                // The failed passes' log lines name their source.
+                let h = hie.clone();
+                eventually(
+                    WAIT,
+                    || {
+                        let h = h.clone();
+                        async move {
+                            let log = h.log().snapshot();
+                            Ok(["bearer", "cc"].iter().all(|id| {
+                                let field = format!("feed={id}");
+                                log.iter().any(|l| {
+                                    (l.contains("ERROR") || l.contains("WARN")) && l.contains(&field)
+                                })
+                            }))
+                        }
+                    },
+                    |done| *done,
+                )
+                .await?;
+                seen.insert("engine log: bearer token".to_string(), hie.log().contains(&token));
+                seen.insert("engine log: client secret".to_string(), hie.log().contains(&secret));
+                let leaked: Vec<String> =
+                    seen.into_iter().filter(|(_, l)| *l).map(|(p, _)| p).collect();
+                cx.check_eq(
+                    "sources.fhir_server.echo_not_in_log_or_test",
+                    leaked,
+                    Vec::<String>::new(),
                 )?;
                 Ok(())
             }),
@@ -3739,6 +4182,75 @@ fn mllp_sources(r: &mut Registry) {
                     (bad.status, bad.json()?["code"].as_str().map(str::to_string)),
                     (400, Some("invalid_definition".to_string())),
                 )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.test_port_held_by_source")
+            .caps(&["sources.mllp.test_running"])
+            .about("testing another MLLP definition on the port a running source listens on reports it cannot be taken, and leaves the running listener answering")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                listening(&cx, port).await?;
+                let other = mllp_source("other", port);
+                let v = hie
+                    .post("/api/sources/test", json!({"source": other["source"]}))
+                    .await?
+                    .ok_json(200)?;
+                cx.check_eq(
+                    "sources.test.mllp_held_port_refused",
+                    (
+                        v["reachable"].as_bool(),
+                        v["newest_at"]
+                            .as_str()
+                            .is_some_and(|m| m.contains(&format!("127.0.0.1:{port}"))),
+                    ),
+                    (Some(false), true),
+                )?;
+                let ack = mllp::send_once(port, &mllp::adt_a01("HELD1", "MRN-H", "Hal")).await?;
+                cx.check_eq("sources.test.mllp_held_listener_kept", ack.code.as_str(), "AA")?;
+                cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                Ok(())
+            }),
+    );
+
+    // Asserts docs/sources.md ("The connection test checks the port can be
+    // taken (when the source is not already listening) and counts what waits
+    // in the spool") with docs/api.md ("`{"source": {...}}` or a full
+    // definition"). Fails on a38c4a1: Manager::test (src/manager.rs) builds a
+    // new source under the id `test`, whose listener has not started, so
+    // Source::probe (src/source.rs) tries to bind the port the running source
+    // holds. A bug candidate for the lead, deliberately not an expected failure.
+    r.add(
+        scn!("sources.mllp.test_own_running_source")
+            .caps(&["sources.mllp.test_running"])
+            .about("testing the full definition of a running MLLP source does not try its own port again: it answers reachable and counts what waits in the spool")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let def = mllp_source("adt", port);
+                let hie = cx.hie("hie").hfs(&hfs).source(def.clone()).start().await?;
+                listening(&cx, port).await?;
+                // Paused, it still spools: one message waits.
+                hie.pause("adt", "hie-verify").await?;
+                let ack = mllp::send_once(port, &mllp::adt_a01("OWN1", "MRN-O", "Ola")).await?;
+                cx.check_eq("sources.test.mllp_own_spooled", ack.code.as_str(), "AA")?;
+                let v = hie.post("/api/sources/test", def).await?.ok_json(200)?;
+                cx.check_eq(
+                    "sources.test.mllp_own_port_not_retried",
+                    (v["reachable"].as_bool(), v["objects"].as_u64()),
+                    (Some(true), Some(1)),
+                )?;
+                hie.resume("adt").await?;
+                cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
                 Ok(())
             }),
     );

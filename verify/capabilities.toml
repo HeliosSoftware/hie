@@ -164,7 +164,7 @@ assertions = ["sources.s3.read_only_taken", "sources.s3.read_only_known_skipped"
 id = "sources.s3.routing_env"
 summary = "Region and endpoint from AWS_REGION, AWS_DEFAULT_REGION, AWS_ENDPOINT_URL, AWS_ENDPOINT and AWS_VIRTUAL_HOSTED_STYLE_REQUEST; a source's own values win"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.s3.default_region", "sources.s3.aws_region_first", "sources.s3.default_region_fallback", "sources.s3.empty_routing_value_unset", "sources.s3.source_region_wins", "sources.s3.source_endpoint_path_style", "sources.s3.endpoint_url_wins", "sources.s3.endpoint_fallback", "sources.s3.env_http_endpoint_refused"]
+assertions = ["sources.s3.default_region", "sources.s3.aws_region_first", "sources.s3.default_region_fallback", "sources.s3.source_region_wins", "sources.s3.source_endpoint_path_style", "sources.s3.endpoint_url_wins", "sources.s3.endpoint_fallback", "sources.s3.env_http_endpoint_refused"]
 covers = ["env:AWS_REGION", "env:AWS_DEFAULT_REGION", "env:AWS_ENDPOINT_URL", "env:AWS_ENDPOINT", "env:AWS_VIRTUAL_HOSTED_STYLE_REQUEST"]
 
 [[capability]]
@@ -194,6 +194,12 @@ assertions = ["sources.sqs.listed_at_start", "sources.sqs.announced_taken", "sou
 supersedes = ["tests/sqs_source.rs"]
 
 [[capability]]
+id = "sources.sqs.redelivery"
+summary = "SQS notifications after a failed pass: the announcement of an object that could not be fetched comes back after its visibility timeout, the object is taken from it without a listing, and the message is deleted only once the object is stored"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_taken", "sources.sqs.redelivered_deleted_after_store"]
+
+[[capability]]
 id = "sources.fhir_server.pull"
 summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, definition rules"
 profiles = ["sqlite", "postgres"]
@@ -213,6 +219,12 @@ id = "sources.fhir_server.connection_test"
 summary = "Testing a FHIR-server source reads /metadata and counts what waits per type"
 profiles = ["sqlite", "postgres"]
 assertions = ["sources.test.fhir_server_counts", "sources.test.fhir_server_requests", "sources.test.fhir_server_summary_count", "sources.test.fhir_server_unreachable"]
+
+[[capability]]
+id = "sources.fhir_server.error_bodies"
+summary = "FHIR-server error bodies that echo the bearer token or the client secret: the failed pass reports a fixed sentence and no API answer carries what was echoed"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir_server.error_pass_fixed_reason", "sources.fhir_server.echo_not_in_api"]
 
 [[capability]]
 id = "sources.database"
@@ -235,6 +247,12 @@ profiles = ["sqlite", "postgres"]
 assertions = ["sources.mllp.listening", "sources.mllp.ack_aa", "sources.mllp.ack_header", "sources.mllp.spooled_before_ack", "sources.mllp.message_is_load", "sources.mllp.patient_delivered", "sources.mllp.ar_not_hl7", "sources.mllp.ar_not_utf8", "sources.mllp.ae_when_not_stored", "sources.mllp.nothing_spooled_on_ae", "sources.mllp.resend_after_ae", "sources.mllp.only_accepted_loaded", "sources.mllp.fragmented_one_message", "sources.mllp.pipelined_in_order", "sources.mllp.both_acknowledged", "sources.mllp.resend_duplicate", "sources.alert.listener_raised", "sources.mllp.listener_retried", "sources.mllp.paused_still_acks", "sources.mllp.loaded_after_resume", "sources.mllp.definition_refusals", "sources.mllp.refusals_wrote_nothing", "sources.test.mllp_free_port", "sources.test.mllp_port_taken", "sources.test.mllp_bad_listen"]
 covers = ["source_type:mllp"]
 supersedes = ["tests/hl7v2.rs"]
+
+[[capability]]
+id = "sources.mllp.test_running"
+summary = "Testing an MLLP definition on the port a running source holds reports the port cannot be taken and leaves the running listener answering"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.mllp.listening", "sources.test.mllp_held_port_refused", "sources.test.mllp_held_listener_kept"]
 
 [[capability]]
 id = "sources.manifest"
