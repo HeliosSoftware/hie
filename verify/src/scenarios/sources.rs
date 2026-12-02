@@ -2480,14 +2480,19 @@ fn sqs_notifications(r: &mut Registry) {
                     c["status"].as_str(),
                     Some("nothing_new"),
                 )?;
+                // The pass at start may still be on its way: let it run, or it
+                // would find the objects below by listing, not by the queue.
+                quiet(&cx, &hie, "q").await?;
                 q.set_before_delete(Some(hook_loads(&hie, "q")));
+                // The fault is in place before anything is announced, so no
+                // pass can take b.csv first.
+                s3.faults
+                    .on("GET", "/drops/in/b.csv", None, Fault::Status(403));
                 let (a, b) = (b"id,name\n1,A\n".to_vec(), b"id,name\n2,B\n".to_vec());
                 s3.put_object("in/a.csv", a.clone());
                 s3.put_object("in/b.csv", b.clone());
                 let a_id = q.send(&sqs::s3_event("drops", "in/a.csv", a.len()).to_string());
                 let b_id = q.send(&sqs::s3_event("drops", "in/b.csv", b.len()).to_string());
-                s3.faults
-                    .on("GET", "/drops/in/b.csv", None, Fault::Status(403));
                 let c = check(&cx, &hie, "q").await?;
                 cx.check_eq(
                     "sources.sqs.failed_pass",
