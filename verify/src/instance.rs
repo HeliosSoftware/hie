@@ -436,6 +436,7 @@ impl Hie {
             Some(Proc::Local(child)) => match child.try_wait() {
                 Ok(Some(status)) => {
                     use std::os::unix::process::ExitStatusExt;
+                    self.inner.log.drained(Duration::from_secs(2)).await;
                     let rec = ExitRec {
                         how: "exited",
                         code: status.code(),
@@ -511,6 +512,7 @@ impl Hie {
                 match tokio::time::timeout(limit, child.wait()).await {
                     Ok(Ok(status)) => {
                         use std::os::unix::process::ExitStatusExt;
+                        self.inner.log.drained(Duration::from_secs(2)).await;
                         ExitRec {
                             how,
                             code: status.code(),

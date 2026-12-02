@@ -146,9 +146,31 @@ pub type Trace = Arc<Mutex<Vec<ApiCall>>>;
 #[derive(Clone, Default)]
 pub struct LogBuf {
     pub lines: Arc<Mutex<Vec<String>>>,
+    /// Output pipes still being read.
+    open: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LogBuf {
+    pub fn pipe_opened(&self) {
+        self.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn pipe_closed(&self) {
+        self.open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits (at most `limit`) until every pipe of an ended process was read
+    /// to its end, so its last lines are in the buffer. A worker that outlived
+    /// the engine may hold a pipe open: the wait is bounded.
+    pub async fn drained(&self, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while self.open.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     pub fn push(&self, line: String) {
         self.lines.lock().unwrap().push(line);
     }

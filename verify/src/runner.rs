@@ -210,7 +210,12 @@ pub async fn run_one(
         pg_db.clone(),
     );
     let run = s.run.clone().expect("run fn");
-    let body = tokio::time::timeout(s.budget, run(cx.clone())).await;
+    let owned = Arc::new(crate::fakes::Owned::default());
+    let body = tokio::time::timeout(
+        s.budget,
+        crate::fakes::scoped(owned.clone(), run(cx.clone())),
+    )
+    .await;
     let mut failures: Vec<Failure> = Vec::new();
     let mut setup_error = false;
     match body {
@@ -288,6 +293,7 @@ pub async fn run_one(
     result.failures = failures;
     result.duration_ms = started.elapsed().as_millis();
     write_artifacts(&cx, &result);
+    owned.stop_all();
     let transcripts = cx.transcripts();
     // Clean up passing runs unless asked to keep them.
     if result.ok() && !env.keep {

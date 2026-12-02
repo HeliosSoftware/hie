@@ -360,6 +360,31 @@ pub type HandlerFn = Arc<dyn Fn(Req) -> Pin<Box<dyn Future<Output = Reply> + Sen
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// The stand-ins one scenario started, stopped together when it ends.
+#[derive(Default)]
+pub struct Owned {
+    stops: Mutex<Vec<Arc<tokio::sync::watch::Sender<bool>>>>,
+}
+
+impl Owned {
+    /// Closes every listener and every open connection of the scenario's
+    /// stand-ins (a connection held by a `Hang` fault included).
+    pub fn stop_all(&self) {
+        for s in self.stops.lock().unwrap().drain(..) {
+            let _ = s.send(true);
+        }
+    }
+}
+
+tokio::task_local! {
+    static OWNER: Arc<Owned>;
+}
+
+/// Runs `f` with the stand-ins it starts registered in `owned`.
+pub async fn scoped<F: std::future::Future>(owned: Arc<Owned>, f: F) -> F::Output {
+    OWNER.scope(owned, f).await
+}
+
 /// An HTTP/1.1 listener feeding a handler, journaling every request first.
 #[derive(Clone)]
 pub struct Server {
@@ -369,7 +394,7 @@ pub struct Server {
     /// The host the engine reaches stand-ins at (loopback, or the container
     /// callback host).
     pub engine_host: String,
-    shutdown: Arc<tokio::sync::Notify>,
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Server {
@@ -384,7 +409,9 @@ impl Server {
             .with_context(|| format!("binding the {name} stand-in"))?;
         let addr = listener.local_addr()?;
         let journal = Journal::default();
-        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let (tx, stop_rx) = tokio::sync::watch::channel(false);
+        let shutdown = Arc::new(tx);
+        let _ = OWNER.try_with(|o| o.stops.lock().unwrap().push(shutdown.clone()));
         let server = Server {
             name: name.to_string(),
             addr,
@@ -395,10 +422,11 @@ impl Server {
         let origin = format!("http://127.0.0.1:{}", addr.port());
         let name = name.to_string();
         tokio::spawn(async move {
+            let mut stopped = stop_rx.clone();
             loop {
                 let accepted = tokio::select! {
                     a = listener.accept() => a,
-                    _ = shutdown.notified() => break,
+                    _ = stopped.wait_for(|s| *s) => break,
                 };
                 let Ok((stream, _peer)) = accepted else {
                     continue;
@@ -409,6 +437,7 @@ impl Server {
                 let journal = journal.clone();
                 let origin = origin.clone();
                 let name = name.clone();
+                let mut conn_stopped = stop_rx.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                         let handler = handler.clone();
@@ -417,10 +446,13 @@ impl Server {
                         let name = name.clone();
                         async move { serve_one(req, fd, &name, &origin, journal, handler).await }
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
+                    let conn = hyper::server::conn::http1::Builder::new()
                         .keep_alive(true)
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
+                        .serve_connection(TokioIo::new(stream), svc);
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = conn_stopped.wait_for(|s| *s) => {}
+                    }
                 });
             }
         });
@@ -442,7 +474,7 @@ impl Server {
     }
 
     pub fn stop(&self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown.send(true);
     }
 }
 

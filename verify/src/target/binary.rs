@@ -53,6 +53,7 @@ pub fn pipe<R>(r: R, log: LogBuf, file: std::sync::Arc<tokio::sync::Mutex<tokio:
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
+    log.pipe_opened();
     tokio::spawn(async move {
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -61,9 +62,13 @@ where
                 let mut f = file.lock().await;
                 let _ = f.write_all(clean.as_bytes()).await;
                 let _ = f.write_all(b"\n").await;
+                // tokio writes in the background: flush so the artifact
+                // holds every line even if the run ends right after.
+                let _ = f.flush().await;
             }
             log.push(clean);
         }
+        log.pipe_closed();
     });
 }
 
