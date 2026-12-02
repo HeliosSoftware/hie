@@ -1,0 +1,16 @@
+{"resourceType": "Bundle", "type": "transaction", "entry": [
+  {"fullUrl": "urn:uuid:7f1c0a52-0001-4000-8000-000000000001",
+   "resource": {"resourceType": "Patient", "id": "bp-1", "name": [{"family": "Bundle"}]},
+   "request": {"method": "PUT", "url": "Patient/bp-1"}},
+  {"fullUrl": "urn:uuid:7f1c0a52-0002-4000-8000-000000000002",
+   "resource": {"resourceType": "Observation", "id": "bo-1", "status": "final",
+                "code": {"text": "glucose"},
+                "subject": {"reference": "urn:uuid:7f1c0a52-0001-4000-8000-000000000001"}},
+   "request": {"method": "PUT", "url": "Observation/bo-1"}},
+  {"fullUrl": "urn:uuid:7f1c0a52-0003-4000-8000-000000000003",
+   "resource": {"resourceType": "Encounter", "id": "be-1", "status": "finished",
+                "class": {"code": "AMB"},
+                "subject": {"reference": "urn:uuid:7f1c0a52-0001-4000-8000-000000000001"},
+                "partOf": {"reference": "urn:uuid:7f1c0a52-0009-4000-8000-000000000009"}},
+   "request": {"method": "PUT", "url": "Encounter/be-1"}}
+]}

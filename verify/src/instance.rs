@@ -250,6 +250,7 @@ impl Hie {
             self.write_config(&launch, port)?;
             let started = Instant::now();
             let log_mark = self.log().len();
+            let exits_mark = self.inner.exits.lock().unwrap().len();
             match &launch.mode {
                 Mode::Local { bin } => {
                     let mut args = vec!["--config".to_string(), "hie.yaml".to_string()];
@@ -296,6 +297,9 @@ impl Hie {
                     });
                     if collided && launch.own_port && attempt < 3 {
                         self.reap("bind-collision", started).await;
+                        // The port race is the harness's: the exit of the
+                        // attempt that lost it is not the engine's to answer for.
+                        self.inner.exits.lock().unwrap().truncate(exits_mark);
                         let p = self.inner.ports.alloc()?;
                         self.set_port(p);
                         continue;

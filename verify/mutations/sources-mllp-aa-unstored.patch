@@ -1,0 +1,16 @@
+# mutation: MLLP acknowledges AA a message it could not store
+# scenario: sources.mllp.ar_and_ae
+# profile: sqlite
+diff --git a/src/hl7.rs b/src/hl7.rs
+index f7159f8..8b8d4b8 100644
+--- a/src/hl7.rs
++++ b/src/hl7.rs
+@@ -280,7 +280,7 @@ fn receive(feed_id: &str, body: &[u8], spool: &Path, seq: &AtomicU64) -> Result<
+             // Not stored, so not accepted: the sender keeps it and retries.
+             Ok(ack(
+                 &message,
+-                "AE",
++                "AA",
+                 &format!("HIE could not store the message: {e}"),
+                 &now,
+             ))
