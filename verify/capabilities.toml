@@ -110,3 +110,103 @@ assertions = ["container.mounts.key_in_use", "container.mounts.secret_stored", "
 # HIE_DATABASE_URL,HIE_TEST_DATABASE_URL}.
 
 # ==== end group: runtime ====
+
+# ==== group: real-services ====
+# The interoperability lane (profile `real-services`, `--tier real-services`,
+# scheduled): the binary against the pinned services of verify/services/
+# instead of the stand-ins, with results read back from those services.
+# Declarations to cover: none. The deterministic groups cover every
+# declaration; this lane proves the same contracts against real peers.
+
+[[capability]]
+id = "real.hfs.rest"
+summary = "REST batches to a real HFS: the lab CSV stored as Observations found by FHIR search, its identity kept, a changed row updating the same resource"
+profiles = ["real-services"]
+assertions = ["real.hfs.rest.load_done", "real.hfs.rest.read_back", "real.hfs.rest.identity", "real.hfs.rest.update_done", "real.hfs.rest.same_identity"]
+
+[[capability]]
+id = "real.hfs.bulk_transformed"
+summary = "$bulk-submit with bulk_from transformed to a real HFS: HFS fetches the engine's NDJSON from its public_url and stores each resource under the id derived from its identifier; the submission settles from HFS's receipts"
+profiles = ["real-services"]
+assertions = ["real.hfs.bulk_transformed.load_done", "real.hfs.bulk_transformed.derived_ids", "real.hfs.bulk_transformed.read_back", "real.hfs.bulk_transformed.submission_settled"]
+
+[[capability]]
+id = "real.hfs.bulk_source_objects"
+summary = "$bulk-submit with bulk_from source_objects to a real HFS: HFS fetches the dropped NDJSON from the engine's /bulk/{token}/files/{n}, a line without id is refused before the hand-over, the file is archived after the receipts"
+profiles = ["real-services"]
+assertions = ["real.hfs.bulk_source_objects.load_done", "real.hfs.bulk_source_objects.read_back", "real.hfs.bulk_source_objects.archived"]
+
+[[capability]]
+id = "real.hfs.manifest"
+summary = "an uploaded provider manifest: a real HFS fetches it from the engine and the NDJSON from the provider (a public MinIO bucket); the load settles from the receipts with its counts by type"
+profiles = ["real-services"]
+assertions = ["real.hfs.manifest.accepted", "real.hfs.manifest.settled", "real.hfs.manifest.read_back"]
+
+[[capability]]
+id = "real.s3.credentialed"
+summary = "an S3 source on MinIO with a stored credential (SigV4): connection test, listing, reading, delivery, the object moved under archive_prefix, the credential's used_by"
+profiles = ["real-services"]
+assertions = ["real.s3.credentialed.test", "real.s3.credentialed.load_done", "real.s3.credentialed.read_back", "real.s3.credentialed.archived", "real.s3.credentialed.used_by"]
+
+[[capability]]
+id = "real.s3.presigned_bulk"
+summary = "bulk_from source_objects from a credentialed MinIO bucket: a real HFS fetches the objects through the engine's pre-signed URLs; the objects are archived after the receipts"
+profiles = ["real-services"]
+assertions = ["real.s3.presigned_bulk.load_done", "real.s3.presigned_bulk.read_back", "real.s3.presigned_bulk.archived"]
+
+[[capability]]
+id = "real.s3.anonymous"
+summary = "a public MinIO bucket read anonymously and read-only: a real HFS fetches the objects by their public path-style URLs, the bucket is never written, a later pass takes nothing again"
+profiles = ["real-services"]
+assertions = ["real.s3.anonymous.load_done", "real.s3.anonymous.read_back", "real.s3.anonymous.taken_once", "real.s3.anonymous.no_writes"]
+
+[[capability]]
+id = "real.sqs.notifications"
+summary = "an S3 source with an SQS queue on ElasticMQ: the bucket listed at start, raw and SNS-wrapped ObjectCreated events bringing their objects in, test and foreign events consumed, every message deleted once stored"
+profiles = ["real-services"]
+assertions = ["real.sqs.listed_at_start", "real.sqs.raw_event", "real.sqs.sns_event", "real.sqs.read_back", "real.sqs.deleted_after_store"]
+
+[[capability]]
+id = "real.db.postgres"
+summary = "a database source on a real PostgreSQL: typed rows past a cursor over max_runs delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.postgres.rows_delivered", "real.db.postgres.typed_values", "real.db.postgres.read_back", "real.db.postgres.cursor_moves", "real.db.postgres.connection_test"]
+
+[[capability]]
+id = "real.db.mysql"
+summary = "a database source on a real MySQL: typed rows past a cursor over max_runs delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.mysql.rows_delivered", "real.db.mysql.typed_values", "real.db.mysql.read_back", "real.db.mysql.cursor_moves", "real.db.mysql.connection_test"]
+
+[[capability]]
+id = "real.db.mariadb"
+summary = "a database source on a real MariaDB: typed rows past a cursor over max_runs delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.mariadb.rows_delivered", "real.db.mariadb.typed_values", "real.db.mariadb.read_back", "real.db.mariadb.cursor_moves", "real.db.mariadb.connection_test"]
+
+[[capability]]
+id = "real.db.mssql"
+summary = "a database source on a real SQL Server (TOP n, the @P1 placeholder, trust_cert): typed rows (DECIMAL, DATETIME2, DATETIMEOFFSET, BIT, NULL) past a cursor delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.mssql.rows_delivered", "real.db.mssql.typed_values", "real.db.mssql.read_back", "real.db.mssql.cursor_moves", "real.db.mssql.connection_test"]
+supersedes = ["tests/mssql_source.rs"]
+
+[[capability]]
+id = "real.auth.api_tokens"
+summary = "the API behind real Keycloak tokens: 401 with WWW-Authenticate without one, the hie/read, hie/manage and hie/* clients' scopes, 403 with required and no side effect, a token for another audience refused, a pause recording the token's subject"
+profiles = ["real-services"]
+assertions = ["real.auth.api.no_token_401", "real.auth.api.read_scope", "real.auth.api.manage_refused_403", "real.auth.api.no_side_effect", "real.auth.api.manage_allowed", "real.auth.api.transforms_scope", "real.auth.api.secrets_scope", "real.auth.api.foreign_audience_401", "real.auth.api.pause_subject"]
+
+[[capability]]
+id = "real.auth.engine_identity"
+summary = "the engine's client-credentials identity at a real Keycloak towards an HFS that requires tokens: delivery and read-back, HFS refusing anonymous reads, a wrong secret refused at start"
+profiles = ["real-services"]
+assertions = ["real.auth.engine.hfs_requires_token", "real.auth.engine.delivered", "real.auth.engine.read_back", "real.auth.engine.wrong_secret_refused"]
+
+[[capability]]
+id = "real.hts.terminology"
+summary = "transforms asking a real terminology server (HAPI) holding a synthetic CodeSystem and ConceptMap: $lookup display, $translate of a local code, an unknown code a data error; the Observations read back from HFS"
+profiles = ["real-services"]
+assertions = ["real.hts.load_counts", "real.hts.unknown_code_rejected", "real.hts.lookup_and_translate"]
+
+# ==== end group: real-services ====
