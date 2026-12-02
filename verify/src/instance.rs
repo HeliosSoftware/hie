@@ -452,6 +452,14 @@ impl Hie {
         self.exited().await.is_none()
     }
 
+    /// The container id of an instance running from an image.
+    pub async fn container_id(&self) -> Option<String> {
+        match self.inner.proc.lock().await.as_ref() {
+            Some(Proc::Docker(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
     /// The pid of the local process.
     pub async fn pid(&self) -> Option<u32> {
         match self.inner.proc.lock().await.as_ref() {

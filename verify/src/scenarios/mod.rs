@@ -4,6 +4,7 @@ pub mod alerts;
 pub mod api;
 pub mod auth;
 pub mod cli;
+pub mod container;
 pub mod delivery;
 pub mod events;
 pub mod ingest;
@@ -28,6 +29,7 @@ pub fn register(r: &mut Registry) {
     secrets::register(r);
     lifecycle::register(r);
     cli::register(r);
+    container::register(r);
     known_bugs::register(r);
     real_services::register(r);
 }

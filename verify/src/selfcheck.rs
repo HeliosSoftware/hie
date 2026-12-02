@@ -41,6 +41,10 @@ pub async fn run(repo: &Path) -> Result<i32> {
     ));
     checks.push(("catalog: superseded test files exist", superseded(repo)));
     checks.push((
+        "profiles.toml matches the profiles and tiers",
+        profiles_file(repo),
+    ));
+    checks.push((
         "stand-in: SigV4 against the AWS test vectors",
         crate::fakes::sigv4::self_test(),
     ));
@@ -370,6 +374,57 @@ fn superseded(repo: &Path) -> Result<()> {
         for f in &c.supersedes {
             if !repo.join(f).exists() {
                 bail!("capability {} supersedes {f}, which does not exist", c.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn profiles_file(repo: &Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct P {
+        name: String,
+        summary: String,
+        tiers: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct T {
+        name: String,
+        budget_seconds: Option<u64>,
+    }
+    #[derive(serde::Deserialize)]
+    struct F {
+        profile: Vec<P>,
+        tier: Vec<T>,
+    }
+    use crate::registry::Tier;
+    let f: F = toml::from_str(&std::fs::read_to_string(repo.join("verify/profiles.toml"))?)?;
+    let named: Vec<&str> = f.profile.iter().map(|p| p.name.as_str()).collect();
+    let known: Vec<&str> = Profile::ALL.iter().map(|p| p.name()).collect();
+    if named != known {
+        bail!("profiles.toml lists {named:?}, the tool knows {known:?}");
+    }
+    for t in &f.tier {
+        let tier = Tier::parse(&t.name).with_context(|| format!("unknown tier {}", t.name))?;
+        if t.budget_seconds != tier.budget().map(|d| d.as_secs()) {
+            bail!(
+                "tier {}: budget {:?} differs from the tool's {:?}",
+                t.name,
+                t.budget_seconds,
+                tier.budget()
+            );
+        }
+        let runs: Vec<&str> = tier.profiles().iter().map(|p| p.name()).collect();
+        for p in &f.profile {
+            if p.summary.trim().is_empty() {
+                bail!("profile {} has no summary", p.name);
+            }
+            if p.tiers.contains(&t.name) != runs.contains(&p.name.as_str()) {
+                bail!(
+                    "profile {} and tier {} disagree with the tool",
+                    p.name,
+                    t.name
+                );
             }
         }
     }

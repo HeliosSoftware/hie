@@ -25,6 +25,38 @@ assertions = ["delivery.rest.load_done", "delivery.rest.all_sent", "delivery.res
 covers = ["delivery_method:rest"]
 supersedes = ["tests/pipeline.rs"]
 
+# The published image (profile `container`, `--image <tag>`).
+
+[[capability]]
+id = "container.image"
+summary = "the image bakes hie_runtime/ with its pin, python3 3.9+, transforms and sources, checks its shipped configuration, and reports its version"
+profiles = ["container"]
+assertions = ["container.image.runtime_baked", "container.image.python3", "container.image.check_baked", "container.image.version"]
+
+[[capability]]
+id = "container.serve"
+summary = "behind a published port the container serves the API, runs transforms with its own python3 and delivers to HFS, writing its store in the mounted work directory"
+profiles = ["container"]
+assertions = ["container.serve.health", "container.serve.delivered", "container.serve.ledger", "container.serve.store_written"]
+
+[[capability]]
+id = "container.restart"
+summary = "a restarted container keeps its store: loads listed, a file taken before recognised as a duplicate, nothing sent again"
+profiles = ["container"]
+assertions = ["container.restart.loads_kept", "container.restart.duplicate_known", "container.restart.no_resend"]
+
+[[capability]]
+id = "container.lifecycle"
+summary = "the engine runs as PID 1, stops on SIGTERM with exit 0 within 10 s, and leaves no worker run directory"
+profiles = ["container"]
+assertions = ["container.stop.pid1_is_hie", "container.stop.worker_seen", "container.stop.exit_zero", "container.stop.bounded", "container.stop.no_worker_dirs"]
+
+[[capability]]
+id = "container.mounts"
+summary = "HIE_SECRET_KEY_FILE names a mounted key: credentials sealed with it survive a restart and no automatic key is written next to the store"
+profiles = ["container"]
+assertions = ["container.mounts.key_in_use", "container.mounts.secret_stored", "container.mounts.same_key", "container.mounts.secret_readable", "container.mounts.no_auto_key"]
+
 # ==== end group: core ====
 
 # ==== group: sources ====

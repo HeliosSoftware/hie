@@ -1022,17 +1022,21 @@ impl InstanceBuilder {
                 crate::target::binary::run_to_end(bin, &args, hie.dir(), &launch.env).await?
             }
             Mode::Docker { image, remote } => {
+                // A remote daemon cannot mount this directory: create the
+                // container, copy the directory in, then run it attached.
                 let mut a: Vec<String> = vec![
-                    "run".into(),
-                    "--rm".into(),
+                    if *remote { "create" } else { "run" }.into(),
+                    "--label".into(),
+                    "hie-verify=1".into(),
                     "-w".into(),
                     CONTAINER_WORK.into(),
+                    "-e".into(),
+                    format!("HIE_CONFIG={CONTAINER_WORK}/hie.yaml"),
                 ];
                 if !remote {
+                    a.push("--rm".into());
                     a.push("-v".into());
                     a.push(format!("{}:{CONTAINER_WORK}", hie.dir().display()));
-                    a.push("-e".into());
-                    a.push(format!("HIE_CONFIG={CONTAINER_WORK}/hie.yaml"));
                 }
                 for (k, v) in &launch.env {
                     a.push("-e".into());
@@ -1041,7 +1045,38 @@ impl InstanceBuilder {
                 a.extend(launch.docker_args.iter().cloned());
                 a.push(image.clone());
                 a.extend(launch.args.iter().cloned());
-                crate::target::docker::docker().args(&a).output().await?
+                if *remote {
+                    let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                    let id = crate::target::docker::run(&refs).await?;
+                    let copied = crate::target::docker::run(&[
+                        "cp",
+                        &format!("{}/.", hie.dir().display()),
+                        &format!("{id}:{CONTAINER_WORK}"),
+                    ])
+                    .await;
+                    let out = match copied {
+                        Ok(_) => crate::target::docker::docker()
+                            .args(["start", "-a", &id])
+                            .output()
+                            .await
+                            .map_err(anyhow::Error::from),
+                        Err(e) => Err(e),
+                    };
+                    let code =
+                        crate::target::docker::run(&["inspect", "-f", "{{.State.ExitCode}}", &id])
+                            .await
+                            .ok()
+                            .and_then(|c| c.parse::<i32>().ok());
+                    crate::target::docker::remove(&id).await;
+                    let mut out = out?;
+                    if let Some(c) = code {
+                        use std::os::unix::process::ExitStatusExt;
+                        out.status = std::process::ExitStatus::from_raw(c << 8);
+                    }
+                    out
+                } else {
+                    crate::target::docker::docker().args(&a).output().await?
+                }
             }
         };
         let res = CmdOutput {
