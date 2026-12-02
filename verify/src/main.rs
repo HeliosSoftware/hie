@@ -19,6 +19,7 @@ mod runner;
 mod scaffold;
 mod scenarios;
 mod selfcheck;
+mod services;
 mod target;
 
 use std::collections::BTreeSet;
@@ -225,6 +226,7 @@ fn main() {
         if let Some(pg) = PG.get() {
             pg.shutdown().await;
         }
+        services::shutdown().await;
     });
     std::process::exit(code);
 }
@@ -483,6 +485,10 @@ async fn prepare_env(
     } else {
         None
     };
+    // The real-services profile: the pinned stack, once per run.
+    if profiles.contains(&Profile::RealServices) {
+        services::provision(repo).await?;
+    }
     let container = sel.image.is_some();
     let (update_goldens, update_all) = match &sel.update_goldens {
         None => (BTreeSet::new(), false),
