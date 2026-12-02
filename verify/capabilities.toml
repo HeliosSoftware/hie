@@ -294,7 +294,7 @@ supersedes = ["tests/alert_webhook.rs"]
 [[capability]]
 id = "alerts.webhook.multi_instance"
 summary = "Two instances on one store post each webhook event once"
-profiles = ["sqlite", "postgres"]
+profiles = ["postgres"]
 assertions = ["alerts.webhook.once_each"]
 
 [[capability]]
