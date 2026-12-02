@@ -15,4 +15,13 @@
 
 # ==== group: runtime ====
 
+[[expected_failure]]
+id = "production-store-selection"
+scenario = "ingest.store_selection.test_url_ignored"
+assertion = "ingest.store_selection.sqlite_file_used"
+profiles = ["postgres"]
+review_date = "2027-03-01"
+summary = "Db::open prefers HIE_TEST_DATABASE_URL over the configured SQLite file, so a released binary run with that variable set writes a PostgreSQL schema named after the path and leaves data/hie.db empty"
+engine_refs = ["src/db.rs:1484-1505"]
+
 # ==== end group: runtime ====

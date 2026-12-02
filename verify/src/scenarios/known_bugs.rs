@@ -33,6 +33,60 @@ fn delivery(r: &mut Registry) {
 
 // ==== group: runtime ====
 fn runtime(r: &mut Registry) {
-    let _ = &r;
+    // production-store-selection: a released binary configured with a SQLite
+    // file opens a PostgreSQL schema instead whenever HIE_TEST_DATABASE_URL is
+    // set (src/db.rs:1484-1505). The only scenario that sets that variable; it
+    // points at this run's own throwaway database, dropped with it.
+    r.add(
+        scn!("ingest.store_selection.test_url_ignored")
+            .caps(&["ingest.store_selection"])
+            .about("a binary configured with a SQLite file keeps it when HIE_TEST_DATABASE_URL is set")
+            .profiles(&[Profile::Postgres])
+            .run(|cx| async move {
+                use crate::scenarios::ingest::{rows, rt_source};
+                let throwaway = cx
+                    .pg_url()
+                    .ok_or_else(|| anyhow::anyhow!("the postgres profile gives a database"))?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .no_env("HIE_DATABASE_URL")
+                    .env("HIE_TEST_DATABASE_URL", &throwaway)
+                    .set("database", "data/hie.db")
+                    .source(rt_source("sel", "runtime_modes"))
+                    .start()
+                    .await?;
+                cx.drop_file(&hie, "sel", "inbox/sel/s.csv", &rows(&[("s1", "ok", "")]))
+                    .await?;
+                hie.check_now("sel").await?;
+                cx.wait_loads_settled(&hie, "sel", 1, std::time::Duration::from_secs(20))
+                    .await?;
+                let db = hie.path("data/hie.db");
+                let in_file = if db.exists() {
+                    let c = rusqlite::Connection::open(&db)?;
+                    c.query_row("SELECT COUNT(*) FROM files WHERE feed_id = 'sel'", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                cx.check_eq("ingest.store_selection.sqlite_file_used", in_file, 1)?;
+                let (client, conn) =
+                    tokio_postgres::connect(&throwaway, tokio_postgres::NoTls).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let schemas = client
+                    .query(
+                        "SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'hie_test_%'",
+                        &[],
+                    )
+                    .await?;
+                cx.check_eq("ingest.store_selection.no_test_schema", schemas.len(), 0)?;
+                Ok(())
+            }),
+    );
 }
 // ==== end group: runtime ====
