@@ -32,6 +32,179 @@ supersedes = ["tests/pipeline.rs"]
 # format:{csv,ndjson,fhir_bundle,fhir,hl7v2}, fhir_auth:{bearer,client_credentials},
 # alert_kind:{listener,unreadable_file}, route:POST /api/sources/test, env:AWS_*.
 
+[[capability]]
+id = "sources.folder.discovery"
+summary = "Folder sources: a one-star pattern in the folder itself, min_file_age, archive folders (processed/ or archive:), a missing or wrong path, '..' and symlinks"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.folder.check_found", "sources.folder.pattern_taken", "sources.folder.pattern_loads", "sources.folder.others_left", "sources.folder.young_file_waits", "sources.folder.old_file_taken", "sources.folder.archived_default", "sources.folder.archived_custom", "sources.folder.inbox_emptied", "sources.folder.duplicate_recorded", "sources.folder.duplicate_archived", "sources.folder.missing_created", "sources.folder.unavailable_fails", "sources.folder.unavailable_recovers", "sources.folder.dotdot_resolved", "sources.folder.symlinked_folder_read", "sources.folder.symlinked_file_content", "sources.folder.symlink_archived_target_kept"]
+covers = ["source_type:folder"]
+
+[[capability]]
+id = "sources.folder.connection_test"
+summary = "POST /api/sources/test lists a source once (reachable, objects, newest) and registers nothing; a definition that breaks the rules is refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.test.folder_reachable", "sources.test.folder_fields", "sources.test.full_definition", "sources.test.folder_unreachable", "sources.test.invalid_refused", "sources.test.registers_nothing"]
+covers = ["route:POST /api/sources/test"]
+
+[[capability]]
+id = "sources.format.csv"
+summary = "format csv: quoting, multi-line fields, trimmed cells, ragged rows, BOM and UTF-16 text, a header with no rows"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.csv.counts", "sources.csv.cells", "sources.csv.line_numbers", "sources.csv.ragged_row_parse", "sources.csv.bom_stripped", "sources.csv.utf16_read", "sources.csv.not_utf8_unreadable", "sources.alert.unreadable_file_raised", "sources.csv.unreadable_archived", "sources.csv.header_only", "sources.csv.header_only_nothing_sent"]
+covers = ["format:csv"]
+
+[[capability]]
+id = "sources.format.ndjson"
+summary = "format ndjson (and JSONL): one resource per line, blank lines skipped, a line that is not an object rejected by line"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.ndjson.jsonl_read", "sources.ndjson.lines", "sources.ndjson.parse_rejections", "sources.ndjson.delivered"]
+covers = ["format:ndjson"]
+
+[[capability]]
+id = "sources.format.fhir_bundle"
+summary = "format fhir_bundle: one record per entry with urn:uuid references rewritten, a single resource is one record"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.bundle.entries", "sources.bundle.urn_uuid_rewritten", "sources.bundle.unknown_reference_kept", "sources.bundle.single_resource", "sources.bundle.no_resource_type_unreadable"]
+covers = ["format:fhir_bundle"]
+
+[[capability]]
+id = "sources.format.hl7v2"
+summary = "format hl7v2: one record per MSH whatever the segment ends, parsed for the transform"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.hl7v2.messages_per_file", "sources.hl7v2.record_shape", "sources.hl7v2.record_lines", "sources.hl7v2.patients_delivered", "sources.hl7v2.no_msh_rejected"]
+covers = ["format:hl7v2"]
+
+[[capability]]
+id = "sources.format.fhir"
+summary = "format fhir: each file read by its extension, duplicates only under a name read the same way, passthrough transform only, refused definitions stop the engine at start"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir.read_by_extension", "sources.fhir.loose_manifest_no_rows", "sources.fhir.foreign_extension_unreadable", "sources.fhir.ndjson_as_json_unreadable", "sources.fhir.alerts_only_for_unreadable", "sources.fhir.all_archived", "sources.fhir.bundle_reference_rewritten", "sources.fhir.refused_extension_first", "sources.fhir.same_bytes_read_under_reading_name", "sources.fhir.same_reader_is_duplicate", "sources.fhir.dedupe_delivered_once", "sources.fhir.other_transform_refused", "sources.fhir.source_objects_refused", "sources.fhir.passthrough_bulk_accepted", "sources.fhir.refusals_wrote_nothing", "sources.fhir.file_refused_check", "sources.fhir.file_refused_run", "sources.zip.fhir_entries", "sources.zip.fhir_delivered", "sources.zip.fhir_no_alert"]
+covers = ["format:fhir"]
+
+[[capability]]
+id = "sources.alert.unreadable_file"
+summary = "A file or zip that cannot be read is unreadable, raises an unreadable_file alert and is archived"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.csv.bom_stripped", "sources.csv.utf16_read", "sources.csv.not_utf8_unreadable", "sources.alert.unreadable_file_raised", "sources.csv.unreadable_archived", "sources.fhir.read_by_extension", "sources.fhir.loose_manifest_no_rows", "sources.fhir.foreign_extension_unreadable", "sources.fhir.ndjson_as_json_unreadable", "sources.fhir.alerts_only_for_unreadable", "sources.fhir.all_archived", "sources.fhir.bundle_reference_rewritten", "sources.zip.broken_unreadable", "sources.zip.broken_alert", "sources.zip.broken_archived"]
+covers = ["alert_kind:unreadable_file"]
+
+[[capability]]
+id = "sources.alert.listener"
+summary = "An MLLP port that cannot be bound raises a listener alert and is tried again"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.mllp.listening", "sources.alert.listener_raised", "sources.mllp.listener_retried"]
+covers = ["alert_kind:listener"]
+
+[[capability]]
+id = "sources.zip"
+summary = "Zip drops on folder and S3 sources: entries are loads, others skipped, duplicates by zip and by entry, a broken zip is unreadable, a zipped FHIR export"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.zip.entries_found", "sources.zip.container_done", "sources.zip.entry_records", "sources.zip.archived", "sources.zip.same_zip_duplicate", "sources.zip.entry_duplicate", "sources.zip.loose_copy_of_entry_duplicate", "sources.zip.broken_unreadable", "sources.zip.broken_alert", "sources.zip.broken_archived", "sources.zip.fhir_entries", "sources.zip.fhir_delivered", "sources.zip.fhir_no_alert", "sources.s3.zip_entries", "sources.s3.zip_archived", "sources.s3.zip_read_only_untouched"]
+supersedes = ["tests/zip_drop.rs"]
+
+[[capability]]
+id = "sources.s3.credentialed"
+summary = "S3 sources signed with a stored credential (SigV4): prefix and pattern, archive by copy and delete, credential revisions, objects gone or refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.taken", "sources.s3.archived", "sources.s3.archived_by_copy", "sources.s3.every_request_signed", "sources.s3.rows_delivered", "sources.s3.refused_key_fails_listing", "sources.s3.refused_key_seen", "sources.s3.new_revision_next_pass", "sources.s3.signed_with_new_revision", "sources.s3.credential_metadata", "sources.s3.zip_entries", "sources.s3.zip_archived", "sources.s3.zip_read_only_untouched", "sources.s3.gone_object_skipped", "sources.s3.gone_object_taken_later", "sources.s3.refused_fetch_fails", "sources.s3.refused_fetch_recovers"]
+covers = ["source_type:s3"]
+supersedes = ["tests/object_source.rs"]
+
+[[capability]]
+id = "sources.s3.anonymous"
+summary = "Anonymous S3 sources send no signature; read-only they write nothing, writable they archive unsigned; no secret store needed"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["sources.s3.anonymous_unsigned", "sources.s3.anonymous_read_only_untouched", "sources.s3.anonymous_archived", "sources.s3.anonymous_delivered"]
+
+[[capability]]
+id = "sources.s3.read_only"
+summary = "Read-only S3 sources write nothing, skip what they took by name and size, and record nothing for the same content under a new name"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.read_only_taken", "sources.s3.read_only_known_skipped", "sources.s3.read_only_same_content_not_recorded", "sources.s3.read_only_new_taken", "sources.s3.read_only_writes_nothing", "sources.s3.zip_entries", "sources.s3.zip_archived", "sources.s3.zip_read_only_untouched"]
+
+[[capability]]
+id = "sources.s3.routing_env"
+summary = "Region and endpoint from AWS_REGION, AWS_DEFAULT_REGION, AWS_ENDPOINT_URL, AWS_ENDPOINT and AWS_VIRTUAL_HOSTED_STYLE_REQUEST; a source's own values win"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.default_region", "sources.s3.aws_region_first", "sources.s3.default_region_fallback", "sources.s3.empty_routing_value_unset", "sources.s3.source_region_wins", "sources.s3.source_endpoint_path_style", "sources.s3.endpoint_url_wins", "sources.s3.endpoint_fallback", "sources.s3.env_http_endpoint_refused"]
+covers = ["env:AWS_REGION", "env:AWS_DEFAULT_REGION", "env:AWS_ENDPOINT_URL", "env:AWS_ENDPOINT", "env:AWS_VIRTUAL_HOSTED_STYLE_REQUEST"]
+
+[[capability]]
+id = "sources.s3.ambient_keys_ignored"
+summary = "Ambient AWS credential variables are named in a warning and never read"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.ambient_keys_named", "sources.s3.stored_key_signs", "sources.s3.no_ambient_token_or_signature"]
+covers = ["env:AWS_ACCESS_KEY_ID", "env:AWS_SECRET_ACCESS_KEY", "env:AWS_SESSION_TOKEN", "env:AWS_PROFILE", "env:AWS_WEB_IDENTITY_TOKEN_FILE", "env:AWS_ROLE_ARN", "env:AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"]
+
+[[capability]]
+id = "sources.s3.definition"
+summary = "An S3 definition names exactly one of credential and anonymous, a queue only with credentials, relist_seconds of at least 1; refusals write nothing, a source file that breaks them stops hie check"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["sources.s3.definition_refusals", "sources.s3.unknown_credential_refused", "sources.s3.anonymous_needs_no_secret_store", "sources.s3.refusals_wrote_nothing", "sources.s3.file_refused_check"]
+
+[[capability]]
+id = "sources.s3.secrets_unavailable"
+summary = "Without a secret store, testing a credentialed S3 source answers 503 secrets_unavailable"
+profiles = ["no-secrets"]
+assertions = ["sources.s3.no_secrets_test_unavailable"]
+
+[[capability]]
+id = "sources.sqs"
+summary = "SQS notifications: only announced objects are taken, noise is deleted at once and announcements once their objects are stored; a failed pass deletes nothing; relist_seconds still lists the bucket"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.sqs.listed_at_start", "sources.sqs.announced_taken", "sources.sqs.queue_drained", "sources.sqs.deleted_after_store", "sources.sqs.no_listing_between", "sources.sqs.empty_segment_skipped", "sources.sqs.foreign_untouched", "sources.sqs.queue_signed", "sources.sqs.empty_at_start", "sources.sqs.failed_pass", "sources.sqs.failed_pass_deletes_nothing", "sources.sqs.failed_object_taken_later", "sources.sqs.lost_event_relisted"]
+supersedes = ["tests/sqs_source.rs"]
+
+[[capability]]
+id = "sources.fhir_server.pull"
+summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, definition rules"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir_server.load_per_type", "sources.fhir_server.search_shape", "sources.fhir_server.pages_followed", "sources.fhir_server.delivered", "sources.fhir_server.format_ndjson", "sources.fhir_server.next_pass_new_only", "sources.fhir_server.cursor_follows", "sources.fhir_server.since_respected", "sources.fhir_server.cursor_per_pass", "sources.fhir_server.failed_page_fails_pass", "sources.fhir_server.cursor_not_moved", "sources.fhir_server.all_taken_after_failure", "sources.fhir_server.definition_refusals", "sources.fhir_server.refusals_wrote_nothing"]
+covers = ["source_type:fhir_server"]
+supersedes = ["tests/fhir_server_source.rs"]
+
+[[capability]]
+id = "sources.fhir_server.auth"
+summary = "FHIR-server auth: a bearer token from token_env, or client_credentials with a cached token; a refused token fails the pass"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir_server.bearer_pulled", "sources.fhir_server.bearer_sent", "sources.fhir_server.bearer_env_named_only", "sources.fhir_server.refused_token_fails", "sources.fhir_server.refused_token_logged", "sources.fhir_server.token_request", "sources.fhir_server.token_cached", "sources.fhir_server.token_sent"]
+covers = ["fhir_auth:bearer", "fhir_auth:client_credentials"]
+
+[[capability]]
+id = "sources.fhir_server.connection_test"
+summary = "Testing a FHIR-server source reads /metadata and counts what waits per type"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.test.fhir_server_counts", "sources.test.fhir_server_requests", "sources.test.fhir_server_summary_count", "sources.test.fhir_server_unreachable"]
+
+[[capability]]
+id = "sources.database"
+summary = "SQL sources (SQLite and PostgreSQL): query past the cursor up to max_runs per pass, one NDJSON load per pass, the cursor moves only past stored rows, definition rules"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.database.load_name", "sources.database.runs_in_one_pass", "sources.database.row_as_record", "sources.database.new_rows_found", "sources.database.cursor_persisted", "sources.database.nothing_past_cursor", "sources.database.max_runs", "sources.database.delivered", "sources.database.shared_cursor_warned", "sources.database.shared_cursor_rows", "sources.database.unreachable_fails", "sources.database.recovers", "sources.test.database_counts", "sources.test.database_query_fails", "sources.database.definition_refusals", "sources.database.refusals_wrote_nothing"]
+covers = ["source_type:database"]
+supersedes = ["tests/database_source.rs"]
+
+[[capability]]
+id = "sources.database.connection_test"
+summary = "Testing a SQL source runs its query once from cursor_start"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.database.unreachable_fails", "sources.database.recovers", "sources.test.database_counts", "sources.test.database_query_fails"]
+
+[[capability]]
+id = "sources.mllp"
+summary = "MLLP sources: spool before AA, AR and AE, framing, duplicates, pause, definition rules and connection test"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.mllp.listening", "sources.mllp.ack_aa", "sources.mllp.ack_header", "sources.mllp.spooled_before_ack", "sources.mllp.message_is_load", "sources.mllp.patient_delivered", "sources.mllp.ar_not_hl7", "sources.mllp.ar_not_utf8", "sources.mllp.ae_when_not_stored", "sources.mllp.nothing_spooled_on_ae", "sources.mllp.resend_after_ae", "sources.mllp.only_accepted_loaded", "sources.mllp.fragmented_one_message", "sources.mllp.pipelined_in_order", "sources.mllp.both_acknowledged", "sources.mllp.resend_duplicate", "sources.alert.listener_raised", "sources.mllp.listener_retried", "sources.mllp.paused_still_acks", "sources.mllp.loaded_after_resume", "sources.mllp.definition_refusals", "sources.mllp.refusals_wrote_nothing", "sources.test.mllp_free_port", "sources.test.mllp_port_taken", "sources.test.mllp_bad_listen"]
+covers = ["source_type:mllp"]
+supersedes = ["tests/hl7v2.rs"]
+
+[[capability]]
+id = "sources.manifest"
+summary = "Manifest sources: one canonical definition, ndjson and bulk_submit with no transform, no silence rule, nothing to test; a file that breaks the rules stops hie check"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["sources.manifest.created", "sources.manifest.canonical_file", "sources.manifest.read_back", "sources.manifest.no_silence_rule", "sources.manifest.test_not_supported", "sources.manifest.strict_rules", "sources.manifest.type_change_refused", "sources.manifest.files_left", "sources.manifest.file_refused_check"]
+covers = ["source_type:manifest"]
+
 # ==== end group: sources ====
 
 # ==== group: delivery ====

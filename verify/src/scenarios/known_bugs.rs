@@ -23,8 +23,8 @@ pub fn register(r: &mut Registry) {
 use crate::fakes::mllp;
 use crate::fakes::source_fhir::SourceAuth;
 use crate::scenarios::sources::{
-    at, check, create_source, fhir_source, idle, listening, loads_of, mllp_source,
-    on_demand, port_reaches, record_ids, settle,
+    at, check, create_source, fhir_source, idle, listening, loads_of, mllp_source, on_demand,
+    port_reaches, record_ids, settle,
 };
 
 fn sources(r: &mut Registry) {

@@ -16,10 +16,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::fakes::Fault;
 use crate::fakes::mllp::{self, MllpClient};
 use crate::fakes::s3::{Access, FakeS3};
 use crate::fakes::source_fhir::{FakeSourceFhir, SourceAuth};
-use crate::fakes::Fault;
 use crate::fakes::sqs::{self, FakeSqs};
 use crate::harness::{Ctx, lab_folder_source};
 use crate::instance::Hie;
@@ -87,13 +87,17 @@ pub(crate) async fn idle(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
 pub(crate) async fn check(cx: &Ctx, hie: &Hie, source: &str) -> Result<Value> {
     let id = hie.check_now(source).await?;
     let h = hie.clone();
-    cx.wait_until(&format!("check {id} of {source} answered"), WAIT, move || {
-        let h = h.clone();
-        async move {
-            let v = h.get_json(&format!("/api/checks/{id}")).await?;
-            Ok((v["status"] != "pending").then_some(v))
-        }
-    })
+    cx.wait_until(
+        &format!("check {id} of {source} answered"),
+        WAIT,
+        move || {
+            let h = h.clone();
+            async move {
+                let v = h.get_json(&format!("/api/checks/{id}")).await?;
+                Ok((v["status"] != "pending").then_some(v))
+            }
+        },
+    )
     .await
 }
 
@@ -126,17 +130,23 @@ pub(crate) async fn loads_of(hie: &Hie, source: &str) -> Result<Vec<Value>> {
 /// after its entries). Returns the loads.
 pub(crate) async fn settle(cx: &Ctx, hie: &Hie, source: &str, min: usize) -> Result<Vec<Value>> {
     let (h, src) = (hie.clone(), source.to_string());
-    cx.wait_until(&format!("{min} settled load(s) of {source}, checking"), WAIT, move || {
-        let (h, src) = (h.clone(), src.clone());
-        async move {
-            let _ = h.post_empty(&format!("/api/sources/{src}/check-now")).await?;
-            let loads = loads_of(&h, &src).await?;
-            let settled = loads.iter().all(|l| {
-                !matches!(l["status"].as_str(), Some("processing") | Some("unpacked"))
-            });
-            Ok((loads.len() >= min && settled).then_some(loads))
-        }
-    })
+    cx.wait_until(
+        &format!("{min} settled load(s) of {source}, checking"),
+        WAIT,
+        move || {
+            let (h, src) = (h.clone(), src.clone());
+            async move {
+                let _ = h
+                    .post_empty(&format!("/api/sources/{src}/check-now"))
+                    .await?;
+                let loads = loads_of(&h, &src).await?;
+                let settled = loads.iter().all(|l| {
+                    !matches!(l["status"].as_str(), Some("processing") | Some("unpacked"))
+                });
+                Ok((loads.len() >= min && settled).then_some(loads))
+            }
+        },
+    )
     .await
 }
 
@@ -213,7 +223,11 @@ fn files_in(hie: &Hie, rel: &str) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(hie.path(rel))
         .map(|rd| {
             rd.flatten()
-                .filter(|e| e.file_type().map(|t| t.is_file() || t.is_symlink()).unwrap_or(false))
+                .filter(|e| {
+                    e.file_type()
+                        .map(|t| t.is_file() || t.is_symlink())
+                        .unwrap_or(false)
+                })
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .collect()
         })
@@ -350,7 +364,8 @@ fn folders(r: &mut Registry) {
                 let hie = cx.hie("hie").hfs(&hfs).source(def).start().await?;
                 idle(&cx, &hie, "lab").await?;
                 let csv = cx.repo_file("examples/data/labs.csv")?;
-                cx.drop_file(&hie, "lab", "inbox/lab/labs.csv", &csv).await?;
+                cx.drop_file(&hie, "lab", "inbox/lab/labs.csv", &csv)
+                    .await?;
                 let c = check(&cx, &hie, "lab").await?;
                 cx.check_eq(
                     "sources.folder.young_file_waits",
@@ -729,14 +744,23 @@ fn formats(r: &mut Registry) {
                     .start()
                     .await?;
                 let bytes = cx.fixture("sources/header_only.csv")?;
-                cx.drop_file(&hie, "csv", "inbox/csv/header.csv", &bytes).await?;
+                cx.drop_file(&hie, "csv", "inbox/csv/header.csv", &bytes)
+                    .await?;
                 let loads = cx.wait_loads_settled(&hie, "csv", 1, WAIT).await?;
                 cx.check_eq(
                     "sources.csv.header_only",
-                    (loads[0]["status"].as_str(), loads[0]["records"].as_i64(), loads[0]["failed"].as_bool()),
+                    (
+                        loads[0]["status"].as_str(),
+                        loads[0]["records"].as_i64(),
+                        loads[0]["failed"].as_bool(),
+                    ),
                     (Some("done"), Some(0), Some(false)),
                 )?;
-                cx.check_eq("sources.csv.header_only_nothing_sent", hfs.batches().len(), 0)?;
+                cx.check_eq(
+                    "sources.csv.header_only_nothing_sent",
+                    hfs.batches().len(),
+                    0,
+                )?;
                 Ok(())
             }),
     );
@@ -2011,7 +2035,7 @@ fn s3(r: &mut Registry) {
 
     r.add(
         scn!("sources.s3.definition_rules")
-            .caps(&["sources.s3.definition"])
+            .caps(&["sources.s3.definition", "sources.s3.secrets_unavailable"])
             .about("an S3 definition names exactly one of credential and anonymous, a queue URL only with credentials, relist_seconds of at least 1; refusals write nothing")
             .no_secrets_too()
             .run(|cx| async move {
@@ -2089,6 +2113,7 @@ fn s3(r: &mut Registry) {
             .caps(&["sources.s3.definition"])
             .about("a source file naming both credential and anonymous stops hie check, naming the file")
             .allow(Allow::NonZeroExit)
+            .no_secrets_too()
             .run(|cx| async move {
                 let s3 = cx
                     .fake_s3("s3", "drops", Access::Public { writes: false })
@@ -2238,7 +2263,6 @@ fn s3(r: &mut Registry) {
                 Ok(())
             }),
     );
-
 }
 
 // ==== SQS notifications ======================================================
@@ -2282,7 +2306,7 @@ fn sqs_notifications(r: &mut Registry) {
     r.add(
         scn!("sources.sqs.notifications")
             .caps(&["sources.sqs"])
-            .about("with a queue, a pass takes only announced objects (raw or SNS-wrapped events, encoded keys), deletes noise at once and announcements once their objects are stored")
+            .about("with a queue, a pass takes only announced objects (raw or SNS-wrapped events, encoded keys), deletes noise (a key with an empty segment included) at once and announcements once their objects are stored")
             .run(|cx| async move {
                 let secret = cx.canary("s3-secret");
                 let ring = keyring(&[(AK, &secret)]);
@@ -2323,6 +2347,8 @@ fn sqs_notifications(r: &mut Registry) {
                 q.send("not json at all");
                 q.send(&sqs::s3_event("drops", "other/foreign.csv", 12).to_string());
                 q.send(&sqs::s3_event("drops", "in/gone.csv", 12).to_string());
+                s3.put_object("in//empty-segment.csv", b"id,name\n4,E\n".to_vec());
+                q.send(&sqs::s3_event("drops", "in//empty-segment.csv", 12).to_string());
                 let loads = cx.wait_loads_settled(&hie, "q", 3, WAIT).await?;
                 cx.check_eq(
                     "sources.sqs.announced_taken",
@@ -2350,6 +2376,14 @@ fn sqs_notifications(r: &mut Registry) {
                 want.sort();
                 cx.check_eq("sources.sqs.deleted_after_store", (seen, ok), (want, true))?;
                 cx.check_eq("sources.sqs.no_listing_between", s3.ops_of("list").len(), lists)?;
+                cx.check_eq(
+                    "sources.sqs.empty_segment_skipped",
+                    (
+                        s3.server.journal.count(|r| r.path.contains("//")),
+                        s3.keys().contains(&"in//empty-segment.csv".to_string()),
+                    ),
+                    (0, true),
+                )?;
                 cx.check(
                     "sources.sqs.foreign_untouched",
                     s3.keys().contains(&"other/foreign.csv".to_string()),
@@ -2672,7 +2706,7 @@ fn fhir_server(r: &mut Registry) {
     r.add(
         scn!("sources.fhir_server.bearer")
             .caps(&["sources.fhir_server.auth"])
-            .about("auth method bearer sends the token from token_env on every request; the token is never shown")
+            .about("auth method bearer sends the token from token_env on every request; the token is never shown; a refused token fails the pass")
             .run(|cx| async move {
                 let token = cx.canary("source-token");
                 let f = cx.fake_source_fhir(SourceAuth::Bearer(token.clone())).await?;
@@ -2683,6 +2717,7 @@ fn fhir_server(r: &mut Registry) {
                     .hie("hie")
                     .hfs(&hfs)
                     .env("HV_SOURCE_TOKEN", &token)
+                    .env("HV_WRONG_TOKEN", "not-the-token")
                     .start()
                     .await?;
                 create_source(
@@ -2713,6 +2748,24 @@ fn fhir_server(r: &mut Registry) {
                     def["definition"]["source"]["auth"].clone(),
                     json!({"method": "bearer", "token_env": "HV_SOURCE_TOKEN"}),
                 )?;
+                create_source(
+                    &hie,
+                    on_demand(fhir_source(
+                        "denied",
+                        &f,
+                        &["Patient"],
+                        json!({"auth": {"method": "bearer", "token_env": "HV_WRONG_TOKEN"}}),
+                    )),
+                )
+                .await?;
+                let c = check(&cx, &hie, "denied").await?;
+                cx.check_eq(
+                    "sources.fhir_server.refused_token_fails",
+                    (c["status"].as_str(), loads_of(&hie, "denied").await?.len()),
+                    (Some("failed"), 0),
+                )?;
+                cx.wait_log(&hie, "401", WAIT).await?;
+                cx.passed("sources.fhir_server.refused_token_logged");
                 Ok(())
             }),
     );
@@ -3603,6 +3656,47 @@ fn mllp_sources(r: &mut Registry) {
     );
 
     r.add(
+        scn!("sources.mllp.definition_rules")
+            .caps(&["sources.mllp"])
+            .about("an MLLP listen address names its host; an MLLP source refuses bulk_from: source_objects; refusals write nothing")
+            .run(|cx| async move {
+                let hie = cx.hie("hie").start().await?;
+                let mut bare = mllp_source("bad", 2575);
+                bare["source"]["listen"] = json!("2575");
+                let mut bulk = mllp_source("bad", 2575);
+                bulk["delivery"] = json!({"method": "bulk_submit", "bulk_from": "source_objects"});
+                let mut got = Vec::new();
+                for (case, def, needle) in [
+                    ("bare_port", bare, "0.0.0.0:2575"),
+                    ("source_objects", bulk, "mllp source has no file for HFS to fetch"),
+                ] {
+                    let r = hie.post("/api/sources", def).await?;
+                    let v = r.json().unwrap_or_default();
+                    got.push((
+                        case.to_string(),
+                        r.status,
+                        v["code"].as_str().unwrap_or_default().to_string(),
+                        v["error"].as_str().is_some_and(|e| e.contains(needle)),
+                    ));
+                }
+                cx.check_eq(
+                    "sources.mllp.definition_refusals",
+                    got,
+                    vec![
+                        ("bare_port".to_string(), 400, "invalid_definition".to_string(), true),
+                        ("source_objects".to_string(), 400, "invalid_definition".to_string(), true),
+                    ],
+                )?;
+                cx.check(
+                    "sources.mllp.refusals_wrote_nothing",
+                    files_in(&hie, "sources").is_empty(),
+                    format!("sources/ holds {:?}", files_in(&hie, "sources")),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("sources.mllp.connection_test")
             .caps(&["sources.mllp"])
             .about("testing an MLLP source checks its port can be taken and counts what waits in the spool")
@@ -3760,6 +3854,7 @@ fn manifest_definitions(r: &mut Registry) {
             .caps(&["sources.manifest"])
             .about("a manifest source file that breaks its rules stops hie check, naming the file")
             .allow(Allow::NonZeroExit)
+            .no_secrets_too()
             .run(|cx| async move {
                 let out = cx
                     .hie("hie")
