@@ -77,4 +77,247 @@ supersedes = ["tests/pipeline.rs"]
 # event:{load.retried,record.retried}, env:{HIE_TERMINOLOGY_SERVER,HIE_TERMINOLOGY_TOKEN,
 # HIE_DATABASE_URL,HIE_TEST_DATABASE_URL}.
 
+[[capability]]
+id = "ingest.outcomes"
+summary = "Intake outcomes: all six rejection kinds (parse, data, validation, filtered, transform, server) with their reasons, grouped by kind, reason and code with up to three samples; filtered rows rejected but not failing"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.outcomes.load_counts", "ingest.outcomes.kinds_by_line", "ingest.outcomes.reasons", "ingest.outcomes.grouped_with_samples", "ingest.outcomes.filtered_group", "ingest.outcomes.group_code", "ingest.outcomes.rejected_events", "ingest.outcomes.finished_event", "ingest.outcomes.stats_filtered_apart"]
+covers = ["route:GET /api/records", "route:GET /api/records/{id}"]
+
+[[capability]]
+id = "ingest.outcomes_quiet"
+summary = "A load whose rows were all filtered does not fail; a header-only file is a done load with no rows"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.outcomes.filtered_not_failing", "ingest.outcomes.zero_rows", "ingest.outcomes.not_listed_failed", "ingest.outcomes.stats_quiet", "ingest.outcomes.nothing_delivered"]
+
+[[capability]]
+id = "ingest.retry"
+summary = "Retry of a load's rejected rows by reason and in full, with load.retried and record.retried, each row delivered once"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.retry.first_finish", "ingest.retry.by_reason_answer", "ingest.retry.by_reason_effect", "ingest.retry.code_per_row", "ingest.retry.all_answer", "ingest.retry.all_effect", "ingest.retry.nothing_left", "ingest.retry.load_events", "ingest.retry.record_events", "ingest.retry.finished_each_time", "ingest.retry.unknown_load", "ingest.retry.delivered_once_each"]
+covers = ["route:POST /api/loads/{file_id}/retry", "event:load.retried", "event:record.retried"]
+
+[[capability]]
+id = "ingest.reprocess"
+summary = "Reprocess of one record with a corrected raw (the original kept) and without (a sent record run again)"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.reprocess.corrected_answer", "ingest.reprocess.original_kept", "ingest.reprocess.plain_answer", "ingest.reprocess.plain_rerun", "ingest.reprocess.events", "ingest.reprocess.unknown_record"]
+covers = ["route:POST /api/records/{id}/reprocess"]
+
+[[capability]]
+id = "ingest.transform_code"
+summary = "Each record names the SHA-256 of the code that settled it; failure groups split by code after a fix; transforms listed, read and saved through the API"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.code.created", "ingest.code.sha_of_saved_code", "ingest.code.groups_split_by_code", "ingest.code.parse_names_no_code", "ingest.code.listed", "ingest.code.read_back"]
+covers = ["route:GET /api/transforms", "route:GET /api/transforms/{name}", "route:PUT /api/transforms/{name}"]
+
+[[capability]]
+id = "ingest.duplicates"
+summary = "The same bytes twice in one source are a duplicate with no rows; another source takes them; records keep file, file hash, line and original input"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.duplicates.recorded", "ingest.duplicates.other_source_takes_it", "ingest.duplicates.event", "ingest.duplicates.archived", "ingest.duplicates.record_provenance"]
+
+[[capability]]
+id = "ingest.history"
+summary = "A deleted source keeps its loads and events under its id and name; the id created again takes them over, dedupe included"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.history.deleted", "ingest.history.source_gone", "ingest.history.loads_kept", "ingest.history.events_kept", "ingest.history.recreated", "ingest.history.reused_id_lists_them", "ingest.history.counts_carried", "ingest.history.dedupe_across_ids", "ingest.history.new_name", "ingest.history.old_name_kept"]
+
+[[capability]]
+id = "ingest.ack_folder"
+summary = "A folder file is stored before it is archived: a SIGKILL right after it leaves the inbox loses nothing"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.one_load", "ingest.ack.rows_kept", "ingest.ack.archived", "ingest.ack.delivered"]
+
+[[capability]]
+id = "ingest.ack_folder_early"
+summary = "A SIGKILL right after a load is stored: after a restart nothing is lost or loaded twice"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.early_one_load", "ingest.ack.early_duplicates_only", "ingest.ack.early_rows", "ingest.ack.early_delivered"]
+
+[[capability]]
+id = "ingest.ack_mllp"
+summary = "An MLLP message answered AA is stored: a SIGKILL right after the ACK loses nothing"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.mllp_aa", "ingest.ack.mllp_stored", "ingest.ack.mllp_delivered"]
+
+[[capability]]
+id = "ingest.ack_cursor"
+summary = "A database source's cursor moves only once rows are stored: a SIGKILL mid-pass loses no row"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.cursor_no_row_lost", "ingest.ack.cursor_rows_once_or_dup", "ingest.ack.cursor_ledger"]
+
+[[capability]]
+id = "ingest.store_url"
+summary = "HIE_DATABASE_URL puts the store in PostgreSQL, whatever hie.yaml's database says"
+profiles = ["postgres"]
+assertions = ["ingest.store.no_sqlite_file", "ingest.store.rows_in_postgres"]
+covers = ["env:HIE_DATABASE_URL"]
+
+[[capability]]
+id = "ingest.store_selection"
+summary = "Known bug production-store-selection: a binary configured with a SQLite file opens a PostgreSQL schema when HIE_TEST_DATABASE_URL is set. Proven only as a strict expected failure; no profile is required until it is fixed"
+profiles = []
+assertions = ["ingest.store_selection.sqlite_file_used", "ingest.store_selection.no_test_schema"]
+covers = ["env:HIE_TEST_DATABASE_URL"]
+
+[[capability]]
+id = "ingest.upgrade"
+summary = "A store written by an older binary (cargo verify upgrade --from <ref>; the candidate itself otherwise) is read by the candidate: loads, rows, dedupe and Retry"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.upgrade.load_kept", "ingest.upgrade.rows_kept", "ingest.upgrade.dedupe_across", "ingest.upgrade.new_load", "ingest.upgrade.retry_answer", "ingest.upgrade.retry_effect", "ingest.upgrade.delivered"]
+
+[[capability]]
+id = "transforms.return_shapes"
+summary = "A transform returns a dict, a list, None or []; DataError, missing identity and exceptions with their traceback tail are rejected with their kind"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.shapes.dict_one", "transforms.shapes.list_many", "transforms.shapes.none_and_empty_filtered", "transforms.errors.data_error", "transforms.errors.missing_identity", "transforms.errors.traceback_tail", "transforms.shapes.delivered"]
+
+[[capability]]
+id = "transforms.bundled"
+summary = "The four bundled transforms (lab_results, fhir_passthrough, hl7_adt_patient, sql_lab_results) on synthetic data, with their rejections"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.bundled.lab_counts", "transforms.bundled.lab_rejections", "transforms.bundled.lab_local_code", "transforms.bundled.passthrough_counts", "transforms.bundled.passthrough_by_id", "transforms.bundled.adt_counts", "transforms.bundled.adt_patients", "transforms.bundled.sql_lab"]
+
+[[capability]]
+id = "transforms.deadline"
+summary = "A record past request_seconds is rejected alone and not retried; its worker and the worker's children are killed; the next record gets a fresh worker"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.limits.deadline_rejected", "transforms.limits.only_that_record", "transforms.limits.fresh_worker", "transforms.limits.group_killed", "transforms.limits.not_retried"]
+
+[[capability]]
+id = "transforms.limits"
+summary = "Memory, file-size and open-file limits end only their record; the rows after them are delivered"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.limits.memory", "transforms.limits.file_size", "transforms.limits.open_files", "transforms.limits.rest_delivered"]
+
+[[capability]]
+id = "transforms.crash"
+summary = "A worker that exits, is killed or cannot write its reply rejects only that record; each next record gets a fresh worker"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.crash.messages", "transforms.crash.fresh_workers", "transforms.crash.only_those"]
+
+[[capability]]
+id = "transforms.startup"
+summary = "A missing interpreter keeps records received and logged; once it exists they are done"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.records_wait", "transforms.startup.recovered"]
+
+[[capability]]
+id = "transforms.startup_import"
+summary = "A transform that cannot be imported keeps its records received; a saved fix sends them"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.import_waits", "transforms.startup.import_recovered"]
+
+[[capability]]
+id = "transforms.startup_pin"
+summary = "A launcher that does not match its pin starts no worker; put back, the records are done"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.pin_refused", "transforms.startup.pin_recovered"]
+
+[[capability]]
+id = "transforms.startup_deadline"
+summary = "A worker not ready within startup_seconds keeps its records received; a faster import sends them"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.handshake_waits", "transforms.startup.handshake_recovered"]
+
+[[capability]]
+id = "transforms.save_in_flight"
+summary = "A transform saved while a record runs: that record keeps the code it ran with, the next runs the new code, each row once"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.save.codes", "transforms.save.ran_once"]
+
+[[capability]]
+id = "transforms.try"
+summary = "/try answers per record (resources, rejections, validation) without a load, delivery, event or tag; at most 100 records; unknown transform 404"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.try.name", "transforms.try.per_record", "transforms.try.no_tag", "transforms.try.over_100", "transforms.try.at_100", "transforms.try.unknown", "transforms.try.ran_in_worker", "transforms.try.nothing_kept"]
+covers = ["route:POST /api/transforms/{name}/try"]
+
+[[capability]]
+id = "transforms.try_cap"
+summary = "At most four tries run at once; a fifth that cannot start within 10 s answers 503 busy"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.try.busy_503", "transforms.try.held_answered"]
+
+[[capability]]
+id = "transforms.environment"
+summary = "The worker's environment is its allowlist: PATH, locale, thread counts of 1 and the terminology variables; nothing else of the engine's"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.env.only_allowlist", "transforms.env.threads_one", "transforms.env.terminology", "transforms.env.no_engine_vars"]
+
+[[capability]]
+id = "transforms.isolation"
+summary = "The worker runs with -I -B -X utf8 in its own process group and empty work directory; writes to stdout by the transform or its children never break the protocol"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.isolation.noise_harmless", "transforms.isolation.flags", "transforms.isolation.work_dir", "transforms.isolation.no_bytecode_written"]
+
+[[capability]]
+id = "transforms.terminology"
+summary = "lookup and translate against a terminology server with its bearer token: display from $lookup, local codes through $translate, unknown codes rejected, answers cached per worker"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.terminology.counts", "transforms.terminology.lookup_display", "transforms.terminology.translated", "transforms.terminology.unknown_rejected", "transforms.terminology.cached", "transforms.terminology.token"]
+covers = ["env:HIE_TERMINOLOGY_TOKEN"]
+
+[[capability]]
+id = "transforms.terminology_transient"
+summary = "A terminology server that cannot be used makes the row wait (transient, one attempt_failed event), and the row is sent once it is back"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.terminology.row_waits", "transforms.terminology.one_event", "transforms.terminology.recovered", "transforms.terminology.no_rejection"]
+covers = ["env:HIE_TERMINOLOGY_SERVER"]
+
+[[capability]]
+id = "lifecycle.clean_stop"
+summary = "SIGTERM and SIGINT while a record runs: exit 0 within 10 s, workers and run directories gone, the record kept and done after a restart"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.stop.exit_clean", "lifecycle.stop.no_processes", "lifecycle.stop.run_dirs_removed", "lifecycle.stop.record_kept", "lifecycle.stop.done_after_restart", "lifecycle.stop.ran_again"]
+
+[[capability]]
+id = "lifecycle.kill_recovery"
+summary = "SIGKILL while HFS holds a batch: after a restart every row is delivered and each resource created once"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill.no_loss", "lifecycle.kill.created_once"]
+
+[[capability]]
+id = "lifecycle.pause"
+summary = "A paused source takes nothing and fails its checks; resumed, it loads what waited"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.pause.check_fails", "lifecycle.pause.nothing_taken", "lifecycle.pause.resumed"]
+
+[[capability]]
+id = "lifecycle.handover"
+summary = "A source replaced twice while a record runs: the old runner finishes it, the newest definition takes the rest, each row once"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.handover.replace_answers", "lifecycle.handover.all_sent", "lifecycle.handover.once_each", "lifecycle.handover.newest_definition"]
+
+[[capability]]
+id = "lifecycle.recreate"
+summary = "A source deleted and created again while a record runs: the record keeps its outcome, the new runner takes the rest, each row once"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.recreate.deleted", "lifecycle.recreate.created", "lifecycle.recreate.all_sent", "lifecycle.recreate.once_each", "lifecycle.recreate.held_outcome_kept"]
+
+[[capability]]
+id = "lifecycle.lease"
+summary = "Two instances on one store: one holds a source, the other stands by; a check sent to the standby is answered by the holder; the standby takes over after the holder stops"
+profiles = ["postgres"]
+assertions = ["lifecycle.lease.standby", "lifecycle.lease.standby_check_answered", "lifecycle.lease.loaded_once", "lifecycle.lease.holder_stopped", "lifecycle.lease.taken_after_stop", "lifecycle.lease.new_holder_loads"]
+
+[[capability]]
+id = "lifecycle.takeover"
+summary = "After the holder is killed its lease lapses and the standby takes over with the cursor, pause state and rules it left"
+profiles = ["postgres"]
+assertions = ["lifecycle.takeover.rule_made", "lifecycle.takeover.holder", "lifecycle.takeover.cursor_kept", "lifecycle.takeover.pause_kept", "lifecycle.takeover.rules_kept"]
+supersedes = ["tests/leases.rs"]
+
+[[capability]]
+id = "lifecycle.shared_alerts"
+summary = "Two instances with the alert webhook post each alert event once"
+profiles = ["postgres"]
+assertions = ["lifecycle.shared_alerts.once"]
+
+[[capability]]
+id = "lifecycle.schema_race"
+summary = "Two instances started at once on an empty PostgreSQL database both come up and share one store"
+profiles = ["postgres"]
+assertions = ["lifecycle.schema_race.both_up", "lifecycle.schema_race.one_store", "lifecycle.schema_race.finished_once"]
 # ==== end group: runtime ====
