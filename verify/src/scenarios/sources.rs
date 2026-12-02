@@ -2196,26 +2196,30 @@ fn s3(r: &mut Registry) {
                 s3.put_object("in/a.csv", b"id,name\n1,A\n".to_vec());
                 s3.put_object("in/gone.csv", b"id,name\n2,G\n".to_vec());
                 s3.faults
-                    .on("GET", "/drops/in/gone.csv", Some(1), Fault::Status(404));
-                let c = check(&cx, &hie, "s3").await?;
+                    .on("GET", "/drops/in/gone.csv", None, Fault::Status(404));
+                check(&cx, &hie, "s3").await?;
+                let asked = s3
+                    .server
+                    .journal
+                    .count(|r| r.method == "GET" && r.path == "/drops/in/gone.csv");
                 cx.check_eq(
                     "sources.s3.gone_object_skipped",
                     (
-                        c["status"].as_str(),
-                        found_names(&c),
+                        names(&loads_of(&hie, "s3").await?),
                         s3.keys().contains(&"in/gone.csv".to_string()),
+                        asked > 0,
                     ),
-                    (Some("found"), vec!["a.csv".to_string()], true),
+                    (vec!["a.csv".to_string()], true, true),
                 )?;
-                let c = check(&cx, &hie, "s3").await?;
+                s3.faults.clear();
                 cx.check_eq(
                     "sources.s3.gone_object_taken_later",
-                    found_names(&c),
-                    vec!["gone.csv".to_string()],
+                    names(&settle(&cx, &hie, "s3", 2).await?),
+                    vec!["a.csv".to_string(), "gone.csv".to_string()],
                 )?;
                 s3.put_object("in/c.csv", b"id,name\n3,C\n".to_vec());
                 s3.faults
-                    .on("GET", "/drops/in/c.csv", Some(1), Fault::Status(403));
+                    .on("GET", "/drops/in/c.csv", None, Fault::Status(403));
                 let c = check(&cx, &hie, "s3").await?;
                 cx.check_eq(
                     "sources.s3.refused_fetch_fails",
@@ -2225,13 +2229,12 @@ fn s3(r: &mut Registry) {
                         Some("reading an object from the source failed; the engine log has the details"),
                     ),
                 )?;
-                let c = check(&cx, &hie, "s3").await?;
+                s3.faults.clear();
                 cx.check_eq(
                     "sources.s3.refused_fetch_recovers",
-                    found_names(&c),
-                    vec!["c.csv".to_string()],
+                    names(&settle(&cx, &hie, "s3", 3).await?),
+                    vec!["a.csv".to_string(), "c.csv".to_string(), "gone.csv".to_string()],
                 )?;
-                settle(&cx, &hie, "s3", 3).await?;
                 Ok(())
             }),
     );
@@ -2403,7 +2406,7 @@ fn sqs_notifications(r: &mut Registry) {
                 let a_id = q.send(&sqs::s3_event("drops", "in/a.csv", a.len()).to_string());
                 let b_id = q.send(&sqs::s3_event("drops", "in/b.csv", b.len()).to_string());
                 s3.faults
-                    .on("GET", "/drops/in/b.csv", Some(1), Fault::Status(403));
+                    .on("GET", "/drops/in/b.csv", None, Fault::Status(403));
                 let c = check(&cx, &hie, "q").await?;
                 cx.check_eq(
                     "sources.sqs.failed_pass",
@@ -2418,6 +2421,7 @@ fn sqs_notifications(r: &mut Registry) {
                     (q.deleted(), q.remaining()),
                     (Vec::<String>::new(), vec![a_id, b_id]),
                 )?;
+                s3.faults.clear();
                 // The bucket is listed again every relist_seconds: what the failed
                 // pass could not fetch is taken whatever became of its message.
                 let loads = settle(&cx, &hie, "q", 2).await?;
@@ -2470,7 +2474,1308 @@ fn sqs_notifications(r: &mut Registry) {
             }),
     );
 }
-fn fhir_server(_r: &mut Registry) {}
-fn databases(_r: &mut Registry) {}
-fn mllp_sources(_r: &mut Registry) {}
-fn manifest_definitions(_r: &mut Registry) {}
+// ==== FHIR server ============================================================
+
+/// A `fhir_server` source on a stand-in server: passthrough to HFS, fast
+/// settings, `extra` merged into `source`.
+pub(crate) fn fhir_source(id: &str, f: &FakeSourceFhir, types: &[&str], extra: Value) -> Value {
+    let mut source = json!({"type": "fhir_server", "url": f.engine_url(), "types": types,
+                            "poll_seconds": 1, "page_size": 2});
+    merge(&mut source, extra);
+    json!({
+        "id": id,
+        "name": format!("Source {id}"),
+        "source": source,
+        "format": "ndjson",
+        "transform": "transforms/fhir_passthrough.py",
+        "delivery": {"batch_size": 100, "initial_backoff_ms": 100, "max_backoff_ms": 400,
+                     "alert_after_attempts": 3}
+    })
+}
+
+/// `2026-11-20T10:00:{s}Z`.
+pub(crate) fn at(s: u32) -> String {
+    format!("2026-11-20T10:{:02}:{:02}Z", s / 60, s % 60)
+}
+
+/// The `_lastUpdated` parameters of the searches of one type, in order.
+fn cursors(f: &FakeSourceFhir, rtype: &str) -> Vec<Option<String>> {
+    f.searches(rtype)
+        .iter()
+        .map(|r| r.query_param("_lastUpdated"))
+        .collect()
+}
+
+/// The ids a load's records carry (`raw.id`), sorted.
+async fn record_ids(hie: &Hie, load: &Value) -> Result<Vec<String>> {
+    let mut ids: Vec<String> = records_of(hie, load["id"].as_i64().unwrap_or_default())
+        .await?
+        .iter()
+        .map(|r| match &r["raw"]["id"] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+fn fhir_server(r: &mut Registry) {
+    r.add(
+        scn!("sources.fhir_server.paging")
+            .caps(&["sources.fhir_server.pull"])
+            .about("a FHIR server is searched per type by _lastUpdated, page after page; each type is one NDJSON load whatever the format says, and the cursor follows")
+            .smoke()
+            .run(|cx| async move {
+                let f = cx.fake_source_fhir(SourceAuth::Open).await?;
+                for n in 1..=5 {
+                    f.add("Patient", &format!("p{n}"), &at(n));
+                }
+                for n in 1..=3 {
+                    f.add("Observation", &format!("o{n}"), &at(10 + n));
+                }
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                create_source(
+                    &hie,
+                    fhir_source("pull", &f, &["Patient", "Observation"], json!({})),
+                )
+                .await?;
+                let loads = cx.wait_loads_settled(&hie, "pull", 2, WAIT).await?;
+                let re = regex::Regex::new(r"^(Patient|Observation)-\d{8}T\d{6}Z\.ndjson$")?;
+                let mut got: Vec<(String, i64)> = loads
+                    .iter()
+                    .map(|l| {
+                        let n = l["name"].as_str().unwrap_or_default();
+                        let kind = re
+                            .captures(n)
+                            .map(|c| c[1].to_string())
+                            .unwrap_or_else(|| format!("unexpected name {n}"));
+                        (kind, l["records"].as_i64().unwrap_or(-1))
+                    })
+                    .collect();
+                got.sort();
+                cx.check_eq(
+                    "sources.fhir_server.load_per_type",
+                    got,
+                    vec![("Observation".to_string(), 3), ("Patient".to_string(), 5)],
+                )?;
+                let first = f.searches("Patient").first().cloned();
+                cx.check_eq(
+                    "sources.fhir_server.search_shape",
+                    first.as_ref().map(|r| {
+                        (
+                            r.query_param("_sort"),
+                            r.query_param("_count"),
+                            r.query_param("_lastUpdated"),
+                            r.header("accept").map(str::to_string),
+                        )
+                    }),
+                    Some((
+                        Some("_lastUpdated".to_string()),
+                        Some("2".to_string()),
+                        None,
+                        Some("application/fhir+json".to_string()),
+                    )),
+                )?;
+                cx.check_eq(
+                    "sources.fhir_server.pages_followed",
+                    cursors(&f, "Patient").iter().take(3).filter(|c| c.is_none()).count(),
+                    3,
+                )?;
+                cx.check_eq("sources.fhir_server.delivered", hfs.ledger_len(), 8)?;
+                let def = hie.get_json("/api/sources/pull").await?;
+                cx.check_eq(
+                    "sources.fhir_server.format_ndjson",
+                    def["format"].as_str(),
+                    Some("ndjson"),
+                )?;
+                f.add("Patient", "p6", &at(30));
+                let loads = cx.wait_loads_settled(&hie, "pull", 3, WAIT).await?;
+                let newest = loads
+                    .iter()
+                    .max_by_key(|l| l["id"].as_i64())
+                    .cloned()
+                    .unwrap_or_default();
+                cx.check_eq(
+                    "sources.fhir_server.next_pass_new_only",
+                    record_ids(&hie, &newest).await?,
+                    vec!["p6".to_string()],
+                )?;
+                let seen = cursors(&f, "Patient");
+                let after_first = format!("gt{}", at(5));
+                let after_second = format!("gt{}", at(30));
+                cx.check(
+                    "sources.fhir_server.cursor_follows",
+                    seen.iter().skip(3).all(|c| {
+                        c.as_deref() == Some(after_first.as_str())
+                            || c.as_deref() == Some(after_second.as_str())
+                    }) && seen.iter().any(|c| c.as_deref() == Some(after_first.as_str())),
+                    format!("Patient searches' _lastUpdated: {seen:?}"),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.since_and_max_pages")
+            .caps(&["sources.fhir_server.pull"])
+            .about("since sets where a source starts; max_pages bounds a pass, the rest waits for the next")
+            .run(|cx| async move {
+                let f = cx.fake_source_fhir(SourceAuth::Open).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                create_source(
+                    &hie,
+                    on_demand(fhir_source(
+                        "pull",
+                        &f,
+                        &["Patient"],
+                        json!({"since": at(2), "max_pages": 1}),
+                    )),
+                )
+                .await?;
+                idle(&cx, &hie, "pull").await?;
+                for n in 1..=5 {
+                    f.add("Patient", &format!("s{n}"), &at(n));
+                }
+                let loads = settle(&cx, &hie, "pull", 2).await?;
+                let mut by_pass = Vec::new();
+                let mut ordered = loads.clone();
+                ordered.sort_by_key(|l| l["id"].as_i64());
+                for l in &ordered {
+                    by_pass.push(record_ids(&hie, l).await?);
+                }
+                cx.check_eq(
+                    "sources.fhir_server.since_respected",
+                    by_pass,
+                    vec![
+                        vec!["s3".to_string(), "s4".to_string()],
+                        vec!["s5".to_string()],
+                    ],
+                )?;
+                let mut seen = cursors(&f, "Patient");
+                seen.dedup();
+                cx.check_eq(
+                    "sources.fhir_server.cursor_per_pass",
+                    seen,
+                    vec![
+                        Some(format!("gt{}", at(2))),
+                        Some(format!("gt{}", at(4))),
+                        Some(format!("gt{}", at(5))),
+                    ],
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.bearer")
+            .caps(&["sources.fhir_server.auth"])
+            .about("auth method bearer sends the token from token_env on every request; the token is never shown")
+            .run(|cx| async move {
+                let token = cx.canary("source-token");
+                let f = cx.fake_source_fhir(SourceAuth::Bearer(token.clone())).await?;
+                f.add("Patient", "b1", &at(1));
+                f.add("Patient", "b2", &at(2));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .env("HV_SOURCE_TOKEN", &token)
+                    .start()
+                    .await?;
+                create_source(
+                    &hie,
+                    fhir_source(
+                        "pull",
+                        &f,
+                        &["Patient"],
+                        json!({"auth": {"method": "bearer", "token_env": "HV_SOURCE_TOKEN"}}),
+                    ),
+                )
+                .await?;
+                let loads = cx.wait_loads_settled(&hie, "pull", 1, WAIT).await?;
+                cx.check_eq(
+                    "sources.fhir_server.bearer_pulled",
+                    record_ids(&hie, &loads[0]).await?,
+                    vec!["b1".to_string(), "b2".to_string()],
+                )?;
+                let all = f.server.journal.all();
+                cx.check(
+                    "sources.fhir_server.bearer_sent",
+                    !all.is_empty() && all.iter().all(|r| r.bearer() == Some(token.as_str())),
+                    format!("{} requests, bearers {:?}", all.len(), all.iter().map(|r| r.bearer().is_some()).collect::<Vec<_>>()),
+                )?;
+                let def = hie.get_json("/api/sources/pull").await?;
+                cx.check_eq(
+                    "sources.fhir_server.bearer_env_named_only",
+                    def["definition"]["source"]["auth"].clone(),
+                    json!({"method": "bearer", "token_env": "HV_SOURCE_TOKEN"}),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.client_credentials")
+            .caps(&["sources.fhir_server.auth"])
+            .about("auth method client_credentials gets a token at token_url with the secret from client_secret_env, caches it across passes and sends it")
+            .run(|cx| async move {
+                let secret = cx.canary("source-client-secret");
+                let f = cx
+                    .fake_source_fhir(SourceAuth::ClientCredentials {
+                        client_id: "hie-puller".into(),
+                        client_secret: secret.clone(),
+                        expires_in: 3600,
+                    })
+                    .await?;
+                f.add("Patient", "c1", &at(1));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .env("HV_SOURCE_SECRET", &secret)
+                    .start()
+                    .await?;
+                create_source(
+                    &hie,
+                    fhir_source(
+                        "pull",
+                        &f,
+                        &["Patient"],
+                        json!({"auth": {"method": "client_credentials", "token_url": f.token_url(),
+                                        "client_id": "hie-puller",
+                                        "client_secret_env": "HV_SOURCE_SECRET",
+                                        "scope": "system/Patient.read"}}),
+                    ),
+                )
+                .await?;
+                cx.wait_loads_settled(&hie, "pull", 1, WAIT).await?;
+                f.add("Patient", "c2", &at(2));
+                cx.wait_loads_settled(&hie, "pull", 2, WAIT).await?;
+                let tokens = f.token_requests();
+                let form: BTreeMap<String, String> = tokens
+                    .first()
+                    .map(|r| {
+                        url::form_urlencoded::parse(&r.body)
+                            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                cx.check_eq(
+                    "sources.fhir_server.token_request",
+                    (
+                        form.get("grant_type").cloned(),
+                        form.get("client_id").cloned(),
+                        form.get("scope").cloned(),
+                    ),
+                    (
+                        Some("client_credentials".to_string()),
+                        Some("hie-puller".to_string()),
+                        Some("system/Patient.read".to_string()),
+                    ),
+                )?;
+                cx.check_eq("sources.fhir_server.token_cached", tokens.len(), 1)?;
+                let issued = f.issued();
+                let searches = f.searches("Patient");
+                cx.check(
+                    "sources.fhir_server.token_sent",
+                    !searches.is_empty()
+                        && searches
+                            .iter()
+                            .all(|r| r.bearer() == issued.first().map(String::as_str)),
+                    format!("{} searches, {} tokens issued", searches.len(), issued.len()),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.cursor_after_store")
+            .caps(&["sources.fhir_server.pull"])
+            .about("a page that fails mid-pass fails the check; the cursor has not moved, so the next pass starts over and takes everything")
+            .run(|cx| async move {
+                let f = cx.fake_source_fhir(SourceAuth::Open).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                create_source(&hie, on_demand(fhir_source("pull", &f, &["Patient"], json!({}))))
+                    .await?;
+                idle(&cx, &hie, "pull").await?;
+                for n in 1..=4 {
+                    f.add("Patient", &format!("k{n}"), &at(n));
+                }
+                f.faults.push(
+                    |r| r.path == "/Patient" && r.query.contains("_hv_offset=2"),
+                    None,
+                    Fault::Status(500),
+                );
+                let c = check(&cx, &hie, "pull").await?;
+                cx.check_eq(
+                    "sources.fhir_server.failed_page_fails_pass",
+                    (c["status"].as_str(), c["reason"].as_str(), loads_of(&hie, "pull").await?.len()),
+                    (
+                        Some("failed"),
+                        Some("listing the source failed; the engine log has the details"),
+                        0,
+                    ),
+                )?;
+                f.faults.clear();
+                let loads = settle(&cx, &hie, "pull", 1).await?;
+                cx.check(
+                    "sources.fhir_server.cursor_not_moved",
+                    cursors(&f, "Patient")
+                        .iter()
+                        .all(|c| c.is_none() || *c == Some(format!("gt{}", at(4)))),
+                    format!("_lastUpdated of the searches {:?}", cursors(&f, "Patient")),
+                )?;
+                cx.check_eq(
+                    "sources.fhir_server.all_taken_after_failure",
+                    record_ids(&hie, &loads[0]).await?,
+                    vec!["k1".to_string(), "k2".to_string(), "k3".to_string(), "k4".to_string()],
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.connection_test")
+            .caps(&["sources.fhir_server.connection_test"])
+            .about("testing a FHIR server reads /metadata and counts what waits per type, asking for a count where pages carry no total")
+            .run(|cx| async move {
+                let f = cx.fake_source_fhir(SourceAuth::Open).await?;
+                f.add("Patient", "t1", &at(1));
+                f.add("Patient", "t2", &at(3));
+                f.add("Observation", "t3", &at(5));
+                let hie = cx.hie("hie").start().await?;
+                let body = json!({"source": {"type": "fhir_server", "url": f.engine_url(),
+                                             "types": ["Patient", "Observation"]}});
+                let v = hie.post("/api/sources/test", body.clone()).await?.ok_json(200)?;
+                cx.check_eq(
+                    "sources.test.fhir_server_counts",
+                    (
+                        v["reachable"].as_bool(),
+                        v["objects"].as_u64(),
+                        v["newest"].as_str(),
+                        v["newest_at"].as_str(),
+                    ),
+                    (Some(true), Some(3), Some("Observation"), Some(at(5).as_str())),
+                )?;
+                let paths: Vec<String> = f.server.journal.all().iter().map(|r| r.target()).collect();
+                cx.check(
+                    "sources.test.fhir_server_requests",
+                    paths.first().map(String::as_str) == Some("/metadata")
+                        && paths.iter().skip(1).all(|p| p.contains("_sort=-_lastUpdated") && p.contains("_count=1")),
+                    format!("requests {paths:?}"),
+                )?;
+                f.set_totals(false);
+                let before = f.server.journal.len();
+                let v = hie.post("/api/sources/test", body).await?.ok_json(200)?;
+                let counted = f
+                    .server
+                    .journal
+                    .all()
+                    .iter()
+                    .skip(before)
+                    .filter(|r| r.query_param("_summary").as_deref() == Some("count"))
+                    .count();
+                cx.check_eq(
+                    "sources.test.fhir_server_summary_count",
+                    (v["objects"].as_u64(), counted),
+                    (Some(3), 2),
+                )?;
+                let v = hie
+                    .post(
+                        "/api/sources/test",
+                        json!({"source": {"type": "fhir_server", "url": "http://127.0.0.1:9",
+                                          "types": ["Patient"]}}),
+                    )
+                    .await?
+                    .ok_json(200)?;
+                cx.check_eq(
+                    "sources.test.fhir_server_unreachable",
+                    v["reachable"].as_bool(),
+                    Some(false),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.definition_rules")
+            .caps(&["sources.fhir_server.pull"])
+            .about("a fhir_server definition needs an http(s) url, resource types, page_size and max_pages of at least 1, and refuses bulk_from: source_objects")
+            .run(|cx| async move {
+                let f = cx.fake_source_fhir(SourceAuth::Open).await?;
+                let hie = cx.hie("hie").start().await?;
+                let cases = [
+                    ("url", json!({"url": "ftp://example"}), "url must start with http:// or https://"),
+                    ("types", json!({"types": []}), "needs at least one resource type"),
+                    ("type", json!({"types": ["Pat ient"]}), "is not a resource type"),
+                    ("page_size", json!({"page_size": 0}), "page_size and max_pages must be at least 1"),
+                ];
+                let mut got = Vec::new();
+                for (case, extra, needle) in cases.iter() {
+                    let r = hie
+                        .post("/api/sources", fhir_source("bad", &f, &["Patient"], extra.clone()))
+                        .await?;
+                    let v = r.json().unwrap_or_default();
+                    got.push((
+                        case.to_string(),
+                        r.status,
+                        v["code"].as_str().unwrap_or_default().to_string(),
+                        v["error"].as_str().is_some_and(|e| e.contains(needle)),
+                    ));
+                }
+                let mut bulk = fhir_source("bad", &f, &["Patient"], json!({}));
+                bulk["delivery"] = json!({"method": "bulk_submit", "bulk_from": "source_objects"});
+                let r = hie.post("/api/sources", bulk).await?;
+                let v = r.json().unwrap_or_default();
+                got.push((
+                    "source_objects".to_string(),
+                    r.status,
+                    v["code"].as_str().unwrap_or_default().to_string(),
+                    v["error"].as_str().is_some_and(|e| e.contains("has no file for HFS to fetch")),
+                ));
+                let want: Vec<(String, u16, String, bool)> = got
+                    .iter()
+                    .map(|(c, ..)| (c.clone(), 400, "invalid_definition".to_string(), true))
+                    .collect();
+                cx.check_eq("sources.fhir_server.definition_refusals", got, want)?;
+                cx.check(
+                    "sources.fhir_server.refusals_wrote_nothing",
+                    files_in(&hie, "sources").is_empty(),
+                    format!("sources/ holds {:?}", files_in(&hie, "sources")),
+                )?;
+                Ok(())
+            }),
+    );
+}
+
+// ==== SQL databases ==========================================================
+
+/// The lab table the database scenarios read: SQLite in a file of the
+/// scenario on the SQLite profile, the scenario's own PostgreSQL database on
+/// the postgres profile. Returns the URL the engine is given.
+async fn lab_db(cx: &Ctx) -> Result<String> {
+    if cx.is_postgres() {
+        lab_pg(cx).await
+    } else {
+        lab_sqlite(cx)
+    }
+}
+
+async fn lab_pg(cx: &Ctx) -> Result<String> {
+    let url = cx
+        .pg_url()
+        .context("the postgres profile has a database URL")?;
+    let client = pg_client(&url).await?;
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS hv_lab_rows (id BIGINT PRIMARY KEY, mrn TEXT NOT NULL, \
+             value DOUBLE PRECISION NOT NULL, batch BIGINT NOT NULL DEFAULT 0)",
+        )
+        .await?;
+    Ok(url)
+}
+
+/// The lab table in a SQLite file of the scenario, whatever the profile.
+fn lab_sqlite(cx: &Ctx) -> Result<String> {
+    let path = cx.root().join("lab.db");
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hv_lab_rows (id INTEGER PRIMARY KEY, mrn TEXT NOT NULL, \
+         value REAL NOT NULL, batch INTEGER NOT NULL DEFAULT 0)",
+    )?;
+    Ok(format!("sqlite://{}", path.display()))
+}
+
+async fn pg_client(url: &str) -> Result<tokio_postgres::Client> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+/// Adds `(id, batch)` rows to the lab table (mrn `M{id}`, value `id + 0.5`).
+async fn add_rows(url: &str, rows: &[(i64, i64)]) -> Result<()> {
+    if !url.starts_with("sqlite:") {
+        let client = pg_client(url).await?;
+        for (id, batch) in rows {
+            client
+                .execute(
+                    "INSERT INTO hv_lab_rows (id, mrn, value, batch) VALUES ($1, $2, $3, $4)",
+                    &[id, &format!("M{id}"), &(*id as f64 + 0.5), batch],
+                )
+                .await?;
+        }
+    } else {
+        let path = url.trim_start_matches("sqlite://");
+        let conn = rusqlite::Connection::open(path)?;
+        for (id, batch) in rows {
+            conn.execute(
+                "INSERT INTO hv_lab_rows (id, mrn, value, batch) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![id, format!("M{id}"), *id as f64 + 0.5, batch],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn db_source(id: &str, query: &str, cursor_column: &str, extra: Value) -> Value {
+    let mut source = json!({"type": "database", "url_env": "HV_LAB_DB", "query": query,
+                            "cursor_column": cursor_column, "poll_seconds": 3600});
+    merge(&mut source, extra);
+    json!({
+        "id": id,
+        "name": format!("Source {id}"),
+        "source": source,
+        "format": "ndjson",
+        "transform": "transforms/sources_row.py",
+        "delivery": {"batch_size": 100, "initial_backoff_ms": 100, "max_backoff_ms": 400,
+                     "alert_after_attempts": 3}
+    })
+}
+
+const LAB_QUERY: &str =
+    "SELECT id, mrn, value FROM hv_lab_rows WHERE id > {cursor} ORDER BY id LIMIT 2";
+
+/// The `id`s of a load's rows, in order.
+async fn row_ids(hie: &Hie, load: &Value) -> Result<Vec<i64>> {
+    Ok(records_of(hie, load["id"].as_i64().unwrap_or_default())
+        .await?
+        .iter()
+        .map(|r| r["raw"]["id"].as_i64().unwrap_or(-1))
+        .collect())
+}
+
+/// Loads of a source in the order they were recorded.
+async fn loads_in_order(hie: &Hie, source: &str) -> Result<Vec<Value>> {
+    let mut loads = loads_of(hie, source).await?;
+    loads.sort_by_key(|l| l["id"].as_i64());
+    Ok(loads)
+}
+
+fn databases(r: &mut Registry) {
+    r.add(
+        scn!("sources.database.cursor")
+            .caps(&["sources.database"])
+            .about("a SQL source runs its query past the cursor, run after run up to max_runs, as one NDJSON load per pass; the cursor moves only past stored rows")
+            .smoke()
+            .run(|cx| async move {
+                let url = lab_db(&cx).await?;
+                add_rows(&url, &[(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).env("HV_LAB_DB", &url).start().await?;
+                create_source(&hie, db_source("lab", LAB_QUERY, "id", json!({})))
+                    .await?;
+                create_source(
+                    &hie,
+                    db_source("capped", LAB_QUERY, "id", json!({"max_runs": 1})),
+                )
+                .await?;
+                let lab = settle(&cx, &hie, "lab", 1).await?;
+                let re = regex::Regex::new(r"^lab-\d{8}T\d{6}Z\.ndjson$")?;
+                cx.check(
+                    "sources.database.load_name",
+                    lab[0]["name"].as_str().is_some_and(|n| re.is_match(n)),
+                    format!("load {}", lab[0]["name"]),
+                )?;
+                cx.check_eq(
+                    "sources.database.runs_in_one_pass",
+                    row_ids(&hie, &lab[0]).await?,
+                    vec![1, 2, 3, 4, 5],
+                )?;
+                let recs = records_of(&hie, lab[0]["id"].as_i64().unwrap_or_default()).await?;
+                cx.check_eq(
+                    "sources.database.row_as_record",
+                    recs.first().map(|r| r["raw"].clone()),
+                    Some(json!({"id": 1, "mrn": "M1", "value": 1.5})),
+                )?;
+                add_rows(&url, &[(6, 0), (7, 0)]).await?;
+                let c = check(&cx, &hie, "lab").await?;
+                cx.check_eq("sources.database.new_rows_found", c["status"].as_str(), Some("found"))?;
+                let lab = settle(&cx, &hie, "lab", 2).await?;
+                let mut ordered = lab.clone();
+                ordered.sort_by_key(|l| l["id"].as_i64());
+                cx.check_eq(
+                    "sources.database.cursor_persisted",
+                    row_ids(&hie, &ordered[1]).await?,
+                    vec![6, 7],
+                )?;
+                let c = check(&cx, &hie, "lab").await?;
+                cx.check_eq("sources.database.nothing_past_cursor", c["status"].as_str(), Some("nothing_new"))?;
+                // max_runs: 1 takes one LIMIT's worth per pass.
+                let mut per_pass = Vec::new();
+                for n in 1..=4 {
+                    let loads = settle(&cx, &hie, "capped", n).await?;
+                    per_pass = Vec::new();
+                    for l in loads_in_order(&hie, "capped").await? {
+                        per_pass.push(row_ids(&hie, &l).await?);
+                    }
+                    if loads.len() < n {
+                        break;
+                    }
+                }
+                cx.check_eq(
+                    "sources.database.max_runs",
+                    per_pass,
+                    vec![vec![1, 2], vec![3, 4], vec![5, 6], vec![7]],
+                )?;
+                cx.check_eq("sources.database.delivered", hfs.ledger_len(), 7)?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.database.shared_cursor_warning")
+            .caps(&["sources.database"])
+            .about("a run whose rows all share the cursor value is logged as a warning: rows beyond LIMIT with that value are skipped")
+            .run(|cx| async move {
+                // A SQLite source on every profile: the warning is what is checked
+                // here, and a PostgreSQL source's are not logged (reported apart).
+                let url = lab_sqlite(&cx)?;
+                add_rows(&url, &[(1, 1), (2, 1), (3, 1), (4, 2)]).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).env("HV_LAB_DB", &url).start().await?;
+                create_source(
+                    &hie,
+                    db_source(
+                        "batches",
+                        "SELECT id, batch FROM hv_lab_rows WHERE batch > {cursor} ORDER BY batch, id LIMIT 2",
+                        "batch",
+                        json!({}),
+                    ),
+                )
+                .await?;
+                let loads = settle(&cx, &hie, "batches", 1).await?;
+                cx.wait_log(&hie, "every row of a run shares the cursor value", WAIT).await?;
+                cx.passed("sources.database.shared_cursor_warned");
+                cx.check_eq(
+                    "sources.database.shared_cursor_rows",
+                    row_ids(&hie, &loads[0]).await?,
+                    vec![1, 2, 4],
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.database.recovery_and_test")
+            .caps(&["sources.database", "sources.database.connection_test"])
+            .about("a database that cannot be opened fails the check with the listing reason and is tried again; the connection test runs the query once from cursor_start")
+            .run(|cx| async move {
+                let url = lab_db(&cx).await?;
+                add_rows(&url, &[(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]).await?;
+                let late = cx.root().join("late.db");
+                let late_url = format!("sqlite://{}?mode=ro", late.display());
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .env("HV_LAB_DB", &url)
+                    .env("HV_LATE_DB", &late_url)
+                    .start()
+                    .await?;
+                create_source(
+                    &hie,
+                    db_source("late", LAB_QUERY, "id", json!({"url_env": "HV_LATE_DB"})),
+                )
+                .await?;
+                let c = check(&cx, &hie, "late").await?;
+                cx.check_eq(
+                    "sources.database.unreachable_fails",
+                    (c["status"].as_str(), c["reason"].as_str()),
+                    (
+                        Some("failed"),
+                        Some("listing the source failed; the engine log has the details"),
+                    ),
+                )?;
+                {
+                    let conn = rusqlite::Connection::open(&late)?;
+                    conn.execute_batch(
+                        "CREATE TABLE hv_lab_rows (id INTEGER PRIMARY KEY, mrn TEXT, value REAL, batch INTEGER);
+                         INSERT INTO hv_lab_rows VALUES (1, 'L1', 0.5, 0);",
+                    )?;
+                }
+                let c = check(&cx, &hie, "late").await?;
+                cx.check_eq("sources.database.recovers", c["status"].as_str(), Some("found"))?;
+                settle(&cx, &hie, "late", 1).await?;
+                let test = |extra: Value| {
+                    let hie = hie.clone();
+                    async move {
+                        let def = db_source("t", LAB_QUERY, "id", extra);
+                        hie.post("/api/sources/test", json!({"source": def["source"]}))
+                            .await?
+                            .ok_json(200)
+                    }
+                };
+                let v = test(json!({"cursor_start": "3"})).await?;
+                cx.check_eq(
+                    "sources.test.database_counts",
+                    (v["reachable"].as_bool(), v["objects"].as_u64(), v["newest"].as_str()),
+                    (Some(true), Some(2), Some("id = 5")),
+                )?;
+                let v = test(json!({"url_env": "HV_LATE_DB", "query": "SELECT id FROM nowhere WHERE id > {cursor}"})).await?;
+                cx.check_eq(
+                    "sources.test.database_query_fails",
+                    v["reachable"].as_bool(),
+                    Some(false),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.database.definition_rules")
+            .caps(&["sources.database"])
+            .about("a database definition names url_env, a query with {cursor}, a column name and max_runs of at least 1, and refuses bulk_from: source_objects")
+            .run(|cx| async move {
+                let hie = cx.hie("hie").env("HV_LAB_DB", "sqlite::memory:").start().await?;
+                let cases = [
+                    ("url_env", json!({"url_env": " "}), "url_env names the environment variable"),
+                    ("cursor", json!({"query": "SELECT id FROM t"}), "the query must use {cursor}"),
+                    ("column", json!({"cursor_column": "id; drop"}), "cursor_column must be a column name"),
+                    ("max_runs", json!({"max_runs": 0}), "max_runs must be at least 1"),
+                ];
+                let mut got = Vec::new();
+                for (case, extra, needle) in cases.iter() {
+                    let r = hie
+                        .post("/api/sources", db_source("bad", LAB_QUERY, "id", extra.clone()))
+                        .await?;
+                    let v = r.json().unwrap_or_default();
+                    got.push((
+                        case.to_string(),
+                        r.status,
+                        v["code"].as_str().unwrap_or_default().to_string(),
+                        v["error"].as_str().is_some_and(|e| e.contains(needle)),
+                    ));
+                }
+                let mut bulk = db_source("bad", LAB_QUERY, "id", json!({}));
+                bulk["delivery"] = json!({"method": "bulk_submit", "bulk_from": "source_objects"});
+                let r = hie.post("/api/sources", bulk).await?;
+                let v = r.json().unwrap_or_default();
+                got.push((
+                    "source_objects".to_string(),
+                    r.status,
+                    v["code"].as_str().unwrap_or_default().to_string(),
+                    v["error"].as_str().is_some_and(|e| e.contains("has no file for HFS to fetch")),
+                ));
+                let want: Vec<(String, u16, String, bool)> = got
+                    .iter()
+                    .map(|(c, ..)| (c.clone(), 400, "invalid_definition".to_string(), true))
+                    .collect();
+                cx.check_eq("sources.database.definition_refusals", got, want)?;
+                cx.check(
+                    "sources.database.refusals_wrote_nothing",
+                    files_in(&hie, "sources").is_empty(),
+                    format!("sources/ holds {:?}", files_in(&hie, "sources")),
+                )?;
+                Ok(())
+            }),
+    );
+}
+
+// ==== MLLP ===================================================================
+
+pub(crate) fn mllp_source(id: &str, port: u16) -> Value {
+    json!({
+        "id": id,
+        "name": format!("Source {id}"),
+        "source": {"type": "mllp", "listen": format!("127.0.0.1:{port}"),
+                   "spool": format!("spool/{id}"), "poll_seconds": 1},
+        "format": "hl7v2",
+        "transform": "transforms/hl7_adt_patient.py",
+        "delivery": {"batch_size": 100, "initial_backoff_ms": 100, "max_backoff_ms": 400,
+                     "alert_after_attempts": 3}
+    })
+}
+
+/// Waits until the port accepts connections, as a named assertion.
+async fn listening(cx: &Ctx, port: u16) -> Result<()> {
+    cx.check(
+        "sources.mllp.listening",
+        port_reaches(port, true, WAIT).await,
+        format!("nothing listens on {port}"),
+    )
+}
+
+/// The files of the spool and of its archive, by name.
+fn spool_files(hie: &Hie, id: &str) -> Vec<String> {
+    let mut v = files_in(hie, &format!("spool/{id}"));
+    v.extend(files_in(hie, &format!("spool/{id}/processed")));
+    v
+}
+
+fn mllp_sources(r: &mut Registry) {
+    r.add(
+        scn!("sources.mllp.ack_after_spool")
+            .caps(&["sources.mllp"])
+            .about("an MLLP message is written to the spool before it is acknowledged AA; the ACK answers its sender, trigger, control id and version; the spool file is one load")
+            .smoke()
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                listening(&cx, port).await?;
+                let message = mllp::adt_a01("MSG001", "MRN001", "Doe");
+                let ack = mllp::send_once(port, &message).await?;
+                let spooled = spool_files(&hie, "adt");
+                cx.check_eq(
+                    "sources.mllp.ack_aa",
+                    (ack.code.as_str(), ack.control_id.as_str(), ack.text.as_str()),
+                    ("AA", "MSG001", ""),
+                )?;
+                let msh: Vec<String> = ack
+                    .raw
+                    .split('\r')
+                    .next()
+                    .unwrap_or_default()
+                    .split('|')
+                    .map(str::to_string)
+                    .collect();
+                cx.check_eq(
+                    "sources.mllp.ack_header",
+                    (
+                        msh.get(2).cloned(),
+                        msh.get(3).cloned(),
+                        msh.get(4).cloned(),
+                        msh.get(5).cloned(),
+                        msh.get(8).cloned(),
+                        msh.get(11).cloned(),
+                    ),
+                    (
+                        Some("HIE".to_string()),
+                        Some("HIE".to_string()),
+                        Some("LAB".to_string()),
+                        Some("NORTH".to_string()),
+                        Some("ACK^A01^ACK".to_string()),
+                        Some("2.5.1".to_string()),
+                    ),
+                )?;
+                let re = regex::Regex::new(r"^(\d+-)?\d{14}\.\d{3}-0000-MSG001\.hl7$")?;
+                cx.check(
+                    "sources.mllp.spooled_before_ack",
+                    spooled.iter().any(|n| re.is_match(n)),
+                    format!("spool at the ACK: {spooled:?}"),
+                )?;
+                let loads = cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                let load = &loads[0];
+                let recs = records_of(&hie, load["id"].as_i64().unwrap_or_default()).await?;
+                cx.check_eq(
+                    "sources.mllp.message_is_load",
+                    (
+                        load["records"].as_i64(),
+                        load["sent"].as_i64(),
+                        recs.first().map(|r| r["raw"]["control_id"].clone()),
+                    ),
+                    (Some(1), Some(1), Some(json!("MSG001"))),
+                )?;
+                cx.check(
+                    "sources.mllp.patient_delivered",
+                    hfs.state
+                        .lock()
+                        .unwrap()
+                        .identifiers
+                        .keys()
+                        .any(|k| k.ends_with("|MRN001")),
+                    "no Patient with MRN001 reached HFS",
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.ar_and_ae")
+            .caps(&["sources.mllp"])
+            .about("bytes that are not HL7 or not UTF-8 are answered AR and dropped, on a connection that stays open; a message that cannot be stored is answered AE and kept by its sender")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                listening(&cx, port).await?;
+                let mut c = MllpClient::connect(port).await?;
+                let not_hl7 = c.send("hello, this is not HL7").await?;
+                c.write(&mllp::frame_bytes(&[0x4d, 0x53, 0x48, 0xff, 0xfe, 0x7c])).await?;
+                let not_utf8 = c.read_ack().await?;
+                cx.check_eq(
+                    "sources.mllp.ar_not_hl7",
+                    (not_hl7.code.as_str(), not_hl7.control_id.as_str()),
+                    ("AR", ""),
+                )?;
+                cx.check_eq(
+                    "sources.mllp.ar_not_utf8",
+                    (not_utf8.code.as_str(), not_utf8.text.as_str()),
+                    ("AR", "message is not UTF-8"),
+                )?;
+                let spool = hie.path("spool/adt");
+                std::fs::create_dir_all(&spool)?;
+                let mode = |m: u32| {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(m))
+                };
+                mode(0o555)?;
+                let message = mllp::adt_a01("MSG-AE", "MRN-AE", "Roe");
+                let refused = c.send(&message).await;
+                mode(0o755)?;
+                let refused = refused?;
+                cx.check(
+                    "sources.mllp.ae_when_not_stored",
+                    refused.code == "AE"
+                        && refused.control_id == "MSG-AE"
+                        && refused.text.starts_with("HIE could not store the message:"),
+                    format!("answer {refused:?}"),
+                )?;
+                cx.check_eq(
+                    "sources.mllp.nothing_spooled_on_ae",
+                    spool_files(&hie, "adt"),
+                    Vec::<String>::new(),
+                )?;
+                let again = c.send(&message).await?;
+                cx.check_eq(
+                    "sources.mllp.resend_after_ae",
+                    (again.code.as_str(), again.control_id.as_str()),
+                    ("AA", "MSG-AE"),
+                )?;
+                let loads = cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                cx.check_eq("sources.mllp.only_accepted_loaded", loads.len(), 1)?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.fragmented_and_pipelined")
+            .caps(&["sources.mllp"])
+            .about("a frame split over many reads is one message; frames sent back to back are acknowledged in order")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                listening(&cx, port).await?;
+                let mut c = MllpClient::connect(port).await?;
+                c.write_fragmented(&mllp::frame(&mllp::adt_a01("FRAG1", "MRN-F1", "Poe")), 3)
+                    .await?;
+                let ack = c.read_ack().await?;
+                cx.check_eq(
+                    "sources.mllp.fragmented_one_message",
+                    (ack.code.as_str(), ack.control_id.as_str()),
+                    ("AA", "FRAG1"),
+                )?;
+                let mut burst = Vec::new();
+                for id in ["PIPE1", "PIPE2", "PIPE3"] {
+                    burst.extend(mllp::frame(&mllp::adt_a01(id, &format!("MRN-{id}"), "Moe")));
+                }
+                c.write(&burst).await?;
+                let acks: Vec<(String, String)> = c
+                    .read_frames(3)
+                    .await?
+                    .iter()
+                    .map(|f| mllp::parse_ack(f).map(|a| (a.code, a.control_id)))
+                    .collect::<Result<_>>()?;
+                cx.check_eq(
+                    "sources.mllp.pipelined_in_order",
+                    acks,
+                    vec![
+                        ("AA".to_string(), "PIPE1".to_string()),
+                        ("AA".to_string(), "PIPE2".to_string()),
+                        ("AA".to_string(), "PIPE3".to_string()),
+                    ],
+                )?;
+                cx.wait_loads_settled(&hie, "adt", 4, WAIT).await?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.resend_is_duplicate")
+            .caps(&["sources.mllp"])
+            .about("a message sent twice is acknowledged twice and loaded once: the second spool file is a duplicate")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                listening(&cx, port).await?;
+                let message = mllp::adt_a01("DUP1", "MRN-DUP", "Loe");
+                let first = mllp::send_once(port, &message).await?;
+                cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                let second = mllp::send_once(port, &message).await?;
+                cx.check_eq(
+                    "sources.mllp.both_acknowledged",
+                    (first.code.as_str(), second.code.as_str()),
+                    ("AA", "AA"),
+                )?;
+                cx.wait_loads_settled(&hie, "adt", 2, WAIT).await?;
+                let loads = loads_in_order(&hie, "adt").await?;
+                cx.check_eq(
+                    "sources.mllp.resend_duplicate",
+                    (loads[1]["status"].as_str(), loads[1]["duplicate_of"].as_i64()),
+                    (Some("duplicate"), loads[0]["id"].as_i64()),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.port_conflict")
+            .caps(&["sources.mllp", "sources.alert.listener"])
+            .about("a port that cannot be bound raises a listener alert and is tried again on later passes")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let squatter = std::net::TcpListener::bind(("127.0.0.1", port))?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                let alert = wait_alert(&cx, &hie, "listener", &format!("cannot listen for MLLP on 127.0.0.1:{port}")).await?;
+                cx.check(
+                    "sources.alert.listener_raised",
+                    alert["message"].as_str().is_some_and(|m| m.starts_with("Source adt:")),
+                    format!("alert {alert}"),
+                )?;
+                // Freed, the port could go to any other process: ask for a pass
+                // at once so the engine takes it back first.
+                drop(squatter);
+                hie.post_empty("/api/sources/adt/check-now").await?;
+                listening(&cx, port).await?;
+                let ack = mllp::send_once(port, &mllp::adt_a01("LATE1", "MRN-L", "Hoe")).await?;
+                cx.check_eq("sources.mllp.listener_retried", ack.code.as_str(), "AA")?;
+                cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.pause_resume")
+            .caps(&["sources.mllp"])
+            .about("a paused MLLP source still acknowledges and spools; its spool is loaded once it is resumed")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(mllp_source("adt", port))
+                    .start()
+                    .await?;
+                listening(&cx, port).await?;
+                hie.pause("adt", "hie-verify").await?;
+                let ack = mllp::send_once(port, &mllp::adt_a01("PAUSED1", "MRN-P", "Zoe")).await?;
+                let c = check(&cx, &hie, "adt").await?;
+                cx.check_eq(
+                    "sources.mllp.paused_still_acks",
+                    (
+                        ack.code.as_str(),
+                        c["reason"].as_str(),
+                        files_in(&hie, "spool/adt").len(),
+                        loads_of(&hie, "adt").await?.len(),
+                    ),
+                    ("AA", Some("the source is paused"), 1, 0),
+                )?;
+                hie.resume("adt").await?;
+                let loads = cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                cx.check_eq("sources.mllp.loaded_after_resume", loads[0]["sent"].as_i64(), Some(1))?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.connection_test")
+            .caps(&["sources.mllp"])
+            .about("testing an MLLP source checks its port can be taken and counts what waits in the spool")
+            .run(|cx| async move {
+                let hie = cx.hie("hie").start().await?;
+                let port = cx.port("mllp-test")?;
+                std::fs::create_dir_all(hie.path("spool/t"))?;
+                std::fs::write(hie.path("spool/t/1.hl7"), mllp::adt_a01("T1", "M", "A"))?;
+                std::fs::write(hie.path("spool/t/2.hl7"), mllp::adt_a01("T2", "M", "A"))?;
+                std::fs::write(hie.path("spool/t/notes.txt"), "x")?;
+                let def = mllp_source("t", port);
+                let v = hie
+                    .post("/api/sources/test", json!({"source": def["source"]}))
+                    .await?
+                    .ok_json(200)?;
+                cx.check_eq(
+                    "sources.test.mllp_free_port",
+                    (v["reachable"].as_bool(), v["objects"].as_u64()),
+                    (Some(true), Some(2)),
+                )?;
+                let squatter = std::net::TcpListener::bind(("127.0.0.1", port))?;
+                let v = hie
+                    .post("/api/sources/test", json!({"source": def["source"]}))
+                    .await?
+                    .ok_json(200)?;
+                drop(squatter);
+                cx.check_eq(
+                    "sources.test.mllp_port_taken",
+                    v["reachable"].as_bool(),
+                    Some(false),
+                )?;
+                let bad = hie
+                    .post(
+                        "/api/sources/test",
+                        json!({"source": {"type": "mllp", "listen": "port 2575"}}),
+                    )
+                    .await?;
+                cx.check_eq(
+                    "sources.test.mllp_bad_listen",
+                    (bad.status, bad.json()?["code"].as_str().map(str::to_string)),
+                    (400, Some("invalid_definition".to_string())),
+                )?;
+                Ok(())
+            }),
+    );
+}
+
+// ==== manifest source definition =============================================
+
+fn manifest_definitions(r: &mut Registry) {
+    r.add(
+        scn!("sources.manifest.definition")
+            .caps(&["sources.manifest"])
+            .about("a manifest source is written in its one canonical form, read back as ndjson/bulk_submit with no transform, born without a silence rule, and has no connection to test")
+            .no_secrets_too()
+            .run(|cx| async move {
+                let hie = cx.hie("hie").start().await?;
+                let created = hie
+                    .post(
+                        "/api/sources",
+                        json!({"id": "bulk", "name": "Bulk drops",
+                               "source": {"type": "manifest", "oauth_metadata_url": "https://provider.example/.well-known/smart-configuration"}}),
+                    )
+                    .await?;
+                cx.check_eq("sources.manifest.created", created.status, 201)?;
+                let file = std::fs::read_to_string(hie.path("sources/bulk.yaml"))?;
+                let doc: serde_yaml::Value = serde_yaml::from_str(&file)?;
+                let keys: Vec<String> = doc
+                    .as_mapping()
+                    .map(|m| m.keys().filter_map(|k| k.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let source_keys: Vec<String> = doc["source"]
+                    .as_mapping()
+                    .map(|m| m.keys().filter_map(|k| k.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                cx.check_eq(
+                    "sources.manifest.canonical_file",
+                    (keys, source_keys, doc["format"].as_str().map(str::to_string), doc["delivery"].clone()),
+                    (
+                        vec!["id".to_string(), "name".to_string(), "source".to_string(), "format".to_string(), "delivery".to_string()],
+                        vec!["type".to_string(), "poll_seconds".to_string(), "oauth_metadata_url".to_string()],
+                        Some("ndjson".to_string()),
+                        serde_yaml::from_str("method: bulk_submit")?,
+                    ),
+                )?;
+                let v = hie.get_json("/api/sources/bulk").await?;
+                cx.check_subset(
+                    "sources.manifest.read_back",
+                    &v,
+                    &json!({"source": "manifest", "format": "ndjson", "transform": null,
+                            "expect_every": null, "freshness": "not_monitored"}),
+                )?;
+                let rules = hie.get_json("/api/alert-rules?source=bulk").await?;
+                let rules = rules.get("rules").cloned().unwrap_or(rules);
+                cx.check_eq(
+                    "sources.manifest.no_silence_rule",
+                    rules.as_array().map(Vec::len),
+                    Some(0),
+                )?;
+                let t = hie
+                    .post("/api/sources/test", json!({"source": {"type": "manifest"}}))
+                    .await?;
+                cx.check_eq(
+                    "sources.manifest.test_not_supported",
+                    (t.status, t.json()?["code"].as_str().map(str::to_string)),
+                    (400, Some("not_supported".to_string())),
+                )?;
+                let bad = [
+                    ("transform", json!({"id": "m1", "name": "M", "source": {"type": "manifest"}, "transform": "transforms/fhir_passthrough.py"})),
+                    ("transform_null", json!({"id": "m1", "name": "M", "source": {"type": "manifest"}, "transform": null})),
+                    ("format", json!({"id": "m1", "name": "M", "source": {"type": "manifest"}, "format": "csv"})),
+                    ("bulk_from", json!({"id": "m1", "name": "M", "source": {"type": "manifest"}, "delivery": {"method": "bulk_submit", "bulk_from": "transformed"}})),
+                    ("empty_delivery", json!({"id": "m1", "name": "M", "source": {"type": "manifest"}, "delivery": {}})),
+                    ("member", json!({"id": "m1", "name": "M", "source": {"type": "manifest", "path": "x"}})),
+                    ("poll", json!({"id": "m1", "name": "M", "source": {"type": "manifest", "poll_seconds": 3601}})),
+                    ("url", json!({"id": "m1", "name": "M", "source": {"type": "manifest", "oauth_metadata_url": "/relative"}})),
+                ];
+                let mut got = Vec::new();
+                for (case, def) in bad.iter() {
+                    let r = hie.post("/api/sources", def.clone()).await?;
+                    got.push((
+                        case.to_string(),
+                        r.status,
+                        r.json().ok().and_then(|v| v["code"].as_str().map(str::to_string)),
+                    ));
+                }
+                let want: Vec<(String, u16, Option<String>)> = got
+                    .iter()
+                    .map(|(c, ..)| (c.clone(), 400, Some("invalid_definition".to_string())))
+                    .collect();
+                cx.check_eq("sources.manifest.strict_rules", got, want)?;
+                let to_folder = hie
+                    .put("/api/sources/bulk", folder("bulk", "csv", "*.csv", "sources_row.py"))
+                    .await?;
+                create_source(&hie, folder("plain", "csv", "*.csv", "sources_row.py")).await?;
+                let to_manifest = hie
+                    .put("/api/sources/plain", json!({"id": "plain", "name": "P", "source": {"type": "manifest"}}))
+                    .await?;
+                cx.check_eq(
+                    "sources.manifest.type_change_refused",
+                    (to_folder.status, to_manifest.status),
+                    (400, 400),
+                )?;
+                cx.check_eq(
+                    "sources.manifest.files_left",
+                    files_in(&hie, "sources"),
+                    vec!["bulk.yaml".to_string(), "plain.yaml".to_string()],
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.manifest.file_refused_at_start")
+            .caps(&["sources.manifest"])
+            .about("a manifest source file that breaks its rules stops hie check, naming the file")
+            .allow(Allow::NonZeroExit)
+            .run(|cx| async move {
+                let out = cx
+                    .hie("hie")
+                    .source_file(
+                        "bulk.yaml",
+                        "id: bulk\nname: Bulk\nsource:\n  type: manifest\ntransform: transforms/fhir_passthrough.py\n",
+                    )
+                    .args(&["check"])
+                    .run_to_end()
+                    .await?;
+                cx.check(
+                    "sources.manifest.file_refused_check",
+                    out.code.is_some_and(|c| c != 0) && out.all().contains("bulk.yaml"),
+                    format!("hie check: {:?}\n{}", out.code, out.all()),
+                )?;
+                Ok(())
+            }),
+    );
+}
