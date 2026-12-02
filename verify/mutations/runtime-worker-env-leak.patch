@@ -1,0 +1,15 @@
+# mutation: the worker inherits the engine environment
+# scenario: transforms.env.allowlist
+# profile: sqlite
+diff --git a/src/worker.rs b/src/worker.rs
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -641,7 +641,7 @@
+             .arg("--")
+             .arg(&launch.program)
+             .args(&launch.args)
+-            .env_clear();
++            ;
+         let inherited: &[&str] = if cfg!(windows) {
+             &["PATH", "LANG", "LC_ALL", "SYSTEMROOT", "TEMP", "TMP"]
+         } else {
