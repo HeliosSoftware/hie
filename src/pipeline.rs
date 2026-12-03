@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -579,10 +580,15 @@ impl FeedRunner {
         use CheckFailure::*;
         let source = self.source();
         let read_only = source.is_read_only();
-        let listed = source
+        let (listed, notifications) = source
             .list_meta()
             .await
             .map_err(|e| ScanError(Listing, e))?;
+        // The objects this pass dealt with: taken, already taken, or gone.
+        let mut done = HashSet::new();
+        // An object that cannot be fetched holds back no other: the pass goes on,
+        // and fails at the end with the first such error.
+        let mut unfetched = None;
         for (key, name, size) in listed {
             // Someone else's bucket keeps what we took: known by name and size,
             // it is not downloaded again just to recognise its hash.
@@ -593,6 +599,7 @@ impl FeedRunner {
                     .has_file(&self.feed.id, &name, size)
                     .map_err(|e| ScanError(Taking, e))?
             {
+                done.insert(key);
                 continue;
             }
             let incoming = match source.fetch(&key).await {
@@ -600,21 +607,31 @@ impl FeedRunner {
                 // Announced, then gone before this pass reached it: nothing to take.
                 Err(e) if is_not_found(&e) => {
                     tracing::warn!(feed = %self.feed.id, key, "object no longer there, skipped");
+                    done.insert(key);
                     continue;
                 }
-                Err(e) => return Err(ScanError(Fetching, e)),
+                Err(e) => {
+                    tracing::warn!(feed = %self.feed.id, key, "object not fetched, will retry: {e:#}");
+                    unfetched.get_or_insert(e);
+                    continue;
+                }
             };
             self.ingest(incoming)
                 .await
                 .map_err(|e| ScanError(Taking, e))?;
+            done.insert(key);
         }
-        // Notifications are acknowledged only once what they announced is in the
-        // store: a pass that failed before this leaves them to be delivered again.
+        // A message is deleted only once every object it announced was dealt with:
+        // the message of an object this pass could not fetch, and every message of
+        // a pass that failed before this, is delivered again.
         source
-            .settle_notifications()
+            .settle_notifications(&notifications, &done)
             .await
             .map_err(|e| ScanError(Notifications, e))?;
-        Ok(())
+        match unfetched {
+            Some(e) => Err(ScanError(Fetching, e)),
+            None => Ok(()),
+        }
     }
 
     /// Transforms and delivers at the same time: HFS takes each transformed
