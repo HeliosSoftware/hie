@@ -51,6 +51,19 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: libfaketime
+        # The scenarios that move the engine's clock preload it. A runner
+        # without the package builds it from a pinned release.
+        run: |
+          for d in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib /usr/local/lib /usr/lib64; do
+            if [ -e "$d/faketime/libfaketime.so.1" ]; then exit 0; fi
+          done
+          src="$RUNNER_TEMP/libfaketime"
+          rm -rf "$src"
+          git clone --quiet --depth 1 --branch v0.9.10 https://github.com/wolfcw/libfaketime "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = d475b925943ad404c6c728ac868dc73949e7281c
+          make -C "$src/src" libfaketime.so.1
+          echo "HIE_VERIFY_FAKETIME_LIB=$src/src/libfaketime.so.1" >> "$GITHUB_ENV"
       - name: Self-check
         run: cargo verify self-check
       - name: Full tier on SQLite (core and the slow scenarios)

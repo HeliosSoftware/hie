@@ -78,8 +78,12 @@ pub(crate) fn on_demand(mut def: Value) -> Value {
 }
 
 /// Lets the pass a source runs when it starts finish, so what a scenario adds
-/// next is taken by its own checks only.
+/// next is taken by its own checks only. A check asked for before the start
+/// pass reads its checks is answered by that pass, and the engine still owes
+/// the pass it was asked for, which then runs at once: a second answered
+/// check comes after that pass too.
 pub(crate) async fn idle(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
+    check(cx, hie, source).await?;
     check(cx, hie, source).await.map(|_| ())
 }
 
