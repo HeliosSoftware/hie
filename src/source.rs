@@ -626,7 +626,7 @@ pub struct ObjectSource {
     /// How often the bucket is listed anyway when a queue announces objects.
     relist: Duration,
     last_listed: std::sync::Mutex<Option<Instant>>,
-    /// Messages whose objects this pass took, deleted once the pass is through.
+    /// Messages the current pass received, deleted once the pass is through.
     receipts: std::sync::Mutex<Vec<String>>,
 }
 
@@ -746,6 +746,10 @@ impl ObjectSource {
     /// bucket is listed in full so nothing announced badly is missed for good.
     async fn list_meta(&self) -> Result<Vec<(String, String, u64)>> {
         if let Some(queue) = &self.queue {
+            // Receipts still held belong to a pass that failed before settling.
+            // They are dropped, not deleted: their messages come back once the
+            // queue's visibility timeout runs out, and are taken then.
+            self.receipts.lock().expect("receipts").clear();
             let listing_due = self
                 .last_listed
                 .lock()
