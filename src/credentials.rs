@@ -168,7 +168,10 @@ impl TokenSource {
             bail!(
                 "token endpoint answered {status} for client {}: {}",
                 self.settings.client_id,
-                body.chars().take(200).collect::<String>()
+                redact(&body, &self.settings.client_secret)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             );
         }
         let body: TokenResponse = response
@@ -188,9 +191,36 @@ impl TokenSource {
     }
 }
 
+/// `body` with the client secret replaced, as sent and form-encoded, should the
+/// token endpoint repeat it. Done before the body is cut, so a secret across the
+/// cut leaves nothing of itself either.
+fn redact(body: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return body.to_string();
+    }
+    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    let body = body.replace(secret, "<redacted>");
+    if encoded == secret {
+        body
+    } else {
+        body.replace(&encoded, "<redacted>")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_body_loses_the_secret_as_sent_and_form_encoded() {
+        let secret = "s3cr3t +/=&";
+        let body = "secret s3cr3t +/=& or s3cr3t+%2B%2F%3D%26, again s3cr3t +/=&";
+        assert_eq!(
+            redact(body, secret),
+            "secret <redacted> or <redacted>, again <redacted>"
+        );
+        assert_eq!(redact("nothing here", ""), "nothing here");
+    }
 
     #[test]
     fn debug_output_leaves_the_client_secret_out() {

@@ -297,6 +297,47 @@ async fn an_unreachable_or_refusing_provider_is_a_transient_failure() {
     }
 }
 
+/// A token endpoint whose refusal repeats the client secret, as sent, form-encoded,
+/// or across the point where the engine cuts the body: the error the engine
+/// keeps, at start and while it runs, carries none of it.
+#[tokio::test]
+async fn a_refusal_that_echoes_the_client_secret_keeps_it_out_of_the_error() {
+    const SECRET: &str = "CANARY-0b6c2f4e+client/secret=&";
+    for body in [
+        format!("{{\"error\": \"invalid_client\", \"detail\": \"secret {SECRET} is wrong\"}}"),
+        "client_secret=CANARY-0b6c2f4e%2Bclient%2Fsecret%3D%26 refused".to_string(),
+        format!("{}{SECRET}", "x".repeat(190)),
+    ] {
+        let idp = serve(
+            Router::new()
+                .route(
+                    "/token",
+                    post(move || async move { (StatusCode::UNAUTHORIZED, body) }),
+                )
+                .with_state(Shared::default()),
+        )
+        .await;
+        let refusing = TokenSource::new(CredentialSettings {
+            token_url: format!("{idp}/token"),
+            client_id: "hie".into(),
+            client_secret: SECRET.into(),
+            scope: None,
+        });
+        let at_start = format!("{:#}", refusing.check().await.unwrap_err());
+        let running = match refusing.bearer().await {
+            Err(hie::fhir::SendError::Transient(m)) => m,
+            other => panic!("expected a transient failure, got {other:?}"),
+        };
+        for text in [&at_start, &running] {
+            assert!(
+                text.contains("401") && text.contains("<redacted>"),
+                "{text}"
+            );
+            assert!(!text.contains("CANARY"), "{text}");
+        }
+    }
+}
+
 #[test]
 fn incomplete_settings_are_refused_and_absent_ones_mean_anonymous() {
     // Environment variables are process-wide; this test owns the HIE_FHIR_* ones.
