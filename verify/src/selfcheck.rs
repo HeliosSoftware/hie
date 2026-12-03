@@ -346,7 +346,10 @@ fn expected_failures(repo: &Path) -> Result<()> {
         }
         // `also` names only oracles: a scenario assertion after the named
         // one never runs (the scenario stops at its first failure).
-        if let Some(a) = x.also.iter().find(|a| !a.starts_with("oracle:")) {
+        if let Some(a) = x.also.iter().find(|a| {
+            !a.strip_prefix("oracle:")
+                .is_some_and(|n| crate::oracles::NAMES.contains(&n))
+        }) {
             bail!("{}: also lists {a}, which is not an oracle", x.id);
         }
         let due =

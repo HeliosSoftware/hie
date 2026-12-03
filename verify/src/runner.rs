@@ -73,6 +73,9 @@ pub struct RunOpts {
     pub soak: u32,
     pub format: Format,
     pub xfails: ExpectedFailures,
+    /// Print each result as it finishes (`diff` prints its candidate's
+    /// results once the comparison has been added to them).
+    pub stream: bool,
 }
 
 /// What one scenario run produced besides its result (for differential runs).
@@ -134,8 +137,10 @@ pub async fn run_all(
     while let Some(j) = set.join_next().await {
         match j {
             Ok((idx, results, key, tr)) => {
-                for r in &results {
-                    report::print_result(opts.format, r);
+                if opts.stream {
+                    for r in &results {
+                        report::print_result(opts.format, r);
+                    }
                 }
                 collected.push((idx, results));
                 all_transcripts.insert(key, tr);
@@ -287,7 +292,12 @@ pub async fn run_one(
         s.budget,
         futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(crate::fakes::scoped(
             owned.clone(),
-            run(cx.clone()),
+            {
+                // Called inside the boundary: a callback that panics before
+                // returning its future is caught too.
+                let cx = cx.clone();
+                async move { run(cx).await }
+            },
         ))),
     )
     .await;

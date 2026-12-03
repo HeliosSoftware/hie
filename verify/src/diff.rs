@@ -231,9 +231,17 @@ pub fn compare(
         let (scenario, profile) = key.split_once('/').unwrap_or((key, ""));
         let names: std::collections::BTreeSet<&String> = bt.keys().chain(ct.keys()).collect();
         for name in names {
-            let e = bt.get(name).cloned().unwrap_or(Value::Null);
-            let a = ct.get(name).cloned().unwrap_or(Value::Null);
-            let diffs: Vec<String> = deltas(&e, &a)
+            // A transcript only one side has is absent on the other, which an
+            // allow-list `null` does not stand for.
+            let all = match (bt.get(name), ct.get(name)) {
+                (Some(e), Some(a)) => deltas(e, a),
+                (e, a) => vec![Delta {
+                    path: "$".into(),
+                    old: e.cloned(),
+                    new: a.cloned(),
+                }],
+            };
+            let diffs: Vec<String> = all
                 .iter()
                 .filter(|d| !allowed(allow, scenario, profile, name, d))
                 .map(Delta::describe)

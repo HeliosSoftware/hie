@@ -489,12 +489,19 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
     let dir = repo
         .join("target/hie-verify/archives")
         .join(format!("{stem}-{}", &digest[..16]));
-    if dir.is_dir() {
+    let whole = |d: &Path| d.join("hie").is_file() && d.join("hie_runtime").is_dir();
+    if whole(&dir) {
         return Ok(dir);
     }
+    // Left half filled by an interrupted unpack: unpack it again.
+    let _ = std::fs::remove_dir_all(&dir);
     // Unpacked beside it and renamed into place whole, so a failed or
     // concurrent unpack never leaves a cache entry half filled.
-    let tmp = dir.with_extension(format!("unpacking-{}", std::process::id()));
+    let tmp = dir.with_file_name(format!(
+        "{}.unpacking-{}",
+        dir.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let st = std::process::Command::new("tar")
@@ -504,7 +511,7 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
         .arg(&tmp)
         .arg("--strip-components=1")
         .status()?;
-    if !st.success() || !tmp.join("hie").is_file() || !tmp.join("hie_runtime").is_dir() {
+    if !st.success() || !whole(&tmp) {
         let _ = std::fs::remove_dir_all(&tmp);
         bail!(
             "could not unpack {} (or it holds no hie and hie_runtime/)",
@@ -514,7 +521,7 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
     if std::fs::rename(&tmp, &dir).is_err() {
         // Another run published the same archive first.
         let _ = std::fs::remove_dir_all(&tmp);
-        if !dir.is_dir() {
+        if !whole(&dir) {
             bail!("could not place the unpacked {}", archive.display());
         }
     }
@@ -649,6 +656,7 @@ async fn run_cmd(
         soak: sel.soak,
         format,
         xfails: runner::ExpectedFailures::load(repo)?,
+        stream: true,
     };
     if format == Format::Text {
         println!(
@@ -673,6 +681,9 @@ async fn run_cmd(
     // capabilities their scenarios name.
     let catalog = coverage::Catalog::load(repo)?;
     let partial = lane.is_none() && matches!(tier, Tier::Smoke | Tier::Core);
+    // The profiles asked for, not only those the selection kept: a profile
+    // a scenario lost its registration on still answers for its capabilities.
+    let requested = profiles_of(&sel, tier)?;
     let pairs: BTreeSet<(String, String)> = if partial {
         // Only the capabilities this selection runs whole: every scenario
         // that names one on that profile is selected (a capability's
@@ -699,7 +710,7 @@ async fn run_cmd(
             .flat_map(|c| {
                 c.profiles
                     .iter()
-                    .filter(|p| profiles.iter().any(|q| q.name() == p.as_str()))
+                    .filter(|p| requested.iter().any(|q| q.name() == p.as_str()))
                     .map(move |p| (c.id.clone(), p.clone()))
             })
             .collect()
@@ -743,9 +754,11 @@ async fn run_cmd(
     }
     let mut code = report.exit_code();
     if coverage_after && !explicit && code == 0 && sel.soak <= 1 {
-        report
-            .notes
-            .push("coverage: checked for the capabilities this selection names".into());
+        report.notes.push(if partial {
+            "coverage: checked for the capabilities this selection runs whole".into()
+        } else {
+            "coverage: checked for every capability required on these profiles".into()
+        });
         let c = coverage::run(
             repo,
             coverage::Check {
@@ -795,10 +808,11 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     }
     let opts = runner::RunOpts {
         jobs: sel.jobs.unwrap_or_else(runner::default_jobs),
-        retries: 0,
+        retries: sel.retries,
         soak: 1,
         format,
         xfails: runner::ExpectedFailures::load(repo)?,
+        stream: false,
     };
     // Human-readable progress goes to stderr when stdout carries JSON.
     let text = format == Format::Text;
@@ -816,16 +830,22 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     let started = Instant::now();
     say("-- baseline".into());
     let (base_results, mut base_tr) = runner::run_all(base_env.clone(), items.clone(), &opts).await;
+    // The baseline's results are progress, not the report: text only.
+    if text {
+        for b in &base_results {
+            report::print_result(format, b);
+        }
+    }
     say("-- candidate".into());
     let (cand_results, cand_tr) = runner::run_all(cand_env.clone(), items, &opts).await;
     // A run that did not pass on the baseline has no transcript to compare
     // with: the candidate's is new there (it must still pass on its own).
     // With --retries, the last attempt of each run decides.
-    let mut last: std::collections::BTreeMap<String, bool> = Default::default();
+    let mut last: std::collections::BTreeMap<String, &report::ScenarioResult> = Default::default();
     for b in &base_results {
-        last.insert(format!("{}/{}", b.scenario, b.profile), b.ok());
+        last.insert(format!("{}/{}", b.scenario, b.profile), b);
     }
-    for (key, _) in last.iter().filter(|(_, ok)| !**ok) {
+    for (key, _) in last.iter().filter(|(_, b)| !b.ok()) {
         base_tr.remove(key);
     }
     let (findings, only) = diff::compare(&base_tr, &cand_tr, &allow);
@@ -837,13 +857,11 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
         started,
         Vec::new(),
     );
-    for b in &base_results {
-        if !b.ok() {
-            report.notes.push(format!(
-                "baseline: {} ({}) did not pass there ({:?}); not compared",
-                b.scenario, b.profile, b.status
-            ));
-        }
+    for b in last.values().filter(|b| !b.ok()) {
+        report.notes.push(format!(
+            "baseline: {} ({}) did not pass there ({:?}); not compared",
+            b.scenario, b.profile, b.status
+        ));
     }
     for o in &only {
         report.notes.push(o.clone());
@@ -862,32 +880,45 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
                 format!("transcript {} differs from the baseline", f.transcript),
             );
             failure.json_diff = f.differences.clone();
-            r.failures.push(failure);
+            // When the difference is what fails the run, it comes first
+            // (JUnit and the summary name the first failure).
             if d.strict_diff && r.ok() {
                 r.status = report::Status::Fail;
+                r.failures.insert(0, failure);
+            } else {
+                r.failures.push(failure);
             }
         }
     }
-    let mut code = report.exit_code();
-    // A baseline that could not run, or nothing compared at all, is not a
-    // clean diff.
-    let base_errors = base_results
-        .iter()
-        .filter(|b| b.status == report::Status::Error)
-        .count();
-    if base_errors > 0 {
-        report.notes.push(format!(
-            "the baseline could not run {base_errors} scenario run(s): the diff is incomplete"
-        ));
-        code = code.max(2);
+    // A run the baseline cannot start (a scenario for a new configuration
+    // key, say) is reported as new; a profile where no transcript at all was
+    // compared means the baseline is unusable there: an error result in the
+    // report itself, so every format and the exit code agree.
+    for p in &profiles {
+        let suffix = format!("/{}", p.name());
+        let compared = cand_tr
+            .iter()
+            .filter(|(k, ct)| {
+                k.ends_with(&suffix)
+                    && !ct.is_empty()
+                    && base_tr.get(*k).is_some_and(|bt| !bt.is_empty())
+            })
+            .count();
+        if compared == 0 {
+            report.results.push(report::ScenarioResult::error(
+                "diff.baseline_compared",
+                p.name(),
+                format!(
+                    "no {} transcript was compared with the baseline: the diff is incomplete",
+                    p.name()
+                ),
+            ));
+        }
     }
-    let compared = cand_tr.keys().filter(|k| base_tr.contains_key(*k)).count();
-    if compared == 0 {
-        report
-            .notes
-            .push("no scenario run was compared with the baseline".into());
-        code = code.max(2);
+    for r in &report.results {
+        report::print_result(format, r);
     }
+    let code = report.exit_code();
     if !findings.is_empty() {
         say(format!(
             "\n{} transcript difference(s) against the baseline:",

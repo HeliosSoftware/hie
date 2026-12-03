@@ -118,6 +118,12 @@ pub async fn observe(hie: &Hie) -> InstObs {
     o.monitoring = read(&api, "/api/monitoring/status", errs)
         .await
         .unwrap_or(Value::Null);
+    if !o.monitoring.is_null() && !o.monitoring["sources"].is_array() {
+        errs.push(format!(
+            "GET /api/monitoring/status: no `sources` array in {}",
+            clip(&o.monitoring.to_string())
+        ));
+    }
     // The whole event log, following the cursor.
     let mut cursor: Option<String> = None;
     for _ in 0..1000 {
@@ -194,8 +200,16 @@ pub async fn observe(hie: &Hie) -> InstObs {
                 o.records_complete = false;
                 continue;
             };
+            let Some(page) = v["records"].as_array().cloned() else {
+                errs.push(format!(
+                    "GET /api/records?file_id={id}: no `records` array in {}",
+                    clip(&v.to_string())
+                ));
+                o.records_complete = false;
+                continue;
+            };
             let mut details = Vec::new();
-            for r in v["records"].as_array().cloned().unwrap_or_default() {
+            for r in page {
                 if let Some(rid) = r["id"].as_i64()
                     && let Some(d) = read(&api, &format!("/api/records/{rid}"), errs).await
                 {
@@ -1205,4 +1219,34 @@ pub fn processes_under(dir: &std::path::Path) -> Vec<String> {
 /// Turns violations into failures.
 pub fn failures(v: Vec<Violation>) -> Vec<Failure> {
     v.into_iter().map(Violation::into_failure).collect()
+}
+
+/// Every oracle name a violation carries (`oracle:<name>` in a result), for
+/// checking `also` lists in `verify/expected_failures.toml`.
+pub const NAMES: &[&str] = &[
+    "credential_origin",
+    "error_hygiene",
+    "event_log",
+    "guard_reads",
+    "input_accounting",
+    "load_consistency",
+    "metrics",
+    "panic_in_log",
+    "process_hygiene",
+    "secret_canary",
+];
+
+#[cfg(test)]
+mod tests {
+    /// `NAMES` lists exactly the names this file gives its violations.
+    #[test]
+    fn names_match_the_violations() {
+        let re = regex::Regex::new(r#"Violation::new\(\s*"([a-z_]+)""#).unwrap();
+        let found: std::collections::BTreeSet<&str> = re
+            .captures_iter(include_str!("oracles.rs"))
+            .map(|c| c.get(1).unwrap().as_str())
+            .collect();
+        let listed: std::collections::BTreeSet<&str> = super::NAMES.iter().copied().collect();
+        assert_eq!(found, listed);
+    }
 }
