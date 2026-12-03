@@ -154,7 +154,16 @@ async fn a_clean_stop_of_the_engine_hands_its_sources_over_at_once() {
     // drops it when it goes, and the store must outlive the engine.
     let db = Db::open(&path).unwrap();
     let log = std::fs::File::create(root.join("hie.log")).unwrap();
-    let mut engine = std::process::Command::new(env!("CARGO_BIN_EXE_hie"))
+    // Nothing of the environment the tests run in reaches the engine but the
+    // path and the test store, which maps this store's path to the same schema.
+    let mut engine = std::process::Command::new(env!("CARGO_BIN_EXE_hie"));
+    engine.env_clear();
+    for name in ["PATH", "HIE_TEST_DATABASE_URL"] {
+        if let Some(value) = std::env::var_os(name) {
+            engine.env(name, value);
+        }
+    }
+    let mut engine = engine
         .arg("--config")
         .arg(root.join("hie.yaml"))
         .arg("run")
@@ -164,10 +173,6 @@ async fn a_clean_stop_of_the_engine_hands_its_sources_over_at_once() {
         )
         .env("HIE_INSTANCE_ID", "a")
         .env("HIE_LOG", "info")
-        .env_remove("HIE_CONFIG")
-        .env_remove("HIE_RUNTIME_URL")
-        .env_remove("HIE_DATABASE_URL")
-        .env_remove("HIE_AUTH_ENABLED")
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
@@ -183,6 +188,7 @@ async fn a_clean_stop_of_the_engine_hands_its_sources_over_at_once() {
     }
     // Held by a running engine, the source is not another instance's to take.
     assert!(!db.acquire_lease("lab", "b", 60_000).unwrap());
+    let held_until = db.lease("lab").unwrap().unwrap().until;
 
     // SAFETY: a signal to the engine this test started.
     unsafe { libc::kill(engine.id() as libc::pid_t, libc::SIGTERM) };
@@ -200,6 +206,10 @@ async fn a_clean_stop_of_the_engine_hands_its_sources_over_at_once() {
     assert!(status.success(), "{status:?}\n{}", log());
     // The lease, taken for 30 s, was released: another instance takes the
     // source at once instead of waiting for it to lapse.
+    assert!(
+        hie::db::now_ms() < held_until,
+        "the lease could have lapsed meanwhile"
+    );
     assert!(
         db.acquire_lease("lab", "b", 60_000).unwrap(),
         "the stopped engine still holds the source:\n{}",

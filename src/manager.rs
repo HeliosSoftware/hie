@@ -484,14 +484,23 @@ impl SourceManager {
         for task in by_source.values().flatten() {
             task.abort.abort();
         }
+        // Each source is released as soon as its runners have ended, not
+        // after a source listed before it.
         let deadline = tokio::time::Instant::now() + wait;
+        let mut ending = tokio::task::JoinSet::new();
+        for (id, mut tasks) in by_source {
+            ending.spawn(async move {
+                let ended = tokio::time::timeout_at(deadline, all_ended(&mut tasks))
+                    .await
+                    .is_ok();
+                (id, ended)
+            });
+        }
         let instance = crate::pipeline::instance_id();
         let mut left = Vec::new();
-        for (id, mut tasks) in by_source {
-            if tokio::time::timeout_at(deadline, all_ended(&mut tasks))
-                .await
-                .is_err()
-            {
+        while let Some(joined) = ending.join_next().await {
+            let (id, ended) = joined.context("waiting for a runner to stop")?;
+            if !ended {
                 tracing::warn!(feed = %id, "the runner did not stop within {}; the source's lease is left to lapse", crate::pipeline::human(wait));
                 left.push(id);
                 continue;
@@ -502,6 +511,7 @@ impl SourceManager {
             }
         }
         if !left.is_empty() {
+            left.sort();
             anyhow::bail!(
                 "the lease of {} was not released: another instance takes the source once its lease lapses",
                 left.join(", ")

@@ -144,7 +144,8 @@ async fn main() -> Result<()> {
     // The transform workers run in process groups of their own, so a signal to
     // the engine does not reach them: the engine stops on it instead of dying.
     // Its runners are stopped and their sources' leases released, so another
-    // instance on the store takes them at once; returning from here then drops
+    // instance on the store takes each source at its next pass; returning from
+    // here then drops
     // every runner and call, which kills each worker's group and removes its
     // run directory.
     tokio::select! {
