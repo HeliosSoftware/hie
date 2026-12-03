@@ -207,13 +207,13 @@ async fn a_clean_stop_of_the_engine_hands_its_sources_over_at_once() {
     // The lease, taken for 30 s, was released: another instance takes the
     // source at once instead of waiting for it to lapse.
     assert!(
-        hie::db::now_ms() < held_until,
-        "the lease could have lapsed meanwhile"
-    );
-    assert!(
         db.acquire_lease("lab", "b", 60_000).unwrap(),
         "the stopped engine still holds the source:\n{}",
         log()
+    );
+    assert!(
+        hie::db::now_ms() < held_until,
+        "the lease could have lapsed before it was taken"
     );
     assert_eq!(db.lease("lab").unwrap().unwrap().owner, "b");
 }
