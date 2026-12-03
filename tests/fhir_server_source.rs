@@ -387,8 +387,13 @@ async fn issue(State(g): State<Guard>) -> (StatusCode, Json<Value>) {
     )
 }
 
-/// `None` when the token is accepted, otherwise the status to refuse it with.
-fn admit(g: &Guard, headers: &HeaderMap, uri: &axum::http::Uri) -> Option<StatusCode> {
+/// `None` when the token is accepted, otherwise the refusal, which names the
+/// request it answers (`refusal-{n}`, `n` counting from 0).
+fn admit(
+    g: &Guard,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Option<(StatusCode, Json<Value>)> {
     let mut g = g.lock().unwrap();
     let bearer = headers
         .get("authorization")
@@ -401,11 +406,19 @@ fn admit(g: &Guard, headers: &HeaderMap, uri: &axum::http::Uri) -> Option<Status
         && !g.revoked.contains(&bearer);
     g.seen.push(bearer);
     g.uris.push(uri.to_string());
-    match (ok, g.forbid) {
-        (true, _) => None,
-        (false, false) => Some(StatusCode::UNAUTHORIZED),
-        (false, true) => Some(StatusCode::FORBIDDEN),
+    if ok {
+        return None;
     }
+    let status = if g.forbid {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::UNAUTHORIZED
+    };
+    let id = format!("refusal-{}", g.seen.len() - 1);
+    Some((
+        status,
+        Json(json!({"resourceType": "OperationOutcome", "id": id})),
+    ))
 }
 
 async fn guarded_metadata(
@@ -413,8 +426,8 @@ async fn guarded_metadata(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> (StatusCode, Json<Value>) {
-    if let Some(status) = admit(&g, &headers, &uri) {
-        return (status, Json(json!({"resourceType": "OperationOutcome"})));
+    if let Some(refusal) = admit(&g, &headers, &uri) {
+        return refusal;
     }
     (
         StatusCode::OK,
@@ -427,8 +440,8 @@ async fn guarded_search(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> (StatusCode, Json<Value>) {
-    if let Some(status) = admit(&g, &headers, &uri) {
-        return (status, Json(json!({"resourceType": "OperationOutcome"})));
+    if let Some(refusal) = admit(&g, &headers, &uri) {
+        return refusal;
     }
     let patient = resource("Patient", "p1", "2026-10-01T10:00:00Z");
     (
@@ -507,8 +520,13 @@ async fn a_refused_token_is_dropped_and_the_request_sent_once_more_with_a_fresh_
     // loop, and the pass fails with its 401. That token is dropped as well, so
     // the next pass starts with another one.
     guard.lock().unwrap().refuse_all = true;
+    // The error is the second refusal's.
     let err = source.list().await.unwrap_err();
-    assert!(format!("{err:#}").contains("401"), "{err:#}");
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("answered 401") && err.contains("refusal-8"),
+        "{err}"
+    );
     assert_eq!(guard.lock().unwrap().issued, ["t1", "t2", "t3", "t4"]);
     assert_eq!(seen_since(&guard, 7), ["t3", "t4"]);
     guard.lock().unwrap().refuse_all = false;
@@ -535,7 +553,7 @@ async fn a_refused_token_is_dropped_and_the_request_sent_once_more_with_a_fresh_
     ))
     .unwrap();
     let err = fixed.list().await.unwrap_err();
-    assert!(format!("{err:#}").contains("401"), "{err:#}");
+    assert!(format!("{err:#}").contains("answered 401"), "{err:#}");
     assert_eq!(seen_since(&guard, 12), ["fixed-token"]);
     assert_eq!(guard.lock().unwrap().issued.len(), 6);
 }
