@@ -163,22 +163,26 @@ impl TokenSource {
             .map_err(reqwest::Error::without_url)
             .context("cannot reach the token endpoint")?;
         let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("token endpoint answer cut short")?;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             bail!(
                 "token endpoint answered {status} for client {}: {}",
                 self.settings.client_id,
-                redact(&body, &self.settings.client_secret)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
+                refusal_reason(&body)
             );
         }
-        let body: TokenResponse = response
-            .json()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("token endpoint answered without an access_token")?;
+        // A body that does not parse is named by its length: serde's message
+        // would quote the value it refused, which may be the secret.
+        let body: TokenResponse = serde_json::from_slice(&body).map_err(|_| {
+            anyhow::anyhow!(
+                "token endpoint answered without an access_token (a body of {} bytes)",
+                body.len()
+            )
+        })?;
         tracing::debug!(
             client = %self.settings.client_id,
             expires_in = body.expires_in,
@@ -191,20 +195,23 @@ impl TokenSource {
     }
 }
 
-/// `body` with the client secret replaced, as sent and form-encoded, should the
-/// token endpoint repeat it. Done before the body is cut, so a secret across the
-/// cut leaves nothing of itself either.
-fn redact(body: &str, secret: &str) -> String {
-    if secret.is_empty() {
-        return body.to_string();
-    }
-    let encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
-    let body = body.replace(secret, "<redacted>");
-    if encoded == secret {
-        body
-    } else {
-        body.replace(&encoded, "<redacted>")
-    }
+/// The OAuth2 error code of a refusal (RFC 6749, section 5.2), or the body's
+/// length. Nothing else of the answer is kept: a provider may repeat the client
+/// secret in it, escaped in ways no search for the secret would find.
+fn refusal_reason(body: &[u8]) -> String {
+    const CODES: [&str; 6] = [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ];
+    let code = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .filter(|code| CODES.contains(&code.as_str()));
+    code.unwrap_or_else(|| format!("a body of {} bytes", body.len()))
 }
 
 #[cfg(test)]
@@ -212,14 +219,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_body_loses_the_secret_as_sent_and_form_encoded() {
-        let secret = "s3cr3t +/=&";
-        let body = "secret s3cr3t +/=& or s3cr3t+%2B%2F%3D%26, again s3cr3t +/=&";
+    fn a_refusal_keeps_only_its_oauth2_error_code() {
+        let reason = |body: &str| refusal_reason(body.as_bytes());
         assert_eq!(
-            redact(body, secret),
-            "secret <redacted> or <redacted>, again <redacted>"
+            reason(r#"{"error": "invalid_client", "error_description": "secret s3cr3t is wrong"}"#),
+            "invalid_client"
         );
-        assert_eq!(redact("nothing here", ""), "nothing here");
+        assert_eq!(reason(r#"{"error": "s3cr3t"}"#), "a body of 19 bytes");
+        assert_eq!(reason("client_secret=s3cr3t"), "a body of 20 bytes");
+        assert_eq!(reason(""), "a body of 0 bytes");
     }
 
     #[test]
