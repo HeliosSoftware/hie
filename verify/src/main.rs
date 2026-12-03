@@ -905,14 +905,16 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     }
     // A difference is a failure of the candidate's run (unless the diff is
     // not strict), in every report format.
-    let mut unwritten = Vec::new();
+    let mut changed = BTreeSet::new();
     for f in &findings {
-        if let Some(r) = report
+        if let Some((i, r)) = report
             .results
             .iter_mut()
+            .enumerate()
             .rev()
-            .find(|r| r.scenario == f.scenario && r.profile == f.profile)
+            .find(|(_, r)| r.scenario == f.scenario && r.profile == f.profile)
         {
+            changed.insert(i);
             let mut failure = report::Failure::new(
                 report::FailureKind::DiffRegression,
                 format!("transcript {} differs from the baseline", f.transcript),
@@ -926,23 +928,28 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
             } else {
                 r.failures.push(failure);
             }
-            // The run's artifact directory keeps the result as reported,
-            // replaced whole (a failed write leaves the old one, noted).
-            if !r.artifact_dir.is_empty() {
-                let path = Path::new(&r.artifact_dir).join("result.json");
-                let tmp = path.with_extension("json.tmp");
-                let written = serde_json::to_vec_pretty(&*r)
-                    .map_err(std::io::Error::other)
-                    .and_then(|b| std::fs::write(&tmp, b))
-                    .and_then(|()| std::fs::rename(&tmp, &path));
-                if let Err(e) = written {
-                    let _ = std::fs::remove_file(&tmp);
-                    unwritten.push(format!(
-                        "{}: could not update with the diff result: {e}",
-                        path.display()
-                    ));
-                }
-            }
+        }
+    }
+    // Each changed run's artifact directory keeps the result as reported,
+    // written once with all its differences and replaced whole (a failed
+    // write leaves the old one, noted).
+    let mut unwritten = Vec::new();
+    for r in changed.iter().map(|&i| &report.results[i]) {
+        if r.artifact_dir.is_empty() {
+            continue;
+        }
+        let path = Path::new(&r.artifact_dir).join("result.json");
+        let tmp = path.with_extension("json.tmp");
+        let written = serde_json::to_vec_pretty(r)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&tmp, b))
+            .and_then(|()| std::fs::rename(&tmp, &path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            unwritten.push(format!(
+                "{}: could not update with the diff result: {e}",
+                path.display()
+            ));
         }
     }
     report.notes.extend(unwritten);
