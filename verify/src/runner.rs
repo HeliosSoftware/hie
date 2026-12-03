@@ -281,19 +281,33 @@ pub async fn run_one(
     );
     let run = s.run.clone().expect("run fn");
     let owned = Arc::new(crate::fakes::Owned::default());
+    // A panic in the scenario is caught here, so its instances, stand-ins
+    // and database still go through the teardown below.
     let body = tokio::time::timeout(
         s.budget,
-        crate::fakes::scoped(owned.clone(), run(cx.clone())),
+        futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(crate::fakes::scoped(
+            owned.clone(),
+            run(cx.clone()),
+        ))),
     )
     .await;
     let mut failures: Vec<Failure> = Vec::new();
     let mut setup_error = false;
     match body {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
             let f = report::classify(&e);
             setup_error = f.kind == FailureKind::Setup;
             failures.push(f);
+        }
+        Ok(Err(panic)) => {
+            let what = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a non-string payload".into());
+            setup_error = true;
+            failures.push(Failure::setup(format!("the scenario panicked: {what}")));
         }
         Err(_) => failures.push(Failure::timeout(format!(
             "the scenario did not finish within its budget of {:?}",

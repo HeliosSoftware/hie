@@ -370,7 +370,9 @@ impl Owned {
     /// Closes every listener and every open connection of the scenario's
     /// stand-ins (a connection held by a `Hang` fault included).
     pub fn stop_all(&self) {
-        for s in self.stops.lock().unwrap().drain(..) {
+        // Also called while unwinding (Drop): a poisoned lock still stops.
+        let mut stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
+        for s in stops.drain(..) {
             let _ = s.send(true);
         }
     }

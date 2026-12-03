@@ -507,17 +507,30 @@ pub fn evaluate(
     pairs: Option<&BTreeSet<(String, String)>>,
 ) -> Coverage {
     // (scenario capability, profile) -> passing assertion names
+    // and, for the lanes, (lane, capability, profile) -> the same: a lane's
+    // capability counts only that lane's runs.
     let mut passing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut by_lane: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
     for rep in reports {
+        let lane = rep.tier.clone().unwrap_or_default();
         for r in &rep.results {
             if r.status != Status::Pass {
                 continue;
             }
             for cap in &r.capabilities {
-                let e = passing.entry((cap.clone(), r.profile.clone())).or_default();
-                for a in r.assertions.iter().filter(|a| a.passed) {
-                    e.insert(a.name.clone());
-                }
+                let names = r
+                    .assertions
+                    .iter()
+                    .filter(|a| a.passed)
+                    .map(|a| a.name.clone());
+                passing
+                    .entry((cap.clone(), r.profile.clone()))
+                    .or_default()
+                    .extend(names.clone());
+                by_lane
+                    .entry((lane.clone(), cap.clone(), r.profile.clone()))
+                    .or_default()
+                    .extend(names);
             }
         }
     }
@@ -550,7 +563,10 @@ pub fn evaluate(
                 continue;
             }
             total += 1;
-            let have = passing.get(&(cap.id.clone(), p.clone()));
+            let have = match &cap.judged_by {
+                Some(l) => by_lane.get(&(l.clone(), cap.id.clone(), p.clone())),
+                None => passing.get(&(cap.id.clone(), p.clone())),
+            };
             let missing: Vec<&String> = cap
                 .assertions
                 .iter()

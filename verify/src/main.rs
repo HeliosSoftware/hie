@@ -153,7 +153,13 @@ struct DiffArgs {
     allow_diff: Option<PathBuf>,
     /// Zero differences unless allowed (the default, for refactors);
     /// `--strict-diff=false` reports differences without failing on them.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
     strict_diff: bool,
 }
 
@@ -483,17 +489,33 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
     let dir = repo
         .join("target/hie-verify/archives")
         .join(format!("{stem}-{}", &digest[..16]));
-    if !dir.join("hie").is_file() {
-        std::fs::create_dir_all(&dir)?;
-        let st = std::process::Command::new("tar")
-            .arg("-xzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&dir)
-            .arg("--strip-components=1")
-            .status()?;
-        if !st.success() {
-            bail!("could not unpack {}", archive.display());
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    // Unpacked beside it and renamed into place whole, so a failed or
+    // concurrent unpack never leaves a cache entry half filled.
+    let tmp = dir.with_extension(format!("unpacking-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let st = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(&tmp)
+        .arg("--strip-components=1")
+        .status()?;
+    if !st.success() || !tmp.join("hie").is_file() || !tmp.join("hie_runtime").is_dir() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!(
+            "could not unpack {} (or it holds no hie and hie_runtime/)",
+            archive.display()
+        );
+    }
+    if std::fs::rename(&tmp, &dir).is_err() {
+        // Another run published the same archive first.
+        let _ = std::fs::remove_dir_all(&tmp);
+        if !dir.is_dir() {
+            bail!("could not place the unpacked {}", archive.display());
         }
     }
     Ok(dir)
@@ -643,18 +665,45 @@ async fn run_cmd(
             }
         );
     }
-    // The (capability, profile) pairs this selection can cover: the coverage
-    // check after the run judges these and no others.
+    // The (capability, profile) pairs the coverage check after the run
+    // judges. A tier that runs its profiles whole (full, container,
+    // real-services, elapsed) and a lane answer for every capability the
+    // catalog requires of them, so a scenario dropped from the registry
+    // shows; smoke and core run part of a profile and answer for the
+    // capabilities their scenarios name.
     let catalog = coverage::Catalog::load(repo)?;
-    let pairs: BTreeSet<(String, String)> = items
-        .iter()
-        .flat_map(|(s, p)| {
-            s.capabilities
-                .iter()
-                .map(move |c| (c.to_string(), p.name().to_string()))
-        })
-        .filter(|(c, _)| catalog.judged_by(c) == lane)
-        .collect();
+    let partial = lane.is_none() && matches!(tier, Tier::Smoke | Tier::Core);
+    let pairs: BTreeSet<(String, String)> = if partial {
+        // Only the capabilities this selection runs whole: every scenario
+        // that names one on that profile is selected (a capability's
+        // assertions may be spread over scenarios of several tiers).
+        let chosen: BTreeSet<(&str, Profile)> = items.iter().map(|(s, p)| (s.id, *p)).collect();
+        items
+            .iter()
+            .flat_map(|(s, p)| s.capabilities.iter().map(move |c| (*c, *p)))
+            .filter(|(c, p)| {
+                catalog.judged_by(c).is_none()
+                    && reg
+                        .scenarios
+                        .iter()
+                        .filter(|s| s.profiles.contains(p) && s.capabilities.contains(c))
+                        .all(|s| chosen.contains(&(s.id, *p)))
+            })
+            .map(|(c, p)| (c.to_string(), p.name().to_string()))
+            .collect()
+    } else {
+        catalog
+            .capability
+            .iter()
+            .filter(|c| c.judged_by.as_deref() == lane)
+            .flat_map(|c| {
+                c.profiles
+                    .iter()
+                    .filter(|p| profiles.iter().any(|q| q.name() == p.as_str()))
+                    .map(move |p| (c.id.clone(), p.clone()))
+            })
+            .collect()
+    };
     let started = Instant::now();
     let (results, _) = runner::run_all(env.clone(), items, &opts).await;
     let mut notes = Vec::new();
@@ -676,12 +725,10 @@ async fn run_cmd(
     // Results feed `coverage`, one file per tier (or lane) and profile set.
     let tag = if explicit {
         "selection".to_string()
-    } else if let Some(l) = lane {
-        l.to_string()
     } else {
         format!(
             "{}-{}",
-            tier.name(),
+            lane.unwrap_or(tier.name()),
             profiles
                 .iter()
                 .map(|p| p.name())
@@ -720,6 +767,9 @@ async fn run_cmd(
 async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     let reg = Registry::all();
     let (tier, items) = select(&reg, &sel)?;
+    if items.is_empty() {
+        bail!("the selection holds no scenario");
+    }
     let format = Format::parse(&sel.format).context("--format")?;
     let profiles: BTreeSet<Profile> = items.iter().map(|(_, p)| *p).collect();
     let allow = diff::load_allow(d.allow_diff.as_deref())?;
@@ -770,8 +820,13 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     let (cand_results, cand_tr) = runner::run_all(cand_env.clone(), items, &opts).await;
     // A run that did not pass on the baseline has no transcript to compare
     // with: the candidate's is new there (it must still pass on its own).
-    for b in base_results.iter().filter(|b| !b.ok()) {
-        base_tr.remove(&format!("{}/{}", b.scenario, b.profile));
+    // With --retries, the last attempt of each run decides.
+    let mut last: std::collections::BTreeMap<String, bool> = Default::default();
+    for b in &base_results {
+        last.insert(format!("{}/{}", b.scenario, b.profile), b.ok());
+    }
+    for (key, _) in last.iter().filter(|(_, ok)| !**ok) {
+        base_tr.remove(key);
     }
     let (findings, only) = diff::compare(&base_tr, &cand_tr, &allow);
     // The baseline is not the oracle: the candidate must pass on its own.
@@ -793,7 +848,46 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     for o in &only {
         report.notes.push(o.clone());
     }
+    // A difference is a failure of the candidate's run (unless the diff is
+    // not strict), in every report format.
+    for f in &findings {
+        if let Some(r) = report
+            .results
+            .iter_mut()
+            .rev()
+            .find(|r| r.scenario == f.scenario && r.profile == f.profile)
+        {
+            let mut failure = report::Failure::new(
+                report::FailureKind::DiffRegression,
+                format!("transcript {} differs from the baseline", f.transcript),
+            );
+            failure.json_diff = f.differences.clone();
+            r.failures.push(failure);
+            if d.strict_diff && r.ok() {
+                r.status = report::Status::Fail;
+            }
+        }
+    }
     let mut code = report.exit_code();
+    // A baseline that could not run, or nothing compared at all, is not a
+    // clean diff.
+    let base_errors = base_results
+        .iter()
+        .filter(|b| b.status == report::Status::Error)
+        .count();
+    if base_errors > 0 {
+        report.notes.push(format!(
+            "the baseline could not run {base_errors} scenario run(s): the diff is incomplete"
+        ));
+        code = code.max(2);
+    }
+    let compared = cand_tr.keys().filter(|k| base_tr.contains_key(*k)).count();
+    if compared == 0 {
+        report
+            .notes
+            .push("no scenario run was compared with the baseline".into());
+        code = code.max(2);
+    }
     if !findings.is_empty() {
         say(format!(
             "\n{} transcript difference(s) against the baseline:",
@@ -807,9 +901,6 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
             for line in f.differences.iter().take(30) {
                 say(format!("      {line}"));
             }
-        }
-        if d.strict_diff {
-            code = code.max(1);
         }
     }
     let _ = std::fs::write(

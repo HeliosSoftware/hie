@@ -59,9 +59,11 @@ and `no-secrets`, `coverage --strict` on those three runs' results and, on
 pull requests, `diff --baseline <base SHA>`; the image job runs `container`;
 `.github/workflows/verify-nightly.yml` runs `real-services`, `upgrade --from
 v0.3.0` and `elapsed`. A run without `--no-coverage` (and without `-s` or
-`--capability`) then checks the capabilities its scenarios name, on the
-profiles they ran on; a bare `coverage --strict` judges the whole catalog
-against every results file.
+`--capability`) then checks coverage: `full`, `container`, `real-services`,
+`elapsed` and `upgrade` against everything the catalog requires of the
+profiles they ran; `smoke` and `core` against the capabilities they run whole
+(every scenario naming one is selected). A bare `coverage --strict` judges
+the whole catalog against every results file.
 
 ### Useful flags
 
@@ -267,8 +269,10 @@ cryptographic tests stay.
 
 ## Historical replay
 
-The full tier (SQLite and PostgreSQL, 486 runs) was replayed against the
-binaries of two earlier releases, built by `diff`'s baseline cache:
+The full tier (SQLite and PostgreSQL, 486 runs) of this tool as of commit
+`1168001` was replayed against the binaries of two earlier releases, built by
+`diff`'s baseline cache (later oracles, such as `guard_reads`, would fail more
+of the v0.2.0 runs, which has no `/api/events`):
 
 | Release | Passed | Failed | Expected failures | Setup errors |
 |---|---|---|---|---|

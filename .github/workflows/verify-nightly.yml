@@ -1,8 +1,8 @@
 name: Verify (nightly)
 
 # The lanes of `cargo verify` that are too slow or too heavy for every pull
-# request: the pinned real services (verify/services/), a store written by the
-# previous release, and real elapsed time. Each run reports with --retries 0,
+# request: the pinned real services (verify/services/), a store written by an
+# older release (v0.3.0), and real elapsed time. Each run reports with --retries 0,
 # so a failure is a failure.
 on:
   schedule:
@@ -57,7 +57,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: A store written by the previous release
+      - name: A store written by v0.3.0
         run: cargo verify upgrade --from v0.3.0 --profile sqlite --profile postgres --retries 0
       - name: Keep the failing runs' artifacts
         if: failure()

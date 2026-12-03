@@ -169,12 +169,19 @@ pub struct AllowedDelta {
     pub profile: Option<String>,
     /// A JSON path prefix in the transcript (`golden.hfs_requests[0].body`).
     pub field: String,
-    #[serde(default)]
+    /// The exact baseline value (absent: any; `null`: JSON null).
+    #[serde(default, deserialize_with = "present")]
     pub old: Option<Value>,
-    #[serde(default)]
+    /// The exact candidate value (absent: any; `null`: JSON null).
+    #[serde(default, deserialize_with = "present")]
     pub new: Option<Value>,
     #[serde(default)]
     pub reason: String,
+}
+
+/// A field that is present is `Some`, even when it is `null`.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -287,6 +294,13 @@ pub fn resolve_baseline(
     } else {
         PathBuf::from(spec)
     };
+    // A prebuilt baseline is one build: the no-secrets profile needs its
+    // own, which only a ref can provide.
+    if features_off && p.exists() {
+        bail!(
+            "--baseline {spec}: the no-secrets profile needs a --no-default-features build; give a git ref, or leave the no-secrets profile out"
+        );
+    }
     if p.is_file() {
         let bundle = p
             .parent()
@@ -327,6 +341,8 @@ pub fn resolve_baseline(
                 &sha,
             ])
             .current_dir(repo)
+            // Its summary would land in a JSON report on stdout.
+            .stdout(std::process::Stdio::null())
             .status()?;
         if !st.success() {
             bail!("could not check out {sha} into {}", tree.display());
@@ -408,5 +424,20 @@ mod tests {
         assert!(allowed(&any, "s", "sqlite", "t", &d("$.a.b", 3, 4)));
         assert!(allowed(&any, "s", "sqlite", "t", &d("$.a[2]", 3, 4)));
         assert!(!allowed(&any, "s", "sqlite", "u", &d("$.a", 3, 4)));
+    }
+
+    /// `old: null` in the YAML means the value null, not any value.
+    #[test]
+    fn explicit_null_is_a_value() {
+        let f: AllowFile =
+            serde_yaml::from_str("allow:\n  - {scenario: s, field: t.a, old: null}\n").unwrap();
+        assert_eq!(f.allow[0].old, Some(Value::Null));
+        assert_eq!(f.allow[0].new, None);
+        let d = Delta {
+            path: "$.a".into(),
+            old: Some(1.into()),
+            new: Some(2.into()),
+        };
+        assert!(!allowed(&f, "s", "sqlite", "t", &d));
     }
 }

@@ -68,11 +68,15 @@ pub async fn observe(hie: &Hie) -> InstObs {
     if !hie.is_running().await {
         return o;
     }
-    o.reachable = hie
-        .get("/health")
-        .await
-        .map(|r| r.status == 200)
-        .unwrap_or(false);
+    // A running instance that does not answer /health is a violation: the
+    // oracles below would otherwise have nothing to read.
+    match hie.get("/health").await {
+        Ok(r) if r.status == 200 => o.reachable = true,
+        Ok(r) => o
+            .read_errors
+            .push(format!("GET /health answered {}", r.status)),
+        Err(e) => o.read_errors.push(format!("GET /health: {e:#}")),
+    }
     if !o.reachable {
         return o;
     }
@@ -89,19 +93,27 @@ pub async fn observe(hie: &Hie) -> InstObs {
         let Some(v) = read(&api, &path, errs).await else {
             break;
         };
-        o.loads
-            .extend(v["loads"].as_array().cloned().unwrap_or_default());
+        let Some(page) = v["loads"].as_array() else {
+            errs.push(format!(
+                "GET {path}: no `loads` array in {}",
+                clip(&v.to_string())
+            ));
+            break;
+        };
+        o.loads.extend(page.iter().cloned());
         match v["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => break,
         }
     }
     if let Some(v) = read(&api, "/api/sources", errs).await {
-        o.sources = v
-            .as_array()
-            .cloned()
-            .or_else(|| v["sources"].as_array().cloned())
-            .unwrap_or_default();
+        match v.as_array().or_else(|| v["sources"].as_array()) {
+            Some(a) => o.sources = a.clone(),
+            None => errs.push(format!(
+                "GET /api/sources: no sources array in {}",
+                clip(&v.to_string())
+            )),
+        }
     }
     o.monitoring = read(&api, "/api/monitoring/status", errs)
         .await
@@ -116,8 +128,14 @@ pub async fn observe(hie: &Hie) -> InstObs {
         let Some(v) = read(&api, &path, errs).await else {
             break;
         };
-        o.events
-            .extend(v["events"].as_array().cloned().unwrap_or_default());
+        let Some(page) = v["events"].as_array() else {
+            errs.push(format!(
+                "GET {path}: no `events` array in {}",
+                clip(&v.to_string())
+            ));
+            break;
+        };
+        o.events.extend(page.iter().cloned());
         if let Some(c) = v["next_cursor"].as_str() {
             o.event_cursors.push(c.to_string());
             cursor = Some(c.to_string());
@@ -135,8 +153,14 @@ pub async fn observe(hie: &Hie) -> InstObs {
         let Some(v) = read(&api, &path, errs).await else {
             break;
         };
-        o.alerts
-            .extend(v["alerts"].as_array().cloned().unwrap_or_default());
+        let Some(page) = v["alerts"].as_array() else {
+            errs.push(format!(
+                "GET {path}: no `alerts` array in {}",
+                clip(&v.to_string())
+            ));
+            break;
+        };
+        o.alerts.extend(page.iter().cloned());
         match v["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => break,
@@ -208,8 +232,8 @@ impl Violation {
 pub async fn check_all(cx: &Ctx, obs: &[InstObs]) -> Vec<Violation> {
     let s = cx.scenario().clone();
     let mut v = Vec::new();
-    for o in obs.iter().filter(|o| o.reachable) {
-        // An oracle over data the guard could not read would pass vacuously.
+    // An oracle over data the guard could not read would pass vacuously.
+    for o in obs {
         for e in &o.read_errors {
             v.push(Violation::new(
                 "guard_reads",
@@ -219,6 +243,8 @@ pub async fn check_all(cx: &Ctx, obs: &[InstObs]) -> Vec<Violation> {
                 ),
             ));
         }
+    }
+    for o in obs.iter().filter(|o| o.reachable) {
         input_accounting(cx, o, &s, &mut v);
         if !s.allows(&Allow::CountMismatch) {
             load_consistency(o, &mut v);
@@ -987,7 +1013,7 @@ fn panics_in_logs(cx: &Ctx, v: &mut Vec<Violation>) {
         for line in h.log().snapshot() {
             if line.contains("panicked at") {
                 v.push(Violation::new(
-                    "error_hygiene",
+                    "panic_in_log",
                     format!("{} panicked: {}", h.name(), clip(&line)),
                 ));
                 break;
