@@ -486,8 +486,11 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().trim_end_matches(".tar.gz").to_string())
         .unwrap_or_else(|| "archive".into());
+    // `v2`: entries with a completion marker, published under a lock. An
+    // earlier build's entries (no marker, no lock) stay where they are, so
+    // a run of it still using one is not disturbed.
     let dir = repo
-        .join("target/hie-verify/archives")
+        .join("target/hie-verify/archives/v2")
         .join(format!("{stem}-{}", &digest[..16]));
     let name = dir
         .file_name()
@@ -533,10 +536,24 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
         .arg(&tmp)
         .arg("--strip-components=1")
         .status()?;
-    if !st.success() || std::fs::write(tmp.join(DONE), &digest).is_err() || !whole(&tmp) {
+    if !st.success() || !tmp.join("hie").is_file() || !tmp.join("hie_runtime").is_dir() {
         let _ = std::fs::remove_dir_all(&tmp);
         bail!(
             "could not unpack {} (or it holds no hie and hie_runtime/)",
+            archive.display()
+        );
+    }
+    // A new file of this run's own: an archive carrying a file or link of
+    // that name is refused, never written through.
+    let marked = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp.join(DONE))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, digest.as_bytes()));
+    if let Err(e) = marked {
+        let _ = std::fs::remove_dir_all(&tmp);
+        bail!(
+            "could not mark the unpacked {} complete: {e}",
             archive.display()
         );
     }
@@ -888,6 +905,7 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     }
     // A difference is a failure of the candidate's run (unless the diff is
     // not strict), in every report format.
+    let mut unwritten = Vec::new();
     for f in &findings {
         if let Some(r) = report
             .results
@@ -908,15 +926,26 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
             } else {
                 r.failures.push(failure);
             }
-            // The run's artifact directory keeps the result as reported.
+            // The run's artifact directory keeps the result as reported,
+            // replaced whole (a failed write leaves the old one, noted).
             if !r.artifact_dir.is_empty() {
-                let _ = std::fs::write(
-                    Path::new(&r.artifact_dir).join("result.json"),
-                    serde_json::to_vec_pretty(&*r).unwrap_or_default(),
-                );
+                let path = Path::new(&r.artifact_dir).join("result.json");
+                let tmp = path.with_extension("json.tmp");
+                let written = serde_json::to_vec_pretty(&*r)
+                    .map_err(std::io::Error::other)
+                    .and_then(|b| std::fs::write(&tmp, b))
+                    .and_then(|()| std::fs::rename(&tmp, &path));
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&tmp);
+                    unwritten.push(format!(
+                        "{}: could not update with the diff result: {e}",
+                        path.display()
+                    ));
+                }
             }
         }
     }
+    report.notes.extend(unwritten);
     // A run the baseline cannot start (a scenario for a new configuration
     // key, say) is reported as new; a profile where no transcript at all was
     // compared means the baseline is unusable there: an error result in the
