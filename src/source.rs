@@ -1356,6 +1356,23 @@ mod tests {
     use object_store::PutPayload;
     use object_store::memory::InMemory;
 
+    #[test]
+    fn a_message_is_settled_once_every_object_it_announced_is_done() {
+        let notifications = Notifications {
+            announced: vec![
+                ("m1".into(), Some("a".into())),
+                ("m1".into(), Some("b".into())),
+                ("m2".into(), Some("b".into())),
+                ("m3".into(), None),
+                ("m4".into(), Some("c".into())),
+            ],
+        };
+        let done: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+        assert_eq!(notifications.settled(&done), ["m1", "m2", "m3"]);
+        let only_a: HashSet<String> = ["a".to_string()].into();
+        assert_eq!(notifications.settled(&only_a), ["m3"]);
+    }
+
     #[tokio::test]
     async fn objects_are_listed_fetched_and_archived() {
         let store = Arc::new(InMemory::new());

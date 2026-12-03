@@ -342,6 +342,8 @@ async fn an_announced_key_that_is_not_an_object_path_is_skipped() {
 struct Refusing {
     inner: InMemory,
     refused: Mutex<Vec<String>>,
+    /// Keys whose read fails as an unreachable store's would.
+    broken: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Display for Refusing {
@@ -375,9 +377,15 @@ impl ObjectStore for Refusing {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         if self.refused.lock().unwrap().contains(&location.to_string()) {
+            return Err(object_store::Error::PermissionDenied {
+                path: location.to_string(),
+                source: "access denied".into(),
+            });
+        }
+        if self.broken.lock().unwrap().contains(&location.to_string()) {
             return Err(object_store::Error::Generic {
                 store: "Refusing",
-                source: "access denied".into(),
+                source: "connection reset".into(),
             });
         }
         self.inner.get_opts(location, options).await
@@ -549,11 +557,12 @@ async fn a_failed_pass_leaves_its_messages_in_the_queue() {
     assert_eq!(db.feed_counts("export").unwrap()["files"], 2);
 }
 
-/// An object that cannot be fetched holds back no other, on a full listing and
-/// on a pass that reads the queue: the rest are taken and their messages
-/// deleted, and only the unreadable object's message stays in the queue.
+/// An object the bucket refuses to hand over holds back no other, on a full
+/// listing and on a pass that reads the queue: the rest are taken and their
+/// messages deleted, and only the refused object's message stays in the queue.
+/// Any other failure to fetch stops the pass, its messages left in the queue.
 #[tokio::test]
-async fn an_object_that_cannot_be_fetched_holds_back_no_other() {
+async fn an_object_the_bucket_refuses_holds_back_no_other() {
     let Some(python) = python() else {
         eprintln!("skipping: no Python 3.9+ found");
         return;
@@ -613,4 +622,26 @@ async fn an_object_that_cannot_be_fetched_holds_back_no_other() {
         assert!(q.in_flight.is_empty() && q.waiting.is_empty());
     }
     assert_eq!(db.feed_counts("export").unwrap()["files"], 4);
+
+    // Reading e fails as if the bucket could not be reached: the pass stops
+    // there, f is not tried, and both messages stay until they come back.
+    put(&store.inner, "drops/e.ndjson", "e").await;
+    put(&store.inner, "drops/f.ndjson", "f").await;
+    store.broken.lock().unwrap().push("drops/e.ndjson".into());
+    {
+        let mut q = queue.lock().unwrap();
+        q.waiting.push(("m-e".into(), event("drops/e.ndjson", 40)));
+        q.waiting.push(("m-f".into(), event("drops/f.ndjson", 40)));
+    }
+    runner.tick().await.unwrap();
+    assert_eq!(urls.lock().unwrap().len(), 4);
+    assert_eq!(queue.lock().unwrap().deleted, ["m-d", "m-ac"]);
+    store.broken.lock().unwrap().clear();
+    visible_again(&queue);
+    runner.tick().await.unwrap();
+    assert_eq!(
+        urls.lock().unwrap()[4..],
+        ["Patient/e".to_string(), "Patient/f".to_string()]
+    );
+    assert_eq!(queue.lock().unwrap().deleted, ["m-d", "m-ac", "m-e", "m-f"]);
 }

@@ -586,8 +586,7 @@ impl FeedRunner {
             .map_err(|e| ScanError(Listing, e))?;
         // The objects this pass dealt with: taken, already taken, or gone.
         let mut done = HashSet::new();
-        // An object that cannot be fetched holds back no other: the pass goes on,
-        // and fails at the end with the first such error.
+        // The first object this pass could not fetch.
         let mut unfetched = None;
         for (key, name, size) in listed {
             // Someone else's bucket keeps what we took: known by name and size,
@@ -610,10 +609,18 @@ impl FeedRunner {
                     done.insert(key);
                     continue;
                 }
-                Err(e) => {
-                    tracing::warn!(feed = %self.feed.id, key, "object not fetched, will retry: {e:#}");
+                // An object the store refuses to hand over holds back no other:
+                // the pass goes on, and fails at the end.
+                Err(e) if is_refused(&e) => {
+                    tracing::warn!(feed = %self.feed.id, key, "object refused, will retry: {e:#}");
                     unfetched.get_or_insert(e);
                     continue;
+                }
+                // Anything else (the store unreachable, slow, failing) would fail
+                // every object after its retries: the pass stops here.
+                Err(e) => {
+                    unfetched.get_or_insert(e);
+                    break;
                 }
             };
             self.ingest(incoming)
@@ -621,17 +628,17 @@ impl FeedRunner {
                 .map_err(|e| ScanError(Taking, e))?;
             done.insert(key);
         }
-        // A message is deleted only once every object it announced was dealt with:
-        // the message of an object this pass could not fetch, and every message of
-        // a pass that failed before this, is delivered again.
-        source
-            .settle_notifications(&notifications, &done)
-            .await
-            .map_err(|e| ScanError(Notifications, e))?;
-        match unfetched {
-            Some(e) => Err(ScanError(Fetching, e)),
-            None => Ok(()),
+        // A message is deleted only once every object it announced was dealt with;
+        // any message left in the queue (that of an object this pass could not
+        // fetch, every message of a pass that failed before this) comes back.
+        let settled = source.settle_notifications(&notifications, &done).await;
+        if let Some(e) = unfetched {
+            if let Err(settling) = settled {
+                tracing::error!(feed = %self.feed.id, "acknowledging notifications failed: {settling:#}");
+            }
+            return Err(ScanError(Fetching, e));
         }
+        settled.map_err(|e| ScanError(Notifications, e))
     }
 
     /// Transforms and delivers at the same time: HFS takes each transformed
@@ -2033,6 +2040,19 @@ pub fn human(d: Duration) -> String {
 }
 
 /// Whether an error from a source says the object is not there any more.
+/// Whether the store refused to hand an object over (`403`, or a file the engine
+/// may not read): a matter of that object, not of the store.
+fn is_refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<object_store::Error>(),
+            Some(object_store::Error::PermissionDenied { .. })
+        ) || cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+    })
+}
+
 fn is_not_found(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         matches!(
