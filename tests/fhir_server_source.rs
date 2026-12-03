@@ -352,3 +352,190 @@ fn a_fhir_server_source_is_checked_on_resolve() {
     .unwrap();
     assert_eq!(ok.source.describe(), "http://x (Patient)");
 }
+
+/// A server with its own identity provider, which issues `t1`, `t2`, ... and
+/// whose tokens the server accepts until they are revoked, as when a client's
+/// tokens are rotated or revoked before they expire.
+#[derive(Default)]
+struct Guarded {
+    issued: Vec<String>,
+    revoked: Vec<String>,
+    /// Refuse every token, a fresh one too.
+    refuse_all: bool,
+    /// Answer a refused token with 403 rather than 401.
+    forbid: bool,
+    /// The token endpoint answers 500.
+    token_down: bool,
+    /// The bearer of each request the server got, in order.
+    seen: Vec<String>,
+    /// The path and query of each of those requests.
+    uris: Vec<String>,
+}
+
+type Guard = Arc<Mutex<Guarded>>;
+
+async fn issue(State(g): State<Guard>) -> (StatusCode, Json<Value>) {
+    let mut g = g.lock().unwrap();
+    if g.token_down {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+    }
+    let token = format!("t{}", g.issued.len() + 1);
+    g.issued.push(token.clone());
+    (
+        StatusCode::OK,
+        Json(json!({"access_token": token, "token_type": "Bearer", "expires_in": 3600})),
+    )
+}
+
+/// `None` when the token is accepted, otherwise the status to refuse it with.
+fn admit(g: &Guard, headers: &HeaderMap, uri: &axum::http::Uri) -> Option<StatusCode> {
+    let mut g = g.lock().unwrap();
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_string();
+    let ok = !g.refuse_all
+        && (g.issued.contains(&bearer) || bearer == "fixed-token")
+        && !g.revoked.contains(&bearer);
+    g.seen.push(bearer);
+    g.uris.push(uri.to_string());
+    match (ok, g.forbid) {
+        (true, _) => None,
+        (false, false) => Some(StatusCode::UNAUTHORIZED),
+        (false, true) => Some(StatusCode::FORBIDDEN),
+    }
+}
+
+async fn guarded_metadata(
+    State(g): State<Guard>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> (StatusCode, Json<Value>) {
+    if let Some(status) = admit(&g, &headers, &uri) {
+        return (status, Json(json!({"resourceType": "OperationOutcome"})));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"resourceType": "CapabilityStatement", "fhirVersion": "4.0.1"})),
+    )
+}
+
+async fn guarded_search(
+    State(g): State<Guard>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> (StatusCode, Json<Value>) {
+    if let Some(status) = admit(&g, &headers, &uri) {
+        return (status, Json(json!({"resourceType": "OperationOutcome"})));
+    }
+    let patient = resource("Patient", "p1", "2026-10-01T10:00:00Z");
+    (
+        StatusCode::OK,
+        Json(
+            json!({"resourceType": "Bundle", "type": "searchset", "total": 1, "entry": [{"resource": patient}]}),
+        ),
+    )
+}
+
+fn seen_since(guard: &Guard, from: usize) -> Vec<String> {
+    guard.lock().unwrap().seen[from..].to_vec()
+}
+
+#[tokio::test]
+async fn a_refused_token_is_dropped_and_the_request_sent_once_more_with_a_fresh_one() {
+    let guard: Guard = Arc::default();
+    let url = serve(
+        Router::new()
+            .route("/token", post(issue))
+            .route("/metadata", get(guarded_metadata))
+            .route("/{resource_type}", get(guarded_search))
+            .with_state(guard.clone()),
+    )
+    .await;
+    unsafe { std::env::set_var("HIE_TEST_REMOTE_CLIENT_SECRET", "s3cret") };
+    unsafe { std::env::set_var("HIE_TEST_REMOTE_FIXED_TOKEN", "fixed-token") };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let feed = |auth: &str| {
+        let mut feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
+            "id: guarded\nname: Guarded\nsource:\n  type: fhir_server\n  url: {url}\n  types: [Patient]\n  since: \"2026-01-01T00:00:00Z\"\n  auth:\n{auth}transform: transforms/fhir_passthrough.py\n"
+        ))
+        .unwrap();
+        feed.resolve(&repo).unwrap();
+        feed
+    };
+    // One source, so one token cache, across every pass below.
+    let source = Source::from_config(&feed(&format!(
+        "    method: client_credentials\n    token_url: {url}/token\n    client_id: hie\n    client_secret_env: HIE_TEST_REMOTE_CLIENT_SECRET\n"
+    )))
+    .unwrap();
+
+    // The token is fetched once and kept.
+    assert_eq!(source.list().await.unwrap(), ["Patient"]);
+    assert_eq!(source.list().await.unwrap(), ["Patient"]);
+    assert_eq!(guard.lock().unwrap().issued, ["t1"]);
+    assert_eq!(seen_since(&guard, 0), ["t1", "t1"]);
+
+    // The server stops accepting it before it expires: the pass drops it,
+    // fetches one new token and sends the same request again with it.
+    guard.lock().unwrap().revoked.push("t1".into());
+    assert_eq!(source.list().await.unwrap(), ["Patient"]);
+    assert_eq!(guard.lock().unwrap().issued, ["t1", "t2"]);
+    assert_eq!(seen_since(&guard, 2), ["t1", "t2"]);
+    {
+        let g = guard.lock().unwrap();
+        assert_eq!(g.uris[2], g.uris[3]);
+        assert!(
+            g.uris[3].contains("_lastUpdated=gt2026-01-01T00:00:00Z"),
+            "{}",
+            g.uris[3]
+        );
+    }
+
+    // The connection test does the same, here for a 403.
+    guard.lock().unwrap().forbid = true;
+    guard.lock().unwrap().revoked.push("t2".into());
+    let probe = source.probe().await.unwrap();
+    assert!(probe.reachable);
+    assert_eq!(probe.objects, 1);
+    assert_eq!(guard.lock().unwrap().issued, ["t1", "t2", "t3"]);
+    assert_eq!(seen_since(&guard, 4), ["t2", "t3", "t3"]);
+    guard.lock().unwrap().forbid = false;
+
+    // A server that refuses the fresh token too gets one more request, not a
+    // loop, and the pass fails with its 401. That token is dropped as well, so
+    // the next pass starts with another one.
+    guard.lock().unwrap().refuse_all = true;
+    let err = source.list().await.unwrap_err();
+    assert!(format!("{err:#}").contains("401"), "{err:#}");
+    assert_eq!(guard.lock().unwrap().issued, ["t1", "t2", "t3", "t4"]);
+    assert_eq!(seen_since(&guard, 7), ["t3", "t4"]);
+    guard.lock().unwrap().refuse_all = false;
+    assert_eq!(source.list().await.unwrap(), ["Patient"]);
+    assert_eq!(seen_since(&guard, 9), ["t5"]);
+
+    // No fresh token to be had: the pass fails without sending the request
+    // again, and the next one recovers.
+    guard.lock().unwrap().revoked.push("t5".into());
+    guard.lock().unwrap().token_down = true;
+    let err = source.list().await.unwrap_err();
+    assert!(format!("{err:#}").contains("token endpoint"), "{err:#}");
+    assert_eq!(seen_since(&guard, 10), ["t5"]);
+    guard.lock().unwrap().token_down = false;
+    assert_eq!(source.list().await.unwrap(), ["Patient"]);
+    assert_eq!(guard.lock().unwrap().issued.last().unwrap(), "t6");
+    assert_eq!(seen_since(&guard, 11), ["t6"]);
+
+    // A fixed bearer token has no fresh one to fetch: a 401 fails the pass
+    // after one request.
+    guard.lock().unwrap().refuse_all = true;
+    let fixed = Source::from_config(&feed(
+        "    method: bearer\n    token_env: HIE_TEST_REMOTE_FIXED_TOKEN\n",
+    ))
+    .unwrap();
+    let err = fixed.list().await.unwrap_err();
+    assert!(format!("{err:#}").contains("401"), "{err:#}");
+    assert_eq!(seen_since(&guard, 12), ["fixed-token"]);
+    assert_eq!(guard.lock().unwrap().issued.len(), 6);
+}

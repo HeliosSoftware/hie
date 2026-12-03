@@ -1,5 +1,6 @@
-//! The engine's own identity towards HFS: an OAuth2 client-credentials grant at
-//! the identity provider's token endpoint, cached until shortly before it expires.
+//! The engine's own identity towards HFS, or towards a FHIR server a source
+//! pulls from: an OAuth2 client-credentials grant at the identity provider's
+//! token endpoint, cached until shortly before it expires or until it is refused.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,8 +76,8 @@ struct Cached {
     expires_at: Instant,
 }
 
-/// Hands out a bearer token for HFS, fetching a new one when the cached one is
-/// within a minute of expiring or was refused.
+/// Hands out a bearer token, fetching a new one when the cached one is within a
+/// minute of expiring or was refused.
 pub struct TokenSource {
     settings: CredentialSettings,
     http: reqwest::Client,
@@ -133,7 +134,7 @@ impl TokenSource {
         Ok(token)
     }
 
-    /// Forgets the cached token, after HFS answered 401 with it.
+    /// Forgets the cached token, after the server it was sent to refused it.
     pub async fn invalidate(&self) {
         *self.cached.lock().await = None;
     }
@@ -179,7 +180,7 @@ impl TokenSource {
         tracing::debug!(
             client = %self.settings.client_id,
             expires_in = body.expires_in,
-            "fetched an HFS token"
+            "fetched a token"
         );
         Ok(Cached {
             token: body.access_token,

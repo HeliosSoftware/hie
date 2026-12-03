@@ -296,6 +296,8 @@ A reprocess with corrected data keeps the original (`original_raw`).
 - Moving the cursor after storing, not after fetching, means a crash repeats a page instead of losing it; idempotent `PUT`s make the repeat harmless.
 - One cursor per type rather than one for the server, because servers page each type independently and a slow type should not hold back the others.
 
+**A refused token:** a `401` or `403` from the server drops the source's client-credentials token, and the request goes once more with a fresh one in the same pass; a token refused again is dropped as well, and the pass fails with the server's answer. A token can be revoked, rotated or given other grants before it expires, and the server would take a new one at once; keeping the old one failed every pass until it expired. Delivery to HFS also drops its token on a `401`/`403` (decision 23), but leaves the request to the record's next attempt; a source pass has no backoff to wait on, so it asks again at once. A fixed bearer token has nothing to renew and is not sent again.
+
 **Cost / not yet:** resources with equal `lastUpdated` at a page boundary rely on `_sort` being honoured; a server that ignores `_sort` must be drained in one pass (`max_pages` high enough). Deleted resources are not seen (`_history` would be needed). `since` is the only way to skip old data.
 
 ## 26. A SQL database as a source: the operator's query, a bound cursor
