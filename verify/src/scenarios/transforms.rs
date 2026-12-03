@@ -309,6 +309,12 @@ fn limits(r: &mut Registry) {
                     format!("worker pids before and after: {p1:?}, {p2:?}"),
                 )?;
                 let child: i32 = value_of(&by_key(&recs, "c1")).parse().unwrap_or(0);
+                // Without a recorded child the check below would pass vacuously.
+                cx.check(
+                    "transforms.limits.child_recorded",
+                    child > 0,
+                    format!("the fixture recorded no child pid: {:?}", by_key(&recs, "c1")),
+                )?;
                 cx.wait_until("the worker's child to be gone", T, move || async move {
                     Ok((!pid_alive(child)).then_some(()))
                 })

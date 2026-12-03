@@ -277,7 +277,13 @@ fn coverage_tag(repo: &Path) -> Result<()> {
         ..Default::default()
     };
     let judge = vec![profile.clone()];
-    let with = crate::coverage::evaluate(&catalog, &[one(result.clone())], &surface, Some(&judge));
+    let with = crate::coverage::evaluate(
+        &catalog,
+        &[one(result.clone())],
+        &surface,
+        Some(&judge),
+        None,
+    );
     if with
         .uncovered
         .iter()
@@ -287,7 +293,8 @@ fn coverage_tag(repo: &Path) -> Result<()> {
     }
     let mut untagged = result;
     untagged.capabilities.clear();
-    let without = crate::coverage::evaluate(&catalog, &[one(untagged)], &surface, Some(&judge));
+    let without =
+        crate::coverage::evaluate(&catalog, &[one(untagged)], &surface, Some(&judge), None);
     if !without
         .uncovered
         .iter()
@@ -336,6 +343,11 @@ fn expected_failures(repo: &Path) -> Result<()> {
         }
         if x.summary.trim().is_empty() {
             bail!("{}: summary is empty", x.id);
+        }
+        // `also` names only oracles: a scenario assertion after the named
+        // one never runs (the scenario stops at its first failure).
+        if let Some(a) = x.also.iter().find(|a| !a.starts_with("oracle:")) {
+            bail!("{}: also lists {a}, which is not an oracle", x.id);
         }
         let due =
             chrono::NaiveDate::parse_from_str(&x.review_date, "%Y-%m-%d").with_context(|| {

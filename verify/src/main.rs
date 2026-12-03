@@ -151,8 +151,9 @@ struct DiffArgs {
     /// Intended differences (scenario, profile, field, old/new values).
     #[arg(long)]
     allow_diff: Option<PathBuf>,
-    /// Zero differences unless allowed (the default for refactors).
-    #[arg(long, default_value_t = true)]
+    /// Zero differences unless allowed (the default, for refactors);
+    /// `--strict-diff=false` reports differences without failing on them.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     strict_diff: bool,
 }
 
@@ -266,10 +267,13 @@ async fn real_main() -> Result<i32> {
     }
     let repo = repo_root();
     match cli.command {
-        None => run_cmd(&repo, cli.sel, true).await,
+        None => {
+            let cov = !cli.sel.no_coverage;
+            run_cmd(&repo, cli.sel, cov, None).await
+        }
         Some(Cmd::Run(_)) => {
             let cov = !cli.sel.no_coverage;
-            run_cmd(&repo, cli.sel, cov).await
+            run_cmd(&repo, cli.sel, cov, None).await
         }
         Some(Cmd::List(sel)) => {
             let sel = merge(cli.sel, sel);
@@ -281,7 +285,17 @@ async fn real_main() -> Result<i32> {
             let profiles = c
                 .profiles
                 .map(|p| p.split(',').map(str::to_string).collect::<Vec<_>>());
-            coverage::run(&repo, c.strict, &c.results, profiles.as_deref(), !c.no_live).await
+            coverage::run(
+                &repo,
+                coverage::Check {
+                    strict: c.strict,
+                    results: &c.results,
+                    profiles: profiles.as_deref(),
+                    live: (!c.no_live).then_some(cli.sel.binary.as_deref()),
+                    ..Default::default()
+                },
+            )
+            .await
         }
         Some(Cmd::Mutate(m)) => mutate::run(&repo, &m.only, &cli.sel.log).await,
         Some(Cmd::SelfCheck(_)) => selfcheck::run(&repo).await,
@@ -307,6 +321,8 @@ fn merge(a: Selection, b: Selection) -> Selection {
         } else {
             b.capabilities
         },
+        backend: b.backend.or(a.backend),
+        image: b.image.or(a.image),
         ..b
     }
 }
@@ -454,12 +470,19 @@ fn build_engine(repo: &Path, no_secrets: bool) -> Result<(PathBuf, Option<PathBu
     Ok((bin, ns))
 }
 
+/// Unpacks a release archive once, cached by its content (two archives of
+/// the same name are different targets).
 fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
+    use sha2::Digest;
+    let bytes = std::fs::read(archive).with_context(|| format!("reading {}", archive.display()))?;
+    let digest = hex::encode(sha2::Sha256::digest(&bytes));
     let stem = archive
         .file_name()
         .map(|n| n.to_string_lossy().trim_end_matches(".tar.gz").to_string())
         .unwrap_or_else(|| "archive".into());
-    let dir = repo.join("target/hie-verify/archives").join(&stem);
+    let dir = repo
+        .join("target/hie-verify/archives")
+        .join(format!("{stem}-{}", &digest[..16]));
     if !dir.join("hie").is_file() {
         std::fs::create_dir_all(&dir)?;
         let st = std::process::Command::new("tar")
@@ -507,10 +530,16 @@ async fn prepare_env(
         let (_, ns) = build_engine(repo, true)?;
         target.no_secrets_bin = ns;
     }
+    // One PostgreSQL per invocation: `diff` prepares two environments.
     let pg = if profiles.iter().any(|p| p.uses_postgres()) {
-        let pg = Arc::new(pg::Pg::provision(sel.postgres_url.clone()).await?);
-        let _ = PG.set(pg.clone());
-        Some(pg)
+        match PG.get() {
+            Some(pg) => Some(pg.clone()),
+            None => {
+                let pg = Arc::new(pg::Pg::provision(sel.postgres_url.clone()).await?);
+                let _ = PG.set(pg.clone());
+                Some(pg)
+            }
+        }
     } else {
         None
     };
@@ -524,10 +553,13 @@ async fn prepare_env(
         Some(s) if s == "all" => (BTreeSet::new(), true),
         Some(s) => (s.split(',').map(str::to_string).collect(), false),
     };
+    // A directory per environment, even two prepared in the same second.
+    static ENVS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = ENVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S").to_string();
     let out = repo
         .join("target/hie-verify/runs")
-        .join(format!("{stamp}-{}", std::process::id()));
+        .join(format!("{stamp}-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&out)?;
     Ok(Arc::new(RunEnv {
         target,
@@ -569,7 +601,15 @@ fn repro_prefix(sel: &Selection) -> String {
     s
 }
 
-async fn run_cmd(repo: &Path, sel: Selection, coverage_after: bool) -> Result<i32> {
+/// Runs a selection. `lane` names a run that is not a tier (`upgrade`): its
+/// results go to their own file, and the coverage check after it judges the
+/// capabilities only that lane covers.
+async fn run_cmd(
+    repo: &Path,
+    sel: Selection,
+    coverage_after: bool,
+    lane: Option<&str>,
+) -> Result<i32> {
     let reg = Registry::all();
     let (tier, items) = select(&reg, &sel)?;
     if sel.list {
@@ -590,9 +630,10 @@ async fn run_cmd(repo: &Path, sel: Selection, coverage_after: bool) -> Result<i3
     };
     if format == Format::Text {
         println!(
-            "hie-verify: {} scenario run(s), tier {}, target {}, {} job(s){}",
+            "hie-verify: {} scenario run(s), {}, target {}, {} job(s){}",
             items.len(),
-            tier.name(),
+            lane.map(|l| format!("lane {l}"))
+                .unwrap_or_else(|| format!("tier {}", tier.name())),
             env.target.label,
             opts.jobs,
             if sel.soak > 1 {
@@ -602,11 +643,24 @@ async fn run_cmd(repo: &Path, sel: Selection, coverage_after: bool) -> Result<i3
             }
         );
     }
+    // The (capability, profile) pairs this selection can cover: the coverage
+    // check after the run judges these and no others.
+    let catalog = coverage::Catalog::load(repo)?;
+    let pairs: BTreeSet<(String, String)> = items
+        .iter()
+        .flat_map(|(s, p)| {
+            s.capabilities
+                .iter()
+                .map(move |c| (c.to_string(), p.name().to_string()))
+        })
+        .filter(|(c, _)| catalog.judged_by(c) == lane)
+        .collect();
     let started = Instant::now();
     let (results, _) = runner::run_all(env.clone(), items, &opts).await;
     let mut notes = Vec::new();
-    let explicit = !sel.scenarios.is_empty() || !sel.capabilities.is_empty();
-    if !explicit
+    let explicit = lane.is_none() && (!sel.scenarios.is_empty() || !sel.capabilities.is_empty());
+    let timed = !explicit && lane.is_none();
+    if timed
         && sel.soak <= 1
         && let Some(n) = runner::budget_note(tier, started.elapsed())
     {
@@ -615,13 +669,15 @@ async fn run_cmd(repo: &Path, sel: Selection, coverage_after: bool) -> Result<i3
     let mut report = runner::finish_report(
         results,
         &env.target.label,
-        Some(tier.name()),
+        Some(lane.unwrap_or(tier.name())),
         started,
         notes,
     );
-    // Results feed `coverage`, one file per tier and profile set.
+    // Results feed `coverage`, one file per tier (or lane) and profile set.
     let tag = if explicit {
         "selection".to_string()
+    } else if let Some(l) = lane {
+        l.to_string()
     } else {
         format!(
             "{}-{}",
@@ -639,22 +695,25 @@ async fn run_cmd(repo: &Path, sel: Selection, coverage_after: bool) -> Result<i3
         report::write_junit(&report, j)?;
     }
     let mut code = report.exit_code();
-    if coverage_after && !explicit && code == 0 && sel.image.is_none() && sel.soak <= 1 {
+    if coverage_after && !explicit && code == 0 && sel.soak <= 1 {
         report
             .notes
-            .push("coverage: checked against this run's profiles".into());
-        let ps: Vec<String> = profiles.iter().map(|p| p.name().to_string()).collect();
+            .push("coverage: checked for the capabilities this selection names".into());
         let c = coverage::run(
             repo,
-            true,
-            &[runner::results_path(repo, &tag)],
-            Some(&ps),
-            false,
+            coverage::Check {
+                strict: true,
+                results: &[runner::results_path(repo, &tag)],
+                pairs: Some(&pairs),
+                live: None,
+                to_stderr: format != Format::Text,
+                ..Default::default()
+            },
         )
         .await?;
         code = code.max(c);
     }
-    report::print_summary(format, &report, if explicit { None } else { tier.budget() });
+    report::print_summary(format, &report, if timed { tier.budget() } else { None });
     Ok(code)
 }
 
@@ -665,9 +724,15 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     let profiles: BTreeSet<Profile> = items.iter().map(|(_, p)| *p).collect();
     let allow = diff::load_allow(d.allow_diff.as_deref())?;
     let (bbin, bbundle, label) = diff::resolve_baseline(repo, &d.baseline, false)?;
+    let base_ns = if profiles.contains(&Profile::NoSecrets) {
+        Some(diff::resolve_baseline(repo, &d.baseline, true)?.0)
+    } else {
+        None
+    };
     let cand_env = prepare_env(repo, &sel, &profiles).await?;
     let mut base_sel = sel.clone();
     base_sel.binary = Some(bbin.clone());
+    base_sel.no_secrets_binary = base_ns.clone();
     base_sel.image = None;
     base_sel.archive = None;
     let mut base_env = prepare_env(repo, &base_sel, &profiles).await?;
@@ -675,11 +740,8 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
         let e = Arc::get_mut(&mut base_env).expect("fresh env");
         e.target = Target::binary(bbin, bbundle);
         e.target.label = format!("baseline {label}");
+        e.target.no_secrets_bin = base_ns;
         e.check_goldens = false;
-        if profiles.contains(&Profile::NoSecrets) {
-            let (nb, _, _) = diff::resolve_baseline(repo, &d.baseline, true)?;
-            e.target.no_secrets_bin = Some(nb);
-        }
     }
     let opts = runner::RunOpts {
         jobs: sel.jobs.unwrap_or_else(runner::default_jobs),
@@ -688,15 +750,29 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
         format,
         xfails: runner::ExpectedFailures::load(repo)?,
     };
-    println!(
+    // Human-readable progress goes to stderr when stdout carries JSON.
+    let text = format == Format::Text;
+    let say = |s: String| {
+        if text {
+            println!("{s}");
+        } else {
+            eprintln!("{s}");
+        }
+    };
+    say(format!(
         "hie-verify diff: baseline {label} against {}",
         cand_env.target.label
-    );
+    ));
     let started = Instant::now();
-    println!("-- baseline");
-    let (base_results, base_tr) = runner::run_all(base_env.clone(), items.clone(), &opts).await;
-    println!("-- candidate");
+    say("-- baseline".into());
+    let (base_results, mut base_tr) = runner::run_all(base_env.clone(), items.clone(), &opts).await;
+    say("-- candidate".into());
     let (cand_results, cand_tr) = runner::run_all(cand_env.clone(), items, &opts).await;
+    // A run that did not pass on the baseline has no transcript to compare
+    // with: the candidate's is new there (it must still pass on its own).
+    for b in base_results.iter().filter(|b| !b.ok()) {
+        base_tr.remove(&format!("{}/{}", b.scenario, b.profile));
+    }
     let (findings, only) = diff::compare(&base_tr, &cand_tr, &allow);
     // The baseline is not the oracle: the candidate must pass on its own.
     let mut report = runner::finish_report(
@@ -709,7 +785,7 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     for b in &base_results {
         if !b.ok() {
             report.notes.push(format!(
-                "baseline: {} ({}) did not pass there ({:?}); its transcript still counts",
+                "baseline: {} ({}) did not pass there ({:?}); not compared",
                 b.scenario, b.profile, b.status
             ));
         }
@@ -719,14 +795,17 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
     }
     let mut code = report.exit_code();
     if !findings.is_empty() {
-        println!(
+        say(format!(
             "\n{} transcript difference(s) against the baseline:",
             findings.len()
-        );
+        ));
         for f in &findings {
-            println!("DIFF {} {} {}", f.scenario, f.profile, f.transcript);
+            say(format!(
+                "DIFF {} {} {}",
+                f.scenario, f.profile, f.transcript
+            ));
             for line in f.differences.iter().take(30) {
-                println!("      {line}");
+                say(format!("      {line}"));
             }
         }
         if d.strict_diff {
@@ -747,18 +826,18 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
 
 async fn upgrade_cmd(repo: &Path, sel: Selection, u: UpgradeArgs) -> Result<i32> {
     let (old_bin, old_bundle, label) = diff::resolve_baseline(repo, &u.from, false)?;
-    // The upgrade scenarios read the older binary from this variable.
-    // SAFETY: set before any scenario task starts.
-    unsafe {
-        std::env::set_var("HIE_VERIFY_UPGRADE_FROM", &old_bin);
-        std::env::set_var("HIE_VERIFY_UPGRADE_FROM_BUNDLE", &old_bundle);
-        std::env::set_var("HIE_VERIFY_UPGRADE_LABEL", &label);
-    }
+    // The upgrade scenarios read the older binary from here.
+    let _ = runner::UPGRADE_FROM.set(runner::UpgradeFrom {
+        bin: old_bin,
+        bundle: old_bundle,
+        label,
+    });
     let mut sel = sel;
     if sel.scenarios.is_empty() {
         sel.scenarios.push("ingest.upgrade*".into());
     }
-    run_cmd(repo, sel, false).await
+    let cov = !sel.no_coverage;
+    run_cmd(repo, sel, cov, Some("upgrade")).await
 }
 
 #[cfg(test)]

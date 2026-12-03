@@ -711,7 +711,7 @@ fn retention(r: &mut Registry) {
     );
     r.add(
         scn!("events.retention.hourly")
-            .caps(&["events.retention"])
+            .caps(&["events.retention.hourly"])
             .about("the purge runs again an hour (real time) after the start: history that aged past the limit meanwhile goes")
             .profiles(&[Profile::Elapsed])
             .slow()

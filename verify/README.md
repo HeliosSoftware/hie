@@ -51,14 +51,17 @@ step with the code.
 A profile is the way the engine is started: `sqlite`, `postgres` (one
 database per scenario through `HIE_DATABASE_URL`), `no-secrets` (a
 `--no-default-features` build), `container`, `real-services`, `elapsed`.
-`--profile` and `--backend postgres` narrow a tier to some of its profiles.
+`--profile` and `--backend postgres` narrow a tier to some of its profiles;
+with a profile that only `full` runs (`postgres`, `no-secrets`), any tier
+selects that profile's whole `full` set, since there is no smaller one.
 CI runs `full` on each of `sqlite` (so the slow scenarios too), `postgres`
-and `no-secrets`,
-`coverage --strict` on those three profiles and, on pull requests,
-`diff --baseline <base SHA>`; the image job runs `container`;
-`.github/workflows/verify-nightly.yml` runs `real-services` and `elapsed`.
-A run without `--no-coverage` checks coverage for the profiles it ran, and a
-bare `coverage --strict` judges every profile.
+and `no-secrets`, `coverage --strict` on those three runs' results and, on
+pull requests, `diff --baseline <base SHA>`; the image job runs `container`;
+`.github/workflows/verify-nightly.yml` runs `real-services`, `upgrade --from
+v0.3.0` and `elapsed`. A run without `--no-coverage` (and without `-s` or
+`--capability`) then checks the capabilities its scenarios name, on the
+profiles they ran on; a bare `coverage --strict` judges the whole catalog
+against every results file.
 
 ### Useful flags
 
@@ -70,7 +73,7 @@ bare `coverage --strict` judges every profile.
 | `--no-secrets-binary <path>` / `HIE_VERIFY_NO_SECRETS_BINARY` | the same for the no-secrets profile |
 | `--archive <tar.gz>` | a release archive |
 | `--image <tag>` | the image for the container profile |
-| `--retries N` | retries after a failure (default 0; a failed first run stays in the report) |
+| `--retries N` | retries after a failure (default 0). Every attempt stays in the report and a failed one still fails the run: a retry shows whether a failure reproduces, it never turns a run green |
 | `--soak N` | run every selected scenario N times; all must pass |
 | `--jobs N` | parallel scenarios (default `min(cpus, 8)`) |
 | `--keep` | keep the work directories of passing scenarios too |
@@ -167,18 +170,37 @@ engine declarations it covers (`route:GET /api/sources`, `env:HIE_LOG`,
 last runs and fails, with `--strict`, when a capability has no passing run
 that executed all its assertions in a required profile, or when the engine
 declares something that no capability covers (it scans `src/` for these, and
-cross-checks them live against `hie --help` and `/metrics`).
-`--profiles` restricts the judgement to the profiles that ran.
+cross-checks them live against `hie --help` and `/metrics` of `--binary`, or
+of this checkout's debug build). `--profiles` restricts the judgement to some
+profiles and `--results <file>` (repeatable) to some runs. A capability with
+`judged_by = "upgrade"` is judged only from the results of `cargo verify
+upgrade` (the tiers cannot cover it); without them it is listed as not judged.
 
 ## Diff and upgrade
 
 `diff --baseline <ref, binary or directory>` builds the baseline in a scratch
 worktree (cached under `target/hie-verify-baselines/<sha>`), runs the same
 scenarios on both, and compares their normalised transcripts (ids, times,
-ports and tokens replaced by stable placeholders). `--allow-diff` names
-intended differences; `--strict-diff` is the default for refactors.
-`upgrade --from <ref or binary>` lets an older binary write the store and then
-hands it to the candidate.
+ports and tokens replaced by stable placeholders). A run that did not pass on
+the baseline is not compared: the candidate's run is reported as new there
+(and must still pass). `--allow-diff <file.yaml>` names intended differences:
+
+```yaml
+allow:   # for example
+  - scenario: delivery.webhook.contract
+    profile: sqlite            # optional
+    field: golden.webhook_bodies[0].event   # transcript name, then the path
+    old: load.finished         # optional: the exact baseline value
+    new: load.completed        # optional: the exact candidate value
+    reason: the event was renamed
+```
+
+An entry covers its field and what lies under it (`a` covers `a.b` and
+`a[0]`, not `ab`). Differences fail the run by default; `--strict-diff=false`
+reports them without failing.
+`upgrade --from <ref, binary or directory>` lets an older binary write the
+store and then hands it to the candidate (`ingest.upgrade`); a tier run does
+the same steps with the candidate on both sides (`ingest.reopen`).
 
 ## Expected failures
 
@@ -187,14 +209,16 @@ scenario that asserts the documented behaviour, the assertion it must fail at
 (its first failure), the profiles, a review date and the engine lines
 involved. Such a run reports `XFAIL`. A pass (`XPASS`) or a failure at another
 assertion fails the run, so a fix shows up at once: delete the entry in the
-same change. `self-check` validates the file.
+same change. Further failures after the named one fail the run too, unless the
+entry lists them in `also` (the oracles the same bug trips, such as
+`oracle:secret_canary` for an echoed secret). `self-check` validates the file.
 
 | Id | Scenario | Issue |
 |---|---|---|
-| `mllp-listener-handover` | `sources.mllp.listener_handover` |  |
-| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` |  |
-| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` |  |
-| `production-store-selection` | `ingest.store_selection.test_url_ignored` |  |
+| `mllp-listener-handover` | `sources.mllp.listener_handover` | — |
+| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` | — |
+| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` | — |
+| `production-store-selection` | `ingest.store_selection.test_url_ignored` | — |
 | `bulk-submission-id-by-name` | `delivery.bulk.same_name_new_content` | #53 |
 | `clean-stop-lease` | `lifecycle.lease.clean_stop_releases` | #52 |
 | `token-error-body-echo-start` | `auth.hfs_identity.echoed_secret_at_start` | #50 |

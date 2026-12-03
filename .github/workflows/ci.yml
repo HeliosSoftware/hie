@@ -60,9 +60,14 @@ jobs:
       - name: Full tier without a secret backend
         run: cargo verify run --tier full --profile no-secrets --retries 0 --no-coverage
       - name: Coverage
-        # The profiles this job ran; the container, real-services and elapsed
-        # lanes check their own after their runs.
-        run: cargo verify coverage --strict --profiles sqlite,postgres,no-secrets
+        # The three runs above, by their results files (a runner may keep
+        # older ones), judged on their profiles. The container, real-services,
+        # elapsed and upgrade lanes check their own after their runs.
+        run: >-
+          cargo verify coverage --strict --profiles sqlite,postgres,no-secrets
+          --results target/hie-verify/results/full-sqlite.json
+          --results target/hie-verify/results/full-postgres.json
+          --results target/hie-verify/results/full-no-secrets.json
       - name: Diff against the base commit
         if: github.event_name == 'pull_request'
         run: cargo verify diff --baseline "${{ github.event.pull_request.base.sha }}"

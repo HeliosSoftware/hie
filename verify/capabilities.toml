@@ -1513,10 +1513,17 @@ assertions = ["ingest.store_selection.sqlite_file_used", "ingest.store_selection
 covers = ["env:HIE_TEST_DATABASE_URL"]
 
 [[capability]]
+id = "ingest.reopen"
+summary = "A store written by one run of the candidate is read by the next: loads, rows, dedupe and Retry"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.reopen.load_kept", "ingest.reopen.rows_kept", "ingest.reopen.dedupe_across", "ingest.reopen.new_load", "ingest.reopen.retry_answer", "ingest.reopen.retry_effect", "ingest.reopen.delivered"]
+
+[[capability]]
 id = "ingest.upgrade"
-summary = "A store written by an older binary (cargo verify upgrade --from <ref>; the candidate itself otherwise) is read by the candidate: loads, rows, dedupe and Retry"
+summary = "A store written by an older binary (cargo verify upgrade --from <ref>) is read by the candidate: loads, rows, dedupe and Retry"
 profiles = ["sqlite", "postgres"]
 assertions = ["ingest.upgrade.load_kept", "ingest.upgrade.rows_kept", "ingest.upgrade.dedupe_across", "ingest.upgrade.new_load", "ingest.upgrade.retry_answer", "ingest.upgrade.retry_effect", "ingest.upgrade.delivered"]
+judged_by = "upgrade"
 
 [[capability]]
 id = "transforms.return_shapes"

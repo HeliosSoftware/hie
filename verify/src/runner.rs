@@ -27,7 +27,22 @@ pub struct ExpectedFailure {
     pub summary: String,
     #[serde(default)]
     pub engine_refs: Vec<String>,
+    /// Further failures the same bug causes (`oracle:secret_canary` when the
+    /// bug is an echoed secret). Any other failure after the named one fails
+    /// the run.
+    #[serde(default)]
+    pub also: Vec<String>,
 }
+
+/// The older binary of `cargo verify upgrade --from`, for the upgrade
+/// scenarios.
+pub struct UpgradeFrom {
+    pub bin: PathBuf,
+    pub bundle: PathBuf,
+    pub label: String,
+}
+
+pub static UPGRADE_FROM: std::sync::OnceLock<UpgradeFrom> = std::sync::OnceLock::new();
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ExpectedFailures {
@@ -89,8 +104,18 @@ pub async fn run_all(
                 let mut attempt = 0;
                 loop {
                     let permit = sem.clone().acquire_owned().await.expect("semaphore");
-                    let out =
-                        run_one(env.clone(), s.clone(), p, round * 100 + attempt, xf.clone()).await;
+                    let n = round * 100 + attempt;
+                    // Its own task, so a panic in a scenario or an oracle is
+                    // an error result instead of a run that vanishes.
+                    let out = match tokio::spawn(run_one(env.clone(), s.clone(), p, n, xf.clone()))
+                        .await
+                    {
+                        Ok(out) => out,
+                        Err(e) => RunOutput {
+                            result: panicked(&env, &s, p, n, &xf, &e),
+                            transcripts: BTreeMap::new(),
+                        },
+                    };
                     drop(permit);
                     let ok = out.result.ok();
                     transcripts = out.transcripts;
@@ -107,12 +132,22 @@ pub async fn run_all(
     let mut collected = Vec::new();
     let mut all_transcripts = BTreeMap::new();
     while let Some(j) = set.join_next().await {
-        if let Ok((idx, results, key, tr)) = j {
-            for r in &results {
-                report::print_result(opts.format, r);
+        match j {
+            Ok((idx, results, key, tr)) => {
+                for r in &results {
+                    report::print_result(opts.format, r);
+                }
+                collected.push((idx, results));
+                all_transcripts.insert(key, tr);
             }
-            collected.push((idx, results));
-            all_transcripts.insert(key, tr);
+            // Only the runner's own code runs here (scenarios run in their
+            // own tasks); a failure of it still must not pass the run.
+            Err(e) => {
+                let mut r = ScenarioResult::error("hie-verify", "runner", format!("{e}"));
+                r.failures[0].location = Some(format!("{}:{}", file!(), line!()));
+                report::print_result(opts.format, &r);
+                collected.push((usize::MAX, vec![r]));
+            }
         }
     }
     collected.sort_by_key(|(i, _)| *i);
@@ -120,6 +155,41 @@ pub async fn run_all(
         collected.into_iter().flat_map(|(_, r)| r).collect(),
         all_transcripts,
     )
+}
+
+/// The result of a scenario whose task panicked.
+fn panicked(
+    env: &RunEnv,
+    s: &Scenario,
+    profile: Profile,
+    attempt: u32,
+    xf: &Option<ExpectedFailure>,
+    e: &tokio::task::JoinError,
+) -> ScenarioResult {
+    let mut r = ScenarioResult::error(
+        s.id,
+        profile.name(),
+        format!("the scenario's task panicked: {e} (see the engine and harness output above)"),
+    );
+    r.capabilities = s.capabilities.iter().map(|c| c.to_string()).collect();
+    r.attempt = attempt;
+    r.budget_ms = s.budget.as_millis();
+    r.location = format!("{}:{}", s.file, s.line);
+    r.failures[0].location = Some(r.location.clone());
+    r.repro_cmd = format!(
+        "{} --scenario {} --profile {}",
+        env.repro_prefix,
+        s.id,
+        profile.name()
+    );
+    r.artifact_dir = env
+        .out
+        .join(format!("{}.{}.{attempt}", slug(s.id), profile.name()))
+        .join("artifacts")
+        .display()
+        .to_string();
+    r.expected_failure = xf.as_ref().map(|x| x.id.clone());
+    r
 }
 
 fn slug(s: &str) -> String {
@@ -277,7 +347,29 @@ pub async fn run_one(
                 ));
                 Status::Xpass
             }
-            Some(f) if f.assertion.as_deref() == Some(x.assertion.as_str()) => Status::Xfail,
+            Some(f) if f.assertion.as_deref() == Some(x.assertion.as_str()) => {
+                // Only the failures the entry lists may follow the named one.
+                let others = failures[1..]
+                    .iter()
+                    .filter(|g| {
+                        !g.assertion
+                            .as_deref()
+                            .is_some_and(|a| x.also.iter().any(|o| o == a))
+                    })
+                    .count();
+                if others == 0 {
+                    Status::Xfail
+                } else {
+                    failures.push(Failure::new(
+                        FailureKind::Assertion,
+                        format!(
+                            "expected failure {} failed at its assertion, but {others} other failure(s) are not in its `also` list",
+                            x.id
+                        ),
+                    ));
+                    Status::Fail
+                }
+            }
             Some(_) => Status::Fail,
         }
     } else if failures.is_empty() {

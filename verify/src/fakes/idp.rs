@@ -276,6 +276,20 @@ impl FakeIdp {
     pub fn token(&self, scope: &str) -> String {
         self.jwt().claim("scope", scope).sign()
     }
+
+    /// A token with `scope` signed with the most recently published key
+    /// (what an engine that followed a rotation accepts).
+    pub fn current_token(&self, scope: &str) -> String {
+        let kid = self
+            .state
+            .lock()
+            .unwrap()
+            .published
+            .last()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_KID.to_string());
+        self.jwt().kid(&kid).claim("scope", scope).sign()
+    }
 }
 
 /// A JWT being described; `sign` produces it.

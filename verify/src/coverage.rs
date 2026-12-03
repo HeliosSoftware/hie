@@ -35,6 +35,10 @@ pub struct Capability {
     /// Supersedes these `tests/` files (documentation; see README).
     #[serde(default)]
     pub supersedes: Vec<String>,
+    /// Judged only from the results of this lane (`upgrade`: `cargo verify
+    /// upgrade --from <older>`), which a tier run cannot cover.
+    #[serde(default)]
+    pub judged_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -57,6 +61,14 @@ impl Catalog {
             }
         }
         Ok(c)
+    }
+
+    /// The lane a capability is judged by (`None`: the tiers).
+    pub fn judged_by(&self, id: &str) -> Option<&str> {
+        self.capability
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.judged_by.as_deref())
     }
 }
 
@@ -481,6 +493,8 @@ pub struct Coverage {
     pub stale: Vec<String>,
     pub unrecognised: Vec<String>,
     pub live: Vec<String>,
+    /// Capabilities of a lane whose results were not read (not a failure).
+    pub unjudged: Vec<String>,
     pub covered: usize,
     pub total: usize,
 }
@@ -490,6 +504,7 @@ pub fn evaluate(
     reports: &[RunReport],
     surface: &Surface,
     judge: Option<&[String]>,
+    pairs: Option<&BTreeSet<(String, String)>>,
 ) -> Coverage {
     // (scenario capability, profile) -> passing assertion names
     let mut passing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
@@ -509,10 +524,28 @@ pub fn evaluate(
     let mut uncovered = Vec::new();
     let mut covered = 0;
     let mut total = 0;
+    let mut unjudged = Vec::new();
+    let lanes: BTreeSet<&str> = reports.iter().filter_map(|r| r.tier.as_deref()).collect();
     for cap in &catalog.capability {
+        // A lane's capability is judged when that lane's results are read.
+        if let Some(l) = &cap.judged_by
+            && pairs.is_none()
+            && !lanes.contains(l.as_str())
+        {
+            unjudged.push(format!(
+                "{} (judged by the {l} lane; no results of it read)",
+                cap.id
+            ));
+            continue;
+        }
         for p in &cap.profiles {
             if let Some(j) = judge
                 && !j.iter().any(|x| x == p)
+            {
+                continue;
+            }
+            if let Some(ps) = pairs
+                && !ps.contains(&(cap.id.clone(), p.clone()))
             {
                 continue;
             }
@@ -581,19 +614,23 @@ pub fn evaluate(
         stale,
         unrecognised: surface.unrecognised.clone(),
         live: Vec::new(),
+        unjudged,
         covered,
         total,
     }
 }
 
 /// Starts the built engine briefly and compares `/metrics` and `--help`
-/// with the extracted surface.
-async fn live_check(repo: &Path, surface: &Surface) -> Vec<String> {
+/// with the extracted surface. `binary` is the `--binary` given (else the
+/// checkout's debug build).
+async fn live_check(repo: &Path, binary: Option<&Path>, surface: &Surface) -> Vec<String> {
     let mut out = Vec::new();
-    let bin = repo.join("target/debug/hie");
+    let bin = binary
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| repo.join("target/debug/hie"));
     if !bin.is_file() {
         out.push(format!(
-            "live check: {} is not built (run cargo verify first)",
+            "live check: {} is not built (run cargo verify first, or pass --binary)",
             bin.display()
         ));
         return out;
@@ -745,13 +782,38 @@ pub fn default_results(repo: &Path) -> Vec<PathBuf> {
     v
 }
 
-pub async fn run(
-    repo: &Path,
-    strict: bool,
-    results: &[PathBuf],
-    profiles: Option<&[String]>,
-    live: bool,
-) -> Result<i32> {
+/// What one coverage check reads and judges.
+#[derive(Default)]
+pub struct Check<'a> {
+    pub strict: bool,
+    /// Results files (default: every file in target/hie-verify/results).
+    pub results: &'a [PathBuf],
+    /// Only these profiles' requirements.
+    pub profiles: Option<&'a [String]>,
+    /// Only these (capability, profile) pairs: the ones a run selected.
+    pub pairs: Option<&'a BTreeSet<(String, String)>>,
+    /// Start the engine for the live cross-check (`None`: skip it).
+    pub live: Option<Option<&'a Path>>,
+    /// Write the summary to stderr (when stdout carries JSON).
+    pub to_stderr: bool,
+}
+
+pub async fn run(repo: &Path, c: Check<'_>) -> Result<i32> {
+    let Check {
+        strict,
+        results,
+        profiles,
+        pairs,
+        live,
+        to_stderr,
+    } = c;
+    let say = |s: String| {
+        if to_stderr {
+            eprintln!("{s}");
+        } else {
+            println!("{s}");
+        }
+    };
     let catalog = Catalog::load(repo)?;
     let files = if results.is_empty() {
         default_results(repo)
@@ -766,18 +828,18 @@ pub async fn run(
         }
     }
     let surface = extract(repo)?;
-    let mut cov = evaluate(&catalog, &reports, &surface, profiles);
-    if live {
-        cov.live = live_check(repo, &surface).await;
+    let mut cov = evaluate(&catalog, &reports, &surface, profiles, pairs);
+    if let Some(binary) = live {
+        cov.live = live_check(repo, binary, &surface).await;
     }
-    println!(
+    say(format!(
         "coverage: {}/{} capability-profile pairs covered by passing assertions ({} capabilities, {} engine declarations, {} result file(s))",
         cov.covered,
         cov.total,
         catalog.capability.len(),
         surface.decls.len(),
         files.len()
-    );
+    ));
     let sections = [
         ("uncovered", &cov.uncovered),
         ("not in the catalog", &cov.undeclared),
@@ -785,15 +847,18 @@ pub async fn run(
         ("unrecognised declarations", &cov.unrecognised),
         ("live cross-check", &cov.live),
     ];
+    for u in &cov.unjudged {
+        say(format!("not judged: {u}"));
+    }
     let mut bad = false;
     for (title, items) in sections {
         if items.is_empty() {
             continue;
         }
         bad = true;
-        println!("{title} ({}):", items.len());
+        say(format!("{title} ({}):", items.len()));
         for i in items.iter().take(200) {
-            println!("  {i}");
+            say(format!("  {i}"));
         }
     }
     Ok(if strict && bad { 1 } else { 0 })

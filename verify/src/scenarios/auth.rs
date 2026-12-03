@@ -31,7 +31,9 @@ const ALL: &str = "hie/*";
 /// An instance that requires bearer tokens from `idp`, refreshing its JWKS
 /// without a minimum interval unless the scenario sets one.
 fn with_auth(b: InstanceBuilder, idp: &FakeIdp) -> InstanceBuilder {
-    b.env("HIE_AUTH_ENABLED", "true")
+    let observer = idp.clone();
+    b.observer(move || observer.current_token(READ))
+        .env("HIE_AUTH_ENABLED", "true")
         .env("HIE_AUTH_JWKS_URL", &idp.jwks_url())
         .env("HIE_AUTH_ISSUER", ISSUER)
         .env("HIE_AUTH_AUDIENCE", AUDIENCE)
@@ -456,6 +458,10 @@ pub fn register(r: &mut Registry) {
                 // Without HIE_AUTH_AUDIENCE, the audience is not checked.
                 let open = cx
                     .hie("hie-no-aud")
+                    .observer({
+                        let idp = idp.clone();
+                        move || idp.current_token(READ)
+                    })
                     .env("HIE_AUTH_ENABLED", "1")
                     .env("HIE_AUTH_JWKS_URL", &idp.jwks_url())
                     .env("HIE_AUTH_ISSUER", ISSUER)
@@ -500,6 +506,10 @@ pub fn register(r: &mut Registry) {
                     BTreeMap::from([(DEFAULT_KID, 200), ("hv-rs384", 200), ("hv-es256", 200), ("hv-es384", 200), ("hv-rs512", 401)]),
                 )?;
                 let narrow = with_auth(cx.hie("hie-es256"), &idp)
+                    .observer({
+                        let idp = idp.clone();
+                        move || idp.jwt().kid("hv-es256").claim("scope", READ).sign()
+                    })
                     .env("HIE_AUTH_ALGORITHMS", "ES256")
                     .start()
                     .await?;
@@ -553,7 +563,13 @@ pub fn register(r: &mut Registry) {
             .run(|cx| async move {
                 let idp = cx.fake_idp().await?;
                 idp.add_key(SigningKey::ec("hv-next", Algorithm::ES256)?);
+                // The engine never learns the new key here: the guard reads
+                // with the one it cached.
                 let hie = with_auth(cx.hie("hie"), &idp)
+                    .observer({
+                        let idp = idp.clone();
+                        move || idp.token(READ)
+                    })
                     .env("HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL", "3600")
                     .start()
                     .await?;

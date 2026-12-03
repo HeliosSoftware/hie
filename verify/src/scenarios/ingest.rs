@@ -1257,12 +1257,9 @@ fn stores(r: &mut Registry) {
 
 /// The older binary that writes the store first, from `cargo verify upgrade`.
 fn upgrade_from() -> Option<(PathBuf, PathBuf, String)> {
-    let bin = std::env::var_os("HIE_VERIFY_UPGRADE_FROM").map(PathBuf::from)?;
-    let bundle = std::env::var_os("HIE_VERIFY_UPGRADE_FROM_BUNDLE")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let label = std::env::var("HIE_VERIFY_UPGRADE_LABEL").unwrap_or_default();
-    Some((bin, bundle, label))
+    crate::runner::UPGRADE_FROM
+        .get()
+        .map(|u| (u.bin.clone(), u.bundle.clone(), u.label.clone()))
 }
 
 /// A transform both sides can run: it imports nothing an older runtime lacks.
@@ -1271,8 +1268,8 @@ const PORTABLE: &str = "# hie-verify: a transform every runtime since 0.2 can ru
 fn upgrade(r: &mut Registry) {
     r.add(
         scn!("ingest.upgrade.store")
-            .caps(&["ingest.upgrade"])
-            .about("a store written by an older binary (cargo verify upgrade --from <ref>; the candidate itself otherwise) is read by the candidate: loads, rows, dedupe, Retry")
+            .caps(&["ingest.reopen", "ingest.upgrade"])
+            .about("a store written by an older binary (cargo verify upgrade --from <ref>: ingest.upgrade) or by the candidate itself (a tier run: ingest.reopen) is read by the candidate: loads, rows, dedupe, Retry")
             .budget(90)
             // Binaries before 0.3 kept no event log: their loads have no
             // load.received, so a later load.finished or load.retried has none.
@@ -1286,10 +1283,14 @@ fn upgrade(r: &mut Registry) {
                         (label.clone(), Some((bin.clone(), bundle.clone())))
                     }
                     None => {
-                        cx.note("HIE_VERIFY_UPGRADE_FROM is not set: the upgrade part (an older binary writing the store) is skipped and the candidate writes it");
+                        cx.note("no older binary (cargo verify upgrade --from): the candidate writes the store, and the assertions are ingest.reopen.*");
                         ("candidate".to_string(), None)
                     }
                 };
+                // An older binary proves the upgrade; without one the same
+                // steps prove only that a store is read again.
+                let prefix = if old.is_some() { "ingest.upgrade" } else { "ingest.reopen" };
+                let a = |n: &str| format!("{prefix}.{n}");
                 let def = json!({
                     "id": "upg", "name": "Upgrade",
                     "source": {"type": "folder", "path": "inbox/upg", "pattern": "*.csv",
@@ -1342,7 +1343,7 @@ fn upgrade(r: &mut Registry) {
                 hie.start().await?;
                 let kept = load_detail(&hie, old_id).await?;
                 cx.check_subset(
-                    "ingest.upgrade.load_kept",
+                    &a("load_kept"),
                     &kept,
                     &json!({"id": old_id, "source_id": "upg", "name": "before.csv", "status": "done",
                             "records": 2, "sent": 1, "rejected": 1, "failed": true}),
@@ -1361,7 +1362,7 @@ fn upgrade(r: &mut Registry) {
                     out.sort_by_key(|x| x.0.as_i64());
                     out
                 };
-                cx.check_eq("ingest.upgrade.rows_kept", pick(&new_recs), pick(&old_recs))?;
+                cx.check_eq(&a("rows_kept"), pick(&new_recs), pick(&old_recs))?;
                 // The same bytes again are a duplicate of the older load; new
                 // bytes load; a Retry of the older load works.
                 cx.drop_file(&hie, "upg", "inbox/upg/before-again.csv", &before).await?;
@@ -1371,12 +1372,12 @@ fn upgrade(r: &mut Registry) {
                 let loads = cx.wait_loads_settled(&hie, "upg", 3, T).await?;
                 let by = |n: &str| loads.iter().find(|l| l["name"] == n).cloned().unwrap_or(Value::Null);
                 cx.check_subset(
-                    "ingest.upgrade.dedupe_across",
+                    &a("dedupe_across"),
                     &by("before-again.csv"),
                     &json!({"status": "duplicate", "duplicate_of": old_id}),
                 )?;
                 cx.check_subset(
-                    "ingest.upgrade.new_load",
+                    &a("new_load"),
                     &by("after.csv"),
                     &json!({"status": "done", "sent": 1}),
                 )?;
@@ -1388,13 +1389,13 @@ fn upgrade(r: &mut Registry) {
                     .post_empty(&format!("/api/loads/{old_id}/retry"))
                     .await?
                     .ok_json(202)?;
-                cx.check_eq("ingest.upgrade.retry_answer", r["retried"].as_i64(), Some(1))?;
+                cx.check_eq(&a("retry_answer"), r["retried"].as_i64(), Some(1))?;
                 let l = wait_load(&cx, &hie, old_id, "the older load retried", |l| {
                     l["status"] == "done" && l["sent"] == 2
                 })
                 .await?;
-                cx.check_eq("ingest.upgrade.retry_effect", l["failed"].as_bool(), Some(false))?;
-                cx.check_eq("ingest.upgrade.delivered", hfs.ledger_len(), 3)?;
+                cx.check_eq(&a("retry_effect"), l["failed"].as_bool(), Some(false))?;
+                cx.check_eq(&a("delivered"), hfs.ledger_len(), 3)?;
                 Ok(())
             }),
     );

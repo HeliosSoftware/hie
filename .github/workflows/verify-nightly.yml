@@ -1,8 +1,9 @@
 name: Verify (nightly)
 
-# The two lanes of `cargo verify` that are too slow or too heavy for every
-# pull request: the pinned real services (verify/services/) and real elapsed
-# time. Each run reports with --retries 0, so a failure is a failure.
+# The lanes of `cargo verify` that are too slow or too heavy for every pull
+# request: the pinned real services (verify/services/), a store written by the
+# previous release, and real elapsed time. Each run reports with --retries 0,
+# so a failure is a failure.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -40,6 +41,29 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hie-verify-real-services
+          path: |
+            target/hie-verify/runs/
+            target/hie-verify/results/
+          retention-days: 7
+
+  upgrade:
+    name: Store upgrade
+    runs-on: self-hosted
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The older release is built from its tag in a scratch worktree.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: A store written by the previous release
+        run: cargo verify upgrade --from v0.3.0 --profile sqlite --profile postgres --retries 0
+      - name: Keep the failing runs' artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hie-verify-upgrade
           path: |
             target/hie-verify/runs/
             target/hie-verify/results/

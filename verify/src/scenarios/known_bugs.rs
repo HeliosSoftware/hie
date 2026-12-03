@@ -125,10 +125,17 @@ fn delivery(r: &mut Registry) {
                     format!("{} status poll(s)", polls.len()),
                 )?;
                 let reads = hfs.receipt_reads();
+                // The receipts were read, from the third origin: what follows
+                // is about the bearer alone.
+                cx.check(
+                    "delivery.bulk.receipts_read_on_foreign_origin",
+                    !reads.is_empty() && reads.iter().all(|r| r.server == "hfs-receipts"),
+                    format!("receipt reads: {:?}", reads.iter().map(|r| &r.server).collect::<Vec<_>>()),
+                )?;
                 let carried = reads.iter().filter(|r| r.header("authorization").is_some()).count();
                 cx.check(
                     "delivery.bulk.receipts_no_bearer_foreign_origin",
-                    !reads.is_empty() && reads.iter().all(|r| r.server == "hfs-receipts") && carried == 0,
+                    carried == 0,
                     format!("{carried} of {} receipt read(s) on the third origin carried the engine's bearer", reads.len()),
                 )?;
                 Ok(())

@@ -376,6 +376,14 @@ impl Owned {
     }
 }
 
+/// A scenario that panicked never reaches `stop_all`: its stand-ins stop
+/// when the registry goes.
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 tokio::task_local! {
     static OWNER: Arc<Owned>;
 }

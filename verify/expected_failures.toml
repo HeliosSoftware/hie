@@ -1,9 +1,10 @@
 # Confirmed engine bugs, kept as strict expected failures: each scenario must
 # fail at exactly the named assertion (its first failure) on the listed
-# profiles. A pass, or a failure at another assertion, fails the run.
+# profiles. A pass, or a failure at another assertion, fails the run; so does
+# any further failure not listed in `also` (the oracles the same bug trips).
 #
 # Fields: id, scenario, assertion, profiles, review_date (YYYY-MM-DD),
-# summary, engine_refs (`src/<file>.rs:<line>[-<line>]`).
+# summary, engine_refs (`src/<file>.rs:<line>[-<line>]`), also.
 
 # ==== group: sources ====
 
@@ -56,6 +57,7 @@ engine_refs = ["src/source.rs:1124-1152", "src/credentials.rs:137"]
 id = "fhir-source-error-body-echo"
 scenario = "sources.fhir_server.echoed_secrets_withheld"
 assertion = "sources.fhir_server.echo_not_in_log_or_test"
+also = ["oracle:secret_canary"]
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "Error bodies of a FHIR server and of its token endpoint are copied into errors unredacted, so a server that repeats the bearer token or client secret puts it in the engine log and the source test answer"
@@ -78,6 +80,7 @@ engine_refs = ["src/manager.rs:1015-1060", "src/source.rs:965-971"]
 id = "bulk-credential-origin-policy"
 scenario = "delivery.bulk.credential_origin"
 assertion = "delivery.bulk.receipts_no_bearer_foreign_origin"
+also = ["oracle:credential_origin"]
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "Outbound $bulk-submit reads every receipt file with the engine's HFS bearer, whatever its origin; the manifest path sends it only to the FHIR base and the status URL's origin"
@@ -100,6 +103,7 @@ engine_refs = ["src/pipeline.rs:1146", "src/bulk.rs:501"]
 id = "production-store-selection"
 scenario = "ingest.store_selection.test_url_ignored"
 assertion = "ingest.store_selection.sqlite_file_used"
+also = ["oracle:input_accounting"]
 profiles = ["postgres"]
 review_date = "2027-03-01"
 summary = "Db::open prefers HIE_TEST_DATABASE_URL over the configured SQLite file, so a released binary run with that variable set writes a PostgreSQL schema named after the path and leaves data/hie.db empty"
@@ -122,6 +126,7 @@ engine_refs = ["src/main.rs:147-151", "src/pipeline.rs:507-512"]
 id = "token-error-body-echo-start"
 scenario = "auth.hfs_identity.echoed_secret_at_start"
 assertion = "auth.hfs_identity.echo_not_in_refusal"
+also = ["oracle:secret_canary"]
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "The token endpoint's error body is copied unredacted into the error, so a provider that repeats the client secret puts it in the refused start's log"
@@ -131,6 +136,7 @@ engine_refs = ["src/credentials.rs:166-172"]
 id = "token-error-body-echo-running"
 scenario = "auth.hfs_identity.echoed_secret"
 assertion = "auth.hfs_identity.echo_not_logged"
+also = ["oracle:secret_canary"]
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "While the engine runs, a token endpoint error body that repeats the client secret is carried unredacted into the log, alerts, events, records, source state and the store"
@@ -144,6 +150,7 @@ engine_refs = ["src/credentials.rs:166-172"]
 id = "invalid-query-echo"
 scenario = "events.walk.unknown_kind_not_echoed"
 assertion = "events.walk.refusal_not_echoed"
+also = ["oracle:error_hygiene"]
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "GET /api/events refuses an unknown kind with a sentence that repeats the value sent, where the API documentation says the sentence never repeats it"

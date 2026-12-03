@@ -751,6 +751,7 @@ pub struct InstanceBuilder {
     own_port: bool,
     docker_args: Vec<String>,
     copy_transforms: bool,
+    observer: Option<crate::instance::Observer>,
 }
 
 impl InstanceBuilder {
@@ -781,7 +782,15 @@ impl InstanceBuilder {
             own_port: true,
             docker_args: Vec::new(),
             copy_transforms: true,
+            observer: None,
         }
+    }
+
+    /// The token the guard reads this instance's API with, when the
+    /// instance requires bearer tokens (minted at each read).
+    pub fn observer(mut self, mint: impl Fn() -> String + Send + Sync + 'static) -> Self {
+        self.observer = Some(Arc::new(mint));
+        self
     }
 
     /// Delivers to this stand-in (`fhir_base_url`).
@@ -1027,6 +1036,9 @@ impl InstanceBuilder {
             cx.trace(),
             cx.ports().clone(),
         );
+        if let Some(m) = &self.observer {
+            hie.set_observer(m.clone());
+        }
         cx.add_instance(hie.clone());
         Ok(hie)
     }

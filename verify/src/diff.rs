@@ -11,6 +11,38 @@ use serde_json::Value;
 
 /// Every difference between two JSON values, as `$.path: expected X, got Y`.
 pub fn json_diff(expected: &Value, actual: &Value) -> Vec<String> {
+    deltas(expected, actual)
+        .iter()
+        .map(Delta::describe)
+        .collect()
+}
+
+/// One difference: where, and the values on each side (`None`: absent).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delta {
+    pub path: String,
+    pub old: Option<Value>,
+    pub new: Option<Value>,
+}
+
+impl Delta {
+    pub fn describe(&self) -> String {
+        let p = &self.path;
+        match (&self.old, &self.new) {
+            (Some(e), None) => format!("{p}: expected {}, missing", short(e)),
+            (None, Some(a)) => format!("{p}: unexpected {}", short(a)),
+            (Some(Value::String(e)), Some(Value::String(a))) => {
+                let (x, y) = around_first_difference(e, a);
+                format!("{p}: expected {x}, got {y}")
+            }
+            (Some(e), Some(a)) => format!("{p}: expected {}, got {}", short(e), short(a)),
+            (None, None) => format!("{p}: no difference"),
+        }
+    }
+}
+
+/// Every difference between two JSON values.
+pub fn deltas(expected: &Value, actual: &Value) -> Vec<Delta> {
     let mut out = Vec::new();
     walk("$", expected, actual, &mut out);
     out
@@ -28,19 +60,24 @@ fn short(v: &Value) -> String {
     }
 }
 
-fn walk(path: &str, e: &Value, a: &Value, out: &mut Vec<String>) {
+fn walk(path: &str, e: &Value, a: &Value, out: &mut Vec<Delta>) {
+    let delta = |p: String, old: Option<&Value>, new: Option<&Value>| Delta {
+        path: p,
+        old: old.cloned(),
+        new: new.cloned(),
+    };
     match (e, a) {
         (Value::Object(eo), Value::Object(ao)) => {
             for (k, ev) in eo {
                 let p = format!("{path}.{k}");
                 match ao.get(k) {
                     Some(av) => walk(&p, ev, av, out),
-                    None => out.push(format!("{p}: expected {}, missing", short(ev))),
+                    None => out.push(delta(p, Some(ev), None)),
                 }
             }
             for (k, av) in ao {
                 if !eo.contains_key(k) {
-                    out.push(format!("{path}.{k}: unexpected {}", short(av)));
+                    out.push(delta(format!("{path}.{k}"), None, Some(av)));
                 }
             }
         }
@@ -49,18 +86,13 @@ fn walk(path: &str, e: &Value, a: &Value, out: &mut Vec<String>) {
                 let p = format!("{path}[{i}]");
                 match (ea.get(i), aa.get(i)) {
                     (Some(x), Some(y)) => walk(&p, x, y, out),
-                    (Some(x), None) => out.push(format!("{p}: expected {}, missing", short(x))),
-                    (None, Some(y)) => out.push(format!("{p}: unexpected {}", short(y))),
-                    (None, None) => {}
+                    (x, y) if x.is_some() || y.is_some() => out.push(delta(p, x, y)),
+                    _ => {}
                 }
             }
         }
         _ if e == a => {}
-        (Value::String(es), Value::String(as_)) => {
-            let (x, y) = around_first_difference(es, as_);
-            out.push(format!("{path}: expected {x}, got {y}"))
-        }
-        _ => out.push(format!("{path}: expected {}, got {}", short(e), short(a))),
+        _ => out.push(delta(path.to_string(), Some(e), Some(a))),
     }
 }
 
@@ -194,9 +226,10 @@ pub fn compare(
         for name in names {
             let e = bt.get(name).cloned().unwrap_or(Value::Null);
             let a = ct.get(name).cloned().unwrap_or(Value::Null);
-            let diffs: Vec<String> = json_diff(&e, &a)
-                .into_iter()
+            let diffs: Vec<String> = deltas(&e, &a)
+                .iter()
                 .filter(|d| !allowed(allow, scenario, profile, name, d))
+                .map(Delta::describe)
                 .collect();
             if !diffs.is_empty() {
                 findings.push(DiffFinding {
@@ -216,17 +249,27 @@ pub fn compare(
     (findings, only)
 }
 
-fn allowed(allow: &AllowFile, scenario: &str, profile: &str, name: &str, d: &str) -> bool {
+/// Whether `path` is `field` or lies under it (a whole segment, so `$.a`
+/// covers `$.a.b` and `$.a[0]` but not `$.ab`).
+fn under(path: &str, field: &str) -> bool {
+    path == field
+        || path
+            .strip_prefix(field)
+            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+}
+
+/// Whether an allow-list entry covers this difference: same scenario (and
+/// profile when given), a path at or under `field` (the transcript's name,
+/// then the path inside it), and the exact old and new values when given.
+fn allowed(allow: &AllowFile, scenario: &str, profile: &str, name: &str, d: &Delta) -> bool {
     allow.allow.iter().any(|a| {
+        let field = format!("$.{}", a.field.trim_start_matches("$."));
+        let named = format!("$.{name}{}", d.path.trim_start_matches('$'));
         a.scenario == scenario
             && a.profile.as_deref().is_none_or(|p| p == profile)
-            && {
-                let full = format!("$.{}", a.field.trim_start_matches("$."));
-                let path = d.split(':').next().unwrap_or_default();
-                let local = format!("$.{name}{}", path.trim_start_matches('$'));
-                local.starts_with(&full) || path.starts_with(&full)
-            }
-            && a.new.as_ref().is_none_or(|n| d.contains(&n.to_string()))
+            && under(&named, &field)
+            && a.old.as_ref().is_none_or(|o| d.old.as_ref() == Some(o))
+            && a.new.as_ref().is_none_or(|n| d.new.as_ref() == Some(n))
     })
 }
 
@@ -237,7 +280,13 @@ pub fn resolve_baseline(
     spec: &str,
     features_off: bool,
 ) -> Result<(PathBuf, PathBuf, String)> {
-    let p = Path::new(spec);
+    // Scenarios start the engine from their own directories: a path is made
+    // absolute here.
+    let p = &if Path::new(spec).exists() {
+        std::path::absolute(spec).with_context(|| format!("resolving {spec}"))?
+    } else {
+        PathBuf::from(spec)
+    };
     if p.is_file() {
         let bundle = p
             .parent()
@@ -289,16 +338,15 @@ pub fn resolve_baseline(
     let manifest = tree.join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest)?;
     if !text.lines().any(|l| l.trim() == "[workspace]") {
-        std::fs::write(
-            &manifest,
-            format!(
-                "{text}
-[workspace]
-"
-            ),
-        )?;
+        std::fs::write(&manifest, format!("{text}\n[workspace]\n"))?;
     }
-    let target_dir = dir.join("target");
+    // The two feature sets build into separate directories: one would
+    // overwrite the other's `debug/hie`.
+    let target_dir = dir.join(if features_off {
+        "target-no-secrets"
+    } else {
+        "target"
+    });
     let mut cmd = std::process::Command::new("cargo");
     cmd.args(["build", "--bin", "hie", "-p", "helios-hie", "--target-dir"])
         .arg(&target_dir)
@@ -329,5 +377,36 @@ mod tests {
         let d = json_diff(&e, &a);
         assert_eq!(d.len(), 1);
         assert!(d[0].contains("AAA") && d[0].contains("BBB"), "{}", d[0]);
+    }
+
+    /// An allow-list entry covers its own field and values only: not a
+    /// sibling sharing a prefix, not other old or new values.
+    #[test]
+    fn allow_list_matches_fields_and_values_exactly() {
+        let allow = |field: &str, old: Option<Value>, new: Option<Value>| AllowFile {
+            allow: vec![AllowedDelta {
+                scenario: "s".into(),
+                profile: None,
+                field: field.into(),
+                old,
+                new,
+                reason: String::new(),
+            }],
+        };
+        let d = |path: &str, old: i64, new: i64| Delta {
+            path: path.into(),
+            old: Some(old.into()),
+            new: Some(new.into()),
+        };
+        let a = allow("t.a", Some(0.into()), Some(1.into()));
+        assert!(allowed(&a, "s", "sqlite", "t", &d("$.a", 0, 1)));
+        assert!(!allowed(&a, "s", "sqlite", "t", &d("$.ab", 0, 1)));
+        assert!(!allowed(&a, "s", "sqlite", "t", &d("$.a", 0, 10)));
+        assert!(!allowed(&a, "s", "sqlite", "t", &d("$.a", 5, 1)));
+        assert!(!allowed(&a, "other", "sqlite", "t", &d("$.a", 0, 1)));
+        let any = allow("t.a", None, None);
+        assert!(allowed(&any, "s", "sqlite", "t", &d("$.a.b", 3, 4)));
+        assert!(allowed(&any, "s", "sqlite", "t", &d("$.a[2]", 3, 4)));
+        assert!(!allowed(&any, "s", "sqlite", "u", &d("$.a", 3, 4)));
     }
 }

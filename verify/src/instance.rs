@@ -62,7 +62,11 @@ struct Inner {
     trace: Trace,
     ports: crate::harness::Ports,
     starts: Mutex<u32>,
+    observer: Mutex<Option<Observer>>,
 }
+
+/// Mints the token the guard reads an auth-enabled instance with.
+pub type Observer = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// A handle on one engine instance. Cheap to clone.
 #[derive(Clone)]
@@ -85,7 +89,12 @@ impl Hie {
         trace: Trace,
         ports: crate::harness::Ports,
     ) -> Hie {
-        let api = ApiClient::new(name, format!("http://127.0.0.1:{port}"), trace.clone());
+        // A container on a remote daemon publishes its port there.
+        let host = match launch.mode {
+            Mode::Docker { .. } => docker::daemon_host(),
+            Mode::Local { .. } => "127.0.0.1".to_string(),
+        };
+        let api = ApiClient::new(name, format!("http://{host}:{port}"), trace.clone());
         Hie {
             inner: Arc::new(Inner {
                 name: name.to_string(),
@@ -100,6 +109,7 @@ impl Hie {
                 trace,
                 ports,
                 starts: Mutex::new(0),
+                observer: Mutex::new(None),
             }),
         }
     }
@@ -164,6 +174,22 @@ impl Hie {
     /// The same API with a bearer token.
     pub fn as_token(&self, token: &str) -> ApiClient {
         self.api().with_token(token)
+    }
+
+    /// How the guard gets a token for this instance's API (an instance that
+    /// requires bearer tokens).
+    pub fn set_observer(&self, mint: Observer) {
+        *self.inner.observer.lock().unwrap() = Some(mint);
+    }
+
+    /// The API the guard reads with: a fresh observer token when the
+    /// instance requires one.
+    pub fn observer_api(&self) -> ApiClient {
+        let mint = self.inner.observer.lock().unwrap().clone();
+        match mint {
+            Some(m) => self.api().with_token(m()),
+            None => self.api(),
+        }
     }
 
     pub async fn get(&self, path: &str) -> Result<Resp> {
@@ -370,13 +396,16 @@ impl Hie {
         args.extend(launch.args.iter().cloned());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let id = docker::run(&refs).await?;
-        if remote {
-            docker::run(&[
+        if remote
+            && let Err(e) = docker::run(&[
                 "cp",
                 &format!("{}/.", self.dir().display()),
                 &format!("{id}:{CONTAINER_WORK}"),
             ])
-            .await?;
+            .await
+        {
+            docker::remove(&id).await;
+            return Err(e);
         }
         if let Err(e) = docker::run(&["start", &id]).await {
             docker::remove(&id).await;

@@ -1946,8 +1946,8 @@ fn s3(r: &mut Registry) {
     );
 
     // Asserts docs/sources.md ("an empty one is refused, since it cannot be
-    // unset"). Fails on a38c4a1, which reads an empty value as unset: a bug
-    // candidate for the lead, deliberately not an expected failure.
+    // unset"). Fails on a38c4a1, which reads an empty value as unset: the
+    // expected failure `empty-aws-routing-value` (issue #54).
     r.add(
         scn!("sources.s3.empty_routing_value_refused")
             .caps(&["sources.s3.routing_env"])
@@ -2601,8 +2601,8 @@ fn sqs_notifications(r: &mut Registry) {
     // are in the store, so a pass that fails leaves them to be delivered
     // again"). Fails on a38c4a1: the receipts a failed pass took stay in the
     // source and the next successful pass deletes them with its own
-    // (src/source.rs ObjectSource::announced / settle_notifications). A bug
-    // candidate for the lead, deliberately not an expected failure.
+    // (src/source.rs ObjectSource::announced / settle_notifications): the
+    // expected failure `sqs-failed-pass-receipts` (issue #55).
     r.add(
         scn!("sources.sqs.failed_receipts_not_reused")
             .caps(&["sources.sqs.redelivery"])
@@ -3126,8 +3126,8 @@ fn fhir_server(r: &mut Registry) {
     // Asserts the SPEC's "client-credentials + 401 refresh": a token the server
     // refuses with 401 is dropped and a new one fetched, once. Fails on
     // a38c4a1: FhirServerSource::get (src/source.rs) keeps the cached token
-    // until it expires and never calls TokenSource::invalidate. A bug
-    // candidate for the lead, deliberately not an expected failure.
+    // until it expires and never calls TokenSource::invalidate: the expected
+    // failure `fhir-source-401-refresh` (issue #58).
     r.add(
         scn!("sources.fhir_server.refresh_on_401")
             .caps(&["sources.fhir_server.auth"])
@@ -3242,8 +3242,8 @@ fn fhir_server(r: &mut Registry) {
     // (src/source.rs) puts up to 300 characters of the error body in the
     // error, which the pass logs and the test returns in `newest_at`
     // (src/manager.rs test); TokenSource::fetch (src/credentials.rs) does the
-    // same with 200 characters of the token endpoint's body. A bug candidate
-    // for the lead, deliberately not an expected failure.
+    // same with 200 characters of the token endpoint's body: the expected
+    // failure `fhir-source-error-body-echo` (issue #56).
     r.add(
         scn!("sources.fhir_server.echoed_secrets_withheld")
             .caps(&["sources.fhir_server.error_bodies"])
@@ -4235,7 +4235,7 @@ fn mllp_sources(r: &mut Registry) {
     // definition"). Fails on a38c4a1: Manager::test (src/manager.rs) builds a
     // new source under the id `test`, whose listener has not started, so
     // Source::probe (src/source.rs) tries to bind the port the running source
-    // holds. A bug candidate for the lead, deliberately not an expected failure.
+    // holds: the expected failure `mllp-test-own-port` (issue #57).
     r.add(
         scn!("sources.mllp.test_own_running_source")
             .caps(&["sources.mllp.test_running"])

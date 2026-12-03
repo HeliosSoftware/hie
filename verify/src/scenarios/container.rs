@@ -159,6 +159,9 @@ pub fn register(r: &mut Registry) {
                 hie.check_now("lab").await?;
                 cx.wait_loads_settled(&hie, "lab", 1, Duration::from_secs(40))
                     .await?;
+                // What reached the server before the restart: nothing more
+                // may follow for the same bytes.
+                let sent = hfs.batch_entries().len();
                 hie.restart().await?;
                 let loads = hie.get_json("/api/sources/lab/loads").await?;
                 let n = loads["loads"]
@@ -178,7 +181,11 @@ pub fn register(r: &mut Registry) {
                     dup,
                     format!("no load marked duplicate: {loads:?}"),
                 )?;
-                cx.check_eq("container.restart.no_resend", hfs.ledger_len(), 3)?;
+                cx.check_eq(
+                    "container.restart.no_resend",
+                    (hfs.batch_entries().len(), hfs.ledger_len()),
+                    (sent, 3),
+                )?;
                 Ok(())
             }),
     );

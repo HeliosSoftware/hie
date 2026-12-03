@@ -12,6 +12,7 @@ use crate::harness::Ctx;
 use crate::instance::{ExitRec, Hie};
 use crate::registry::Allow;
 use crate::report::{Failure, FailureKind};
+use crate::target::ApiClient;
 
 /// What the guard read from one instance before stopping it.
 #[derive(Clone, Debug, Default)]
@@ -29,6 +30,33 @@ pub struct InstObs {
     pub records: BTreeMap<i64, Vec<Value>>,
     pub records_complete: bool,
     pub exit: Option<ExitRec>,
+    /// Reads of the API the guard could not make (not 200, or no JSON).
+    pub read_errors: Vec<String>,
+}
+
+/// `GET path` with the guard's credentials; a failure is noted, not hidden.
+async fn read(api: &ApiClient, path: &str, errors: &mut Vec<String>) -> Option<Value> {
+    match api.get(path).await {
+        Ok(r) if r.status == 200 => match r.json() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errors.push(format!("GET {path}: {e:#}"));
+                None
+            }
+        },
+        Ok(r) => {
+            errors.push(format!(
+                "GET {path} answered {}: {}",
+                r.status,
+                r.text().chars().take(200).collect::<String>()
+            ));
+            None
+        }
+        Err(e) => {
+            errors.push(format!("GET {path}: {e:#}"));
+            None
+        }
+    }
 }
 
 /// Reads everything the oracles need from a running instance.
@@ -48,6 +76,9 @@ pub async fn observe(hie: &Hie) -> InstObs {
     if !o.reachable {
         return o;
     }
+    // An instance that requires bearer tokens is read with the observer's.
+    let api = hie.observer_api();
+    let errs = &mut o.read_errors;
     // Loads, every page.
     let mut cursor: Option<String> = None;
     for _ in 0..200 {
@@ -55,7 +86,7 @@ pub async fn observe(hie: &Hie) -> InstObs {
             Some(c) => format!("/api/loads?limit=200&cursor={c}"),
             None => "/api/loads?limit=200".to_string(),
         };
-        let Ok(v) = hie.get_json(&path).await else {
+        let Some(v) = read(&api, &path, errs).await else {
             break;
         };
         o.loads
@@ -65,15 +96,14 @@ pub async fn observe(hie: &Hie) -> InstObs {
             None => break,
         }
     }
-    if let Ok(v) = hie.get_json("/api/sources").await {
+    if let Some(v) = read(&api, "/api/sources", errs).await {
         o.sources = v
             .as_array()
             .cloned()
             .or_else(|| v["sources"].as_array().cloned())
             .unwrap_or_default();
     }
-    o.monitoring = hie
-        .get_json("/api/monitoring/status")
+    o.monitoring = read(&api, "/api/monitoring/status", errs)
         .await
         .unwrap_or(Value::Null);
     // The whole event log, following the cursor.
@@ -83,7 +113,7 @@ pub async fn observe(hie: &Hie) -> InstObs {
             Some(c) => format!("/api/events?limit=1000&cursor={c}"),
             None => "/api/events?limit=1000".to_string(),
         };
-        let Ok(v) = hie.get_json(&path).await else {
+        let Some(v) = read(&api, &path, errs).await else {
             break;
         };
         o.events
@@ -102,7 +132,7 @@ pub async fn observe(hie: &Hie) -> InstObs {
             Some(c) => format!("/api/alerts?limit=1000&cursor={c}"),
             None => "/api/alerts?limit=1000".to_string(),
         };
-        let Ok(v) = hie.get_json(&path).await else {
+        let Some(v) = read(&api, &path, errs).await else {
             break;
         };
         o.alerts
@@ -112,8 +142,10 @@ pub async fn observe(hie: &Hie) -> InstObs {
             None => break,
         }
     }
-    if let Ok(r) = hie.get("/metrics").await {
-        o.metrics = r.text();
+    match api.get("/metrics").await {
+        Ok(r) if r.status == 200 => o.metrics = r.text(),
+        Ok(r) => errs.push(format!("GET /metrics answered {}", r.status)),
+        Err(e) => errs.push(format!("GET /metrics: {e:#}")),
     }
     // Record details for the input-accounting oracle, when the store is small.
     let total: i64 = o
@@ -128,9 +160,12 @@ pub async fn observe(hie: &Hie) -> InstObs {
             if l["manifest"].is_object() || l["records"].as_i64().unwrap_or(0) == 0 {
                 continue;
             }
-            let Ok(v) = hie
-                .get_json(&format!("/api/records?file_id={id}&limit=10000"))
-                .await
+            let Some(v) = read(
+                &api,
+                &format!("/api/records?file_id={id}&limit=10000"),
+                errs,
+            )
+            .await
             else {
                 o.records_complete = false;
                 continue;
@@ -138,7 +173,7 @@ pub async fn observe(hie: &Hie) -> InstObs {
             let mut details = Vec::new();
             for r in v["records"].as_array().cloned().unwrap_or_default() {
                 if let Some(rid) = r["id"].as_i64()
-                    && let Ok(d) = hie.get_json(&format!("/api/records/{rid}")).await
+                    && let Some(d) = read(&api, &format!("/api/records/{rid}"), errs).await
                 {
                     details.push(d);
                 }
@@ -174,6 +209,16 @@ pub async fn check_all(cx: &Ctx, obs: &[InstObs]) -> Vec<Violation> {
     let s = cx.scenario().clone();
     let mut v = Vec::new();
     for o in obs.iter().filter(|o| o.reachable) {
+        // An oracle over data the guard could not read would pass vacuously.
+        for e in &o.read_errors {
+            v.push(Violation::new(
+                "guard_reads",
+                format!(
+                    "{}: the guard could not read the API after the scenario: {e}",
+                    o.name
+                ),
+            ));
+        }
         input_accounting(cx, o, &s, &mut v);
         if !s.allows(&Allow::CountMismatch) {
             load_consistency(o, &mut v);

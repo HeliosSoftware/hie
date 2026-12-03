@@ -163,6 +163,25 @@ impl ScenarioResult {
     pub fn ok(&self) -> bool {
         matches!(self.status, Status::Pass | Status::Xfail)
     }
+
+    /// A run that could not be judged (status `error`).
+    pub fn error(scenario: &str, profile: &str, message: String) -> ScenarioResult {
+        ScenarioResult {
+            scenario: scenario.to_string(),
+            profile: profile.to_string(),
+            capabilities: Vec::new(),
+            status: Status::Error,
+            attempt: 0,
+            duration_ms: 0,
+            budget_ms: 0,
+            failures: vec![Failure::setup(message)],
+            assertions: Vec::new(),
+            location: String::new(),
+            repro_cmd: String::new(),
+            artifact_dir: String::new(),
+            expected_failure: None,
+        }
+    }
 }
 
 /// Every result of one invocation, written to `results.json` for `coverage`.

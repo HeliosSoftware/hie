@@ -1281,6 +1281,11 @@ pub fn register(r: &mut Registry) {
                     .start()
                     .await?;
                 let admin = svc.token("hie-admin-client", "hie-admin-secret").await?;
+                // The guard reads the API with the admin client's token.
+                hie.set_observer({
+                    let admin = admin.clone();
+                    std::sync::Arc::new(move || admin.clone())
+                });
                 let operator = svc.token("hie-operator-client", "hie-operator-secret").await?;
                 let monitor = svc.token("hie-monitor-client", "hie-monitor-secret").await?;
                 let foreign = svc.token("hfs-backend-client", "hfs-backend-secret").await?;

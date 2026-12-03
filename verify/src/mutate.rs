@@ -223,7 +223,8 @@ pub async fn run(repo: &Path, only: &[String], log: &str) -> Result<i32> {
     })
 }
 
-/// Copies the checkout's `src/`, `Cargo.toml` and `Cargo.lock` over the tree.
+/// Copies the checkout's `src/`, `Cargo.lock` and `hie_runtime/limits.pin`
+/// over the tree.
 fn sync_src(repo: &Path, tree: &Path) -> Result<()> {
     for e in walkdir::WalkDir::new(repo.join("src"))
         .into_iter()

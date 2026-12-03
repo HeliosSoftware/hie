@@ -34,7 +34,7 @@ tiers = ["real-services"]
 
 [[profile]]
 name = "elapsed"
-summary = "the built binary left to run in real time where libfaketime is not enough (hourly retention, lease expiry by the clock)"
+summary = "the built binary left to run in real time where libfaketime is not enough (the hourly retention purge)"
 needs = ["python3 3.9+"]
 tiers = ["elapsed"]
 

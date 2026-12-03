@@ -31,7 +31,11 @@ impl Pg {
             "the postgres profile needs HIE_VERIFY_POSTGRES_URL or a Docker daemon to start one",
         )?;
         let password = format!("hv{:016x}", rand::random::<u64>());
-        let name = format!("hie-verify-pg-{}", std::process::id());
+        let name = format!(
+            "hie-verify-pg-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        );
         let publish = if docker::is_remote() {
             "5432".to_string()
         } else {
