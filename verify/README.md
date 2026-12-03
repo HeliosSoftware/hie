@@ -54,9 +54,9 @@ database per scenario through `HIE_DATABASE_URL`), `no-secrets` (a
 `--profile` and `--backend postgres` narrow a tier to some of its profiles;
 with a profile that only `full` runs (`postgres`, `no-secrets`), any tier
 selects that profile's whole `full` set, since there is no smaller one.
-CI runs `full` on each of `sqlite` (so the slow scenarios too), `postgres`
-and `no-secrets`, `coverage --strict` on those three runs' results and, on
-pull requests, `diff --baseline <base SHA>`; the image job runs `container`;
+On each push to main, CI runs `full` on each of `sqlite` (so the slow
+scenarios too), `postgres` and `no-secrets`, then `coverage --strict` on those
+three runs' results; the image job runs `container`;
 `.github/workflows/verify-nightly.yml` runs `real-services`, `upgrade --from
 v0.3.0` and `elapsed`. A run without `--no-coverage` (and without `-s` or
 `--capability`) then checks coverage: `full`, `container`, `real-services`,

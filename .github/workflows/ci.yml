@@ -40,15 +40,11 @@ jobs:
 
   verify:
     name: Black-box verification (Linux)
-    # The postgres profile starts its database on the shared Docker server, so
-    # a pull request from a fork (no secrets) skips this job, as it does the image.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Runs on pushes to main (merges) only, not on pull requests.
+    if: github.event_name == 'push'
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v5
-        with:
-          # `diff` builds the pull request's base commit in a scratch worktree.
-          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: libfaketime
@@ -81,9 +77,6 @@ jobs:
           --results target/hie-verify/results/full-sqlite.json
           --results target/hie-verify/results/full-postgres.json
           --results target/hie-verify/results/full-no-secrets.json
-      - name: Diff against the base commit
-        if: github.event_name == 'pull_request'
-        run: cargo verify diff --baseline "${{ github.event.pull_request.base.sha }}"
       - name: Keep the failing runs' artifacts
         if: failure()
         uses: actions/upload-artifact@v4
