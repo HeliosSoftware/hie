@@ -115,14 +115,15 @@ pub async fn observe(hie: &Hie) -> InstObs {
             )),
         }
     }
-    o.monitoring = read(&api, "/api/monitoring/status", errs)
-        .await
-        .unwrap_or(Value::Null);
-    if !o.monitoring.is_null() && !o.monitoring["sources"].is_array() {
-        errs.push(format!(
-            "GET /api/monitoring/status: no `sources` array in {}",
-            clip(&o.monitoring.to_string())
-        ));
+    if let Some(v) = read(&api, "/api/monitoring/status", errs).await {
+        // `200 null` included: a read that succeeded must carry the array.
+        if !v["sources"].is_array() {
+            errs.push(format!(
+                "GET /api/monitoring/status: no `sources` array in {}",
+                clip(&v.to_string())
+            ));
+        }
+        o.monitoring = v;
     }
     // The whole event log, following the cursor.
     let mut cursor: Option<String> = None;

@@ -258,9 +258,17 @@ pub fn print_result(format: Format, r: &ScenarioResult) {
                     println!("      {f}");
                 }
                 if !matches!(r.status, Status::Xfail) {
-                    println!("      at {}", r.location);
-                    println!("      repro: {}", r.repro_cmd);
-                    println!("      artifacts: {}", r.artifact_dir);
+                    // A result of the tool itself has no location, repro or
+                    // artifacts.
+                    for (k, v) in [
+                        ("at", &r.location),
+                        ("repro:", &r.repro_cmd),
+                        ("artifacts:", &r.artifact_dir),
+                    ] {
+                        if !v.is_empty() {
+                            println!("      {k} {v}");
+                        }
+                    }
                 }
             }
         }

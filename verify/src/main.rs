@@ -489,7 +489,33 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
     let dir = repo
         .join("target/hie-verify/archives")
         .join(format!("{stem}-{}", &digest[..16]));
-    let whole = |d: &Path| d.join("hie").is_file() && d.join("hie_runtime").is_dir();
+    let name = dir
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    // One run at a time checks, repairs and publishes an entry: another
+    // run's half-made or just-published entry is never removed under it.
+    std::fs::create_dir_all(dir.parent().unwrap_or(repo))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.with_file_name(format!("{name}.lock")))?;
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a descriptor this function owns; the lock is
+        // released when `lock` is dropped.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            bail!("could not lock the archive cache entry {}", dir.display());
+        }
+    }
+    // An entry counts only once its completion marker is written, after
+    // the whole archive is unpacked.
+    const DONE: &str = ".hie-verify-complete";
+    let whole = |d: &Path| {
+        d.join("hie").is_file() && d.join("hie_runtime").is_dir() && d.join(DONE).is_file()
+    };
     if whole(&dir) {
         return Ok(dir);
     }
@@ -497,11 +523,7 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&dir);
     // Unpacked beside it and renamed into place whole, so a failed or
     // concurrent unpack never leaves a cache entry half filled.
-    let tmp = dir.with_file_name(format!(
-        "{}.unpacking-{}",
-        dir.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
+    let tmp = dir.with_file_name(format!("{name}.unpacking-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let st = std::process::Command::new("tar")
@@ -511,20 +533,18 @@ fn unpack_archive(repo: &Path, archive: &Path) -> Result<PathBuf> {
         .arg(&tmp)
         .arg("--strip-components=1")
         .status()?;
-    if !st.success() || !whole(&tmp) {
+    if !st.success() || std::fs::write(tmp.join(DONE), &digest).is_err() || !whole(&tmp) {
         let _ = std::fs::remove_dir_all(&tmp);
         bail!(
             "could not unpack {} (or it holds no hie and hie_runtime/)",
             archive.display()
         );
     }
-    if std::fs::rename(&tmp, &dir).is_err() {
-        // Another run published the same archive first.
+    if let Err(e) = std::fs::rename(&tmp, &dir) {
         let _ = std::fs::remove_dir_all(&tmp);
-        if !whole(&dir) {
-            bail!("could not place the unpacked {}", archive.display());
-        }
+        bail!("could not place the unpacked {}: {e}", archive.display());
     }
+    drop(lock);
     Ok(dir)
 }
 
@@ -888,13 +908,28 @@ async fn diff_cmd(repo: &Path, sel: Selection, d: DiffArgs) -> Result<i32> {
             } else {
                 r.failures.push(failure);
             }
+            // The run's artifact directory keeps the result as reported.
+            if !r.artifact_dir.is_empty() {
+                let _ = std::fs::write(
+                    Path::new(&r.artifact_dir).join("result.json"),
+                    serde_json::to_vec_pretty(&*r).unwrap_or_default(),
+                );
+            }
         }
     }
     // A run the baseline cannot start (a scenario for a new configuration
     // key, say) is reported as new; a profile where no transcript at all was
     // compared means the baseline is unusable there: an error result in the
-    // report itself, so every format and the exit code agree.
+    // report itself, so every format and the exit code agree. A profile
+    // whose candidate runs failed already fails the diff, as a failure.
     for p in &profiles {
+        if report
+            .results
+            .iter()
+            .any(|r| r.profile == p.name() && !r.ok())
+        {
+            continue;
+        }
         let suffix = format!("/{}", p.name());
         let compared = cand_tr
             .iter()

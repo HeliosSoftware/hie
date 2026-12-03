@@ -150,7 +150,9 @@ pub async fn run_all(
             Err(e) => {
                 let mut r = ScenarioResult::error("hie-verify", "runner", format!("{e}"));
                 r.failures[0].location = Some(format!("{}:{}", file!(), line!()));
-                report::print_result(opts.format, &r);
+                if opts.stream {
+                    report::print_result(opts.format, &r);
+                }
                 collected.push((usize::MAX, vec![r]));
             }
         }

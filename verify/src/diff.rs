@@ -448,4 +448,28 @@ mod tests {
         };
         assert!(!allowed(&f, "s", "sqlite", "t", &d));
     }
+
+    /// A transcript the candidate no longer records is a difference that an
+    /// allow-list `new: null` does not cover (null is a value, not absence).
+    #[test]
+    fn missing_transcript_is_not_an_allowed_null() {
+        let side = |t: Option<Value>| -> Transcripts {
+            let mut m = BTreeMap::new();
+            if let Some(v) = t {
+                m.insert("t".to_string(), v);
+            }
+            BTreeMap::from([("s/sqlite".to_string(), m)])
+        };
+        let f: AllowFile =
+            serde_yaml::from_str("allow:\n  - {scenario: s, field: t, new: null}\n").unwrap();
+        let (findings, _) = compare(&side(Some(serde_json::json!({"a": 1}))), &side(None), &f);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].transcript, "t");
+        let (findings, _) = compare(
+            &side(Some(serde_json::json!({"a": 1}))),
+            &side(Some(Value::Null)),
+            &f,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
 }
