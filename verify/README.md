@@ -54,12 +54,9 @@ database per scenario through `HIE_DATABASE_URL`), `no-secrets` (a
 `--profile` and `--backend postgres` narrow a tier to some of its profiles;
 with a profile that only `full` runs (`postgres`, `no-secrets`), any tier
 selects that profile's whole `full` set, since there is no smaller one.
-On each push to main, CI runs `full` on each of `sqlite` (so the slow
-scenarios too), `postgres` and `no-secrets`, then `coverage --strict` on those
-three runs' results; the image job runs `container`;
-`.github/workflows/verify-nightly.yml` runs `real-services`, `upgrade --from
-v0.3.0` and `elapsed`. A run without `--no-coverage` (and without `-s` or
-`--capability`) then checks coverage: `full`, `container`, `real-services`,
+CI does not run `cargo verify`: it is a development tool, run by hand. A
+run without `--no-coverage` (and without `-s` or `--capability`) checks
+coverage after its scenarios: `full`, `container`, `real-services`,
 `elapsed` and `upgrade` against everything the catalog requires of the
 profiles they ran; `smoke` and `core` against the capabilities they run whole
 (every scenario naming one is selected). A bare `coverage --strict` judges

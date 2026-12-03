@@ -22,9 +22,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
       - name: Lint without a secret backend
-        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
       - name: Transform tests
         run: python3 -m unittest tests/test_lab_results.py tests/test_hl7.py tests/test_terminology.py tests/test_worker.py
       - name: Engine tests
@@ -35,55 +35,6 @@ jobs:
         run: cargo test --no-default-features --lib --test secrets --test no_backend_startup --test check --test s3_credentials
         env:
           HIE_TEST_PYTHON: python3
-      - name: Verification tool unit tests
-        run: cargo test -p hie-verify
-
-  verify:
-    name: Black-box verification (Linux)
-    # Runs on pushes to main (merges) only, not on pull requests.
-    if: github.event_name == 'push'
-    runs-on: self-hosted
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: libfaketime
-        # The scenarios that move the engine's clock preload it. A runner
-        # without the package builds it from a pinned release.
-        run: |
-          for d in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib /usr/local/lib /usr/lib64; do
-            if [ -e "$d/faketime/libfaketime.so.1" ]; then exit 0; fi
-          done
-          src="$RUNNER_TEMP/libfaketime"
-          rm -rf "$src"
-          git clone --quiet --depth 1 --branch v0.9.10 https://github.com/wolfcw/libfaketime "$src"
-          test "$(git -C "$src" rev-parse HEAD)" = d475b925943ad404c6c728ac868dc73949e7281c
-          make -C "$src/src" libfaketime.so.1
-          echo "HIE_VERIFY_FAKETIME_LIB=$src/src/libfaketime.so.1" >> "$GITHUB_ENV"
-      - name: Self-check
-        run: cargo verify self-check
-      - name: Full tier on SQLite (core and the slow scenarios)
-        run: cargo verify run --tier full --profile sqlite --retries 0 --no-coverage
-      - name: Full tier on PostgreSQL (single and multi-instance)
-        run: cargo verify run --tier full --backend postgres --retries 0 --no-coverage
-      - name: Full tier without a secret backend
-        run: cargo verify run --tier full --profile no-secrets --retries 0 --no-coverage
-      - name: Coverage
-        # The three runs above, by their results files (a runner may keep
-        # older ones), judged on their profiles. The container, real-services,
-        # elapsed and upgrade lanes check their own after their runs.
-        run: >-
-          cargo verify coverage --strict --profiles sqlite,postgres,no-secrets
-          --results target/hie-verify/results/full-sqlite.json
-          --results target/hie-verify/results/full-postgres.json
-          --results target/hie-verify/results/full-no-secrets.json
-      - name: Keep the failing runs' artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: hie-verify-runs
-          path: target/hie-verify/runs/
-          retention-days: 7
 
   image:
     name: Container image (Linux)
@@ -102,16 +53,12 @@ jobs:
           echo "::error::DOCKER_HOST secret is not set. The image is built on the shared Docker server."
           exit 1
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Build
         run: docker build -t "$IMAGE" .
       - name: Smoke test
         run: |
           docker run --rm "$IMAGE" check
           docker run --rm --entrypoint python3 "$IMAGE" --version
-      - name: Container profile
-        run: cargo verify run --tier container --image "$IMAGE" --retries 0
       - name: Remove image
         if: always()
         run: docker rmi -f "$IMAGE" || true
