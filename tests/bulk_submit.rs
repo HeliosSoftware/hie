@@ -22,10 +22,14 @@ struct Submission {
     errors: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Consumer {
     base: Arc<Mutex<String>>,
     submissions: Arc<Mutex<HashMap<String, Submission>>>,
+    /// Refuses a `submissionId` it already holds with `409`, as HFS does.
+    refuse_repeats: bool,
+    /// How many kick-offs it refused as repeats.
+    refused: Arc<AtomicUsize>,
 }
 
 fn param<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
@@ -41,6 +45,16 @@ async fn kickoff(State(c): State<Consumer>, Json(body): Json<Value>) -> impl Int
         .and_then(|p| p["valueString"].as_str())
         .unwrap()
         .to_string();
+    if c.refuse_repeats && c.submissions.lock().unwrap().contains_key(&id) {
+        c.refused.fetch_add(1, Ordering::SeqCst);
+        return (
+            StatusCode::CONFLICT,
+            Json(
+                json!({"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "duplicate",
+                "details": {"text": format!("submission {id} already exists")}}]}),
+            ),
+        );
+    }
     let manifest_url = param(&body, "manifestUrl")
         .and_then(|p| p["valueUrl"].as_str())
         .unwrap()
@@ -193,10 +207,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     };
 
     // The stand-in HFS.
-    let consumer = Consumer {
-        base: Arc::default(),
-        submissions: Arc::default(),
-    };
+    let consumer = Consumer::default();
     let (hfs_listener, hfs_url) = bind().await;
     *consumer.base.lock().unwrap() = hfs_url.clone();
     let hfs = Router::new()
@@ -399,10 +410,7 @@ async fn a_csv_is_transformed_and_submitted_in_bulk() {
         eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
         return;
     };
-    let consumer = Consumer {
-        base: Arc::default(),
-        submissions: Arc::default(),
-    };
+    let consumer = Consumer::default();
     let (hfs_listener, hfs_url) = bind().await;
     *consumer.base.lock().unwrap() = hfs_url.clone();
     let hfs = Router::new()
@@ -548,10 +556,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
         eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
         return;
     };
-    let consumer = Consumer {
-        base: Arc::default(),
-        submissions: Arc::default(),
-    };
+    let consumer = Consumer::default();
     let (hfs_listener, hfs_url) = bind().await;
     *consumer.base.lock().unwrap() = hfs_url.clone();
     let hfs = Router::new()
@@ -677,10 +682,10 @@ async fn a_zipped_export_is_staged_and_submitted() {
 
 /// The stand-in FHIR server, serving at the returned URL.
 async fn consumer() -> (Consumer, String) {
-    let consumer = Consumer {
-        base: Arc::default(),
-        submissions: Arc::default(),
-    };
+    serve_consumer(Consumer::default()).await
+}
+
+async fn serve_consumer(consumer: Consumer) -> (Consumer, String) {
     let (listener, url) = bind().await;
     *consumer.base.lock().unwrap() = url.clone();
     let app = Router::new()
@@ -1340,6 +1345,143 @@ async fn a_signing_failure_is_retried_while_open_submissions_keep_polling() {
     settle_until_sent(&runner, &db, "drops", 2).await;
     assert_eq!(statuses(&db, "a.ndjson"), ["sent"]);
     assert_eq!(statuses(&db, "b.ndjson"), ["sent"]);
+}
+
+/// A runner of `object_feed` over `store`, whose objects are signed to the
+/// stand-in at `served_url`, delivering to `hfs_url`.
+fn signed_object_runner(
+    store: &Arc<object_store::memory::InMemory>,
+    db: &Arc<hie::db::Db>,
+    hfs_url: &str,
+    served_url: &str,
+) -> hie::pipeline::FeedRunner {
+    // Past its failing call: every URL is signed.
+    let signer = Arc::new(FlakySigner {
+        base: served_url.to_string(),
+        calls: AtomicUsize::new(2),
+    });
+    let source = hie::source::Source::Object(
+        hie::source::ObjectSource::new(store.clone(), "", "processed", "*.ndjson", Duration::ZERO)
+            .with_signer(signer),
+    );
+    hie::pipeline::FeedRunner::with_source(
+        object_feed(),
+        source,
+        db.clone(),
+        Arc::new(hie::fhir::FhirClient::new(hfs_url)),
+        Arc::new(hie::alerts::Alerter::new(db.clone(), None)),
+        "python3",
+        &repo().join("hie_runtime"),
+        hfs_url,
+        served_url,
+    )
+}
+
+/// The stand-in that serves `store`'s objects and `db`'s manifests, at the
+/// returned URL.
+async fn serve_objects(
+    store: &Arc<object_store::memory::InMemory>,
+    db: &Arc<hie::db::Db>,
+) -> String {
+    let (listener, served_url) = bind().await;
+    let app = Router::new()
+        .route("/objects/{*key}", get(served_object))
+        .route("/bulk/{token}/manifest.json", get(served_manifest))
+        .with_state(Served {
+            store: store.clone(),
+            db: db.clone(),
+        });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    served_url
+}
+
+fn submission_ids(db: &hie::db::Db) -> Vec<String> {
+    db.query_json(
+        "SELECT submission_id FROM submissions ORDER BY created_at, token",
+        [],
+    )
+    .unwrap()
+    .iter()
+    .map(|r| r["submission_id"].as_str().unwrap().to_string())
+    .collect()
+}
+
+/// A later drop under the name of one already delivered, with new content (a
+/// daily `export.ndjson`), is a submission of its own: the FHIR server, which
+/// refuses a `submissionId` it already holds, takes it, and its record is sent.
+#[tokio::test]
+async fn a_new_drop_under_an_earlier_name_is_a_submission_of_its_own() {
+    let (consumer, hfs_url) = serve_consumer(Consumer {
+        refuse_repeats: true,
+        ..Consumer::default()
+    })
+    .await;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let db = Arc::new(hie::db::Db::in_memory().unwrap());
+    let served_url = serve_objects(&store, &db).await;
+    let runner = signed_object_runner(&store, &db, &hfs_url, &served_url);
+
+    put_object(&store, "export.ndjson", "monday").await;
+    runner.tick().await.unwrap();
+    settle_until_sent(&runner, &db, "drops", 1).await;
+
+    // The next day's export, under the same name.
+    put_object(&store, "export.ndjson", "tuesday").await;
+    runner.tick().await.unwrap();
+    settle_until_sent(&runner, &db, "drops", 2).await;
+
+    assert_eq!(statuses(&db, "export.ndjson"), ["sent", "sent"]);
+    let ids = submission_ids(&db);
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(consumer.refused.load(Ordering::SeqCst), 0);
+}
+
+/// The same object taken again, by an engine on a store that does not know it,
+/// gets the same `submissionId`: the FHIR server refuses the repeat instead of
+/// ingesting it twice.
+#[tokio::test]
+async fn the_same_object_taken_again_gets_the_same_submission_id() {
+    let (consumer, hfs_url) = serve_consumer(Consumer {
+        refuse_repeats: true,
+        ..Consumer::default()
+    })
+    .await;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    put_object(&store, "export.ndjson", "monday").await;
+
+    let first = Arc::new(hie::db::Db::in_memory().unwrap());
+    let first_url = serve_objects(&store, &first).await;
+    signed_object_runner(&store, &first, &hfs_url, &first_url)
+        .tick()
+        .await
+        .unwrap();
+    // The second store has taken another file before, so the object's row id
+    // differs there.
+    let second = Arc::new(hie::db::Db::in_memory().unwrap());
+    second
+        .insert_file(
+            "drops",
+            "Drops",
+            "older.ndjson",
+            "0",
+            1,
+            "done",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let second_url = serve_objects(&store, &second).await;
+    signed_object_runner(&store, &second, &hfs_url, &second_url)
+        .tick()
+        .await
+        .unwrap();
+
+    assert_eq!(submission_ids(&first).len(), 1);
+    assert_eq!(submission_ids(&first), submission_ids(&second));
+    assert_eq!(consumer.submissions.lock().unwrap().len(), 1);
+    assert_eq!(consumer.refused.load(Ordering::SeqCst), 1);
 }
 
 /// A store object that no configuration can hand over is settled as rejected
