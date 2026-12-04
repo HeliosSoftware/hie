@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -126,11 +126,15 @@ impl Source {
         matches!(self, Source::Object(o) if o.read_only)
     }
 
-    /// Acknowledges the notifications behind the objects a pass took; nothing
-    /// to do for sources without a queue.
-    pub async fn settle_notifications(&self) -> Result<()> {
+    /// Deletes the queue messages of a pass whose every announced object is in
+    /// `done`; nothing to do for sources without a queue.
+    pub async fn settle_notifications(
+        &self,
+        notifications: &Notifications,
+        done: &HashSet<String>,
+    ) -> Result<()> {
         match self {
-            Source::Object(o) => o.settle_notifications().await,
+            Source::Object(o) => o.settle_notifications(notifications, done).await,
             _ => Ok(()),
         }
     }
@@ -176,19 +180,23 @@ impl Source {
 
     /// What a pass would take, with each object's name and size, so a source
     /// that is never moved (read-only) can be skipped without downloading what
-    /// was already taken. Sources without sizes answer 0.
-    pub async fn list_meta(&self) -> Result<Vec<(String, String, u64)>> {
+    /// was already taken. Sources without sizes answer 0. With a queue, the
+    /// messages that announced them come with them, for this pass to settle.
+    pub async fn list_meta(&self) -> Result<(Vec<(String, String, u64)>, Notifications)> {
         match self {
             Source::Object(o) => o.list_meta().await,
-            other => Ok(other
-                .list()
-                .await?
-                .into_iter()
-                .map(|k| {
-                    let name = k.rsplit(['/', '\\']).next().unwrap_or(&k).to_string();
-                    (k, name, 0)
-                })
-                .collect()),
+            other => Ok((
+                other
+                    .list()
+                    .await?
+                    .into_iter()
+                    .map(|k| {
+                        let name = k.rsplit(['/', '\\']).next().unwrap_or(&k).to_string();
+                        (k, name, 0)
+                    })
+                    .collect(),
+                Notifications::default(),
+            )),
         }
     }
 
@@ -626,8 +634,38 @@ pub struct ObjectSource {
     /// How often the bucket is listed anyway when a queue announces objects.
     relist: Duration,
     last_listed: std::sync::Mutex<Option<Instant>>,
-    /// Messages whose objects this pass took, deleted once the pass is through.
-    receipts: std::sync::Mutex<Vec<String>>,
+}
+
+/// The queue messages a pass received, each with the object it announced, so
+/// the pass deletes only the messages of the objects it dealt with. They belong
+/// to that pass alone: what it does not settle comes back from the queue.
+#[derive(Debug, Default)]
+pub struct Notifications {
+    /// Receipt and announced key; no key for an announcement the source does
+    /// not take, which needs nothing more.
+    announced: Vec<(String, Option<String>)>,
+}
+
+impl Notifications {
+    /// The receipts whose every announced object is in `done`.
+    fn settled(&self, done: &HashSet<String>) -> Vec<String> {
+        let waiting: HashSet<&str> = self
+            .announced
+            .iter()
+            .filter(|(_, key)| key.as_ref().is_some_and(|k| !done.contains(k)))
+            .map(|(receipt, _)| receipt.as_str())
+            .collect();
+        let mut receipts: Vec<String> = self
+            .announced
+            .iter()
+            .map(|(receipt, _)| receipt)
+            .filter(|receipt| !waiting.contains(receipt.as_str()))
+            .cloned()
+            .collect();
+        receipts.sort();
+        receipts.dedup();
+        receipts
+    }
 }
 
 impl ObjectSource {
@@ -651,7 +689,6 @@ impl ObjectSource {
             queue: None,
             relist: Duration::from_secs(3600),
             last_listed: std::sync::Mutex::new(None),
-            receipts: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -690,19 +727,26 @@ impl ObjectSource {
     }
 
     /// What the queue announced since the last pass, as `list_meta` shapes it.
-    async fn announced(&self, queue: &SqsQueue) -> Result<Vec<(String, String, u64)>> {
+    async fn announced(
+        &self,
+        queue: &SqsQueue,
+    ) -> Result<(Vec<(String, String, u64)>, Notifications)> {
         let notices = queue.receive(NOTICES_PER_PASS).await?;
         let mut keys = Vec::new();
-        let mut receipts = Vec::with_capacity(notices.len());
+        let mut notifications = Notifications::default();
         for notice in notices {
-            receipts.push(notice.receipt);
             if !self.wants(&notice.key) {
+                notifications.announced.push((notice.receipt, None));
                 continue;
             }
             if let Err(e) = object_path(&notice.key) {
                 tracing::warn!("announced object skipped: {e:#}");
+                notifications.announced.push((notice.receipt, None));
                 continue;
             }
+            notifications
+                .announced
+                .push((notice.receipt, Some(notice.key.clone())));
             let name = notice
                 .key
                 .rsplit('/')
@@ -711,18 +755,21 @@ impl ObjectSource {
                 .to_string();
             keys.push((notice.key, name, notice.size.unwrap_or(0)));
         }
-        self.receipts.lock().expect("receipts").extend(receipts);
         keys.sort();
         keys.dedup_by(|a, b| a.0 == b.0);
-        Ok(keys)
+        Ok((keys, notifications))
     }
 
-    /// Deletes the notifications of the objects a finished pass took.
-    async fn settle_notifications(&self) -> Result<()> {
+    /// Deletes the messages of a pass whose every announced object is in `done`.
+    async fn settle_notifications(
+        &self,
+        notifications: &Notifications,
+        done: &HashSet<String>,
+    ) -> Result<()> {
         let Some(queue) = &self.queue else {
             return Ok(());
         };
-        let receipts = std::mem::take(&mut *self.receipts.lock().expect("receipts"));
+        let receipts = notifications.settled(done);
         if receipts.is_empty() {
             return Ok(());
         }
@@ -736,6 +783,7 @@ impl ObjectSource {
         Ok(self
             .list_meta()
             .await?
+            .0
             .into_iter()
             .map(|(k, _, _)| k)
             .collect())
@@ -744,7 +792,7 @@ impl ObjectSource {
     /// Every object the source would take: key, file name and size. With a
     /// queue, what it announced, except at start and every `relist` when the
     /// bucket is listed in full so nothing announced badly is missed for good.
-    async fn list_meta(&self) -> Result<Vec<(String, String, u64)>> {
+    async fn list_meta(&self) -> Result<(Vec<(String, String, u64)>, Notifications)> {
         if let Some(queue) = &self.queue {
             let listing_due = self
                 .last_listed
@@ -757,7 +805,7 @@ impl ObjectSource {
         }
         let listed = self.list_all().await?;
         *self.last_listed.lock().expect("last_listed") = Some(Instant::now());
-        Ok(listed)
+        Ok((listed, Notifications::default()))
     }
 
     async fn list_all(&self) -> Result<Vec<(String, String, u64)>> {
@@ -1181,21 +1229,23 @@ impl FhirServerSource {
     }
 
     async fn get(&self, url: &str) -> Result<serde_json::Value> {
-        let mut request = self.http.get(url).header("Accept", "application/fhir+json");
-        if let Some(token) = &self.bearer {
-            request = request.bearer_auth(token);
+        let refused = |status: reqwest::StatusCode| matches!(status.as_u16(), 401 | 403);
+        let mut response = self.send(url).await?;
+        // A token can be revoked, rotated or given other grants before it
+        // expires. A refused one is dropped and the request goes once more with
+        // a fresh one; a fixed bearer token has no fresh one to fetch.
+        if refused(response.status())
+            && let Some(source) = &self.credentials
+        {
+            drop(response);
+            source.invalidate().await;
+            tracing::info!(feed = %self.feed_id, "the server refused the source's token; fetching a new one");
+            response = self.send(url).await?;
+            // Refused again: the next pass starts from another fresh token.
+            if refused(response.status()) {
+                source.invalidate().await;
+            }
         }
-        if let Some(source) = &self.credentials {
-            let token = source
-                .bearer()
-                .await
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            request = request.bearer_auth(token);
-        }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("cannot reach {url}"))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -1208,6 +1258,25 @@ impl FhirServerSource {
             .json()
             .await
             .with_context(|| format!("{url} did not answer with JSON"))
+    }
+
+    /// One request with the source's token, the cached one when it has one.
+    async fn send(&self, url: &str) -> Result<reqwest::Response> {
+        let mut request = self.http.get(url).header("Accept", "application/fhir+json");
+        if let Some(token) = &self.bearer {
+            request = request.bearer_auth(token);
+        }
+        if let Some(source) = &self.credentials {
+            let token = source
+                .bearer()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            request = request.bearer_auth(token);
+        }
+        request
+            .send()
+            .await
+            .with_context(|| format!("cannot reach {url}"))
     }
 
     /// Searches one type for what changed after its cursor, page by page.
@@ -1366,6 +1435,23 @@ mod tests {
     use super::*;
     use object_store::PutPayload;
     use object_store::memory::InMemory;
+
+    #[test]
+    fn a_message_is_settled_once_every_object_it_announced_is_done() {
+        let notifications = Notifications {
+            announced: vec![
+                ("m1".into(), Some("a".into())),
+                ("m1".into(), Some("b".into())),
+                ("m2".into(), Some("b".into())),
+                ("m3".into(), None),
+                ("m4".into(), Some("c".into())),
+            ],
+        };
+        let done: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+        assert_eq!(notifications.settled(&done), ["m1", "m2", "m3"]);
+        let only_a: HashSet<String> = ["a".to_string()].into();
+        assert_eq!(notifications.settled(&only_a), ["m3"]);
+    }
 
     #[tokio::test]
     async fn objects_are_listed_fetched_and_archived() {
