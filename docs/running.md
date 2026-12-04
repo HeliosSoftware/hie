@@ -85,7 +85,7 @@ To build the image yourself: `docker build -t hie .`
 | `HIE_TERMINOLOGY_TOKEN` | | A bearer token for that HTS, when it requires one |
 | `HIE_SECRET_KEY` | | The secret key that seals stored credentials: 32 random bytes in base64, e.g. from `openssl rand -base64 32`. See [Credentials and the secret key](#credentials-and-the-secret-key) |
 | `HIE_SECRET_KEY_FILE` | | A file holding that key, absolute or relative to the working directory; `secrets.key_file` in `hie.yaml` names one relative to `hie.yaml` |
-| `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL` (or `AWS_ENDPOINT`), `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | | Where an S3 source's bucket is, when the source sets no `region` or `endpoint`. AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, profiles, web identity, container or instance credentials) are **not read**: S3 sources and their queues sign with the stored credential their definition names, and a start with any of them set says so in its log |
+| `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL` (or `AWS_ENDPOINT`), `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` | | Where an S3 source's bucket is, when the source sets no `region` or `endpoint`; an empty or blank value counts as unset. AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, profiles, web identity, container or instance credentials) are **not read**: S3 sources and their queues sign with the stored credential their definition names, and a start with any of them set says so in its log |
 
 ### The transform worker
 
