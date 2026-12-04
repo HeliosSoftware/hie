@@ -984,8 +984,8 @@ impl Source {
             Source::Mllp(m) => {
                 // Can the port be taken, unless the source already listens on
                 // it? Then what waits in the spool.
-                let listening =
-                    *m.started.lock().expect("mllp mutex") || held == Some(m.listen.as_str());
+                let listening = *m.started.lock().expect("mllp mutex")
+                    || held.is_some_and(|held| same_address(held, &m.listen));
                 if !listening {
                     drop(
                         tokio::net::TcpListener::bind(&m.listen)
@@ -993,7 +993,13 @@ impl Source {
                             .with_context(|| format!("cannot listen on {}", m.listen))?,
                     );
                 }
-                m.folder.probe()?
+                // The listener makes the spool with its first message: until
+                // then nothing waits.
+                if m.folder.dir.exists() {
+                    m.folder.probe()?
+                } else {
+                    Vec::new()
+                }
             }
         };
         let newest = found.iter().max_by_key(|(_, at)| *at);
@@ -1004,6 +1010,31 @@ impl Source {
             newest: newest.map(|(k, _)| k.clone()),
             newest_at: newest.map(|(_, at)| at.to_rfc3339()),
         })
+    }
+}
+
+/// Whether two `listen` values name the same address: `[::1]:2575` and
+/// `[0:0:0:0:0:0:0:1]:2575` do; `0.0.0.0:2575` and `127.0.0.1:2575` do not.
+fn same_address(a: &str, b: &str) -> bool {
+    match (
+        a.parse::<std::net::SocketAddr>(),
+        b.parse::<std::net::SocketAddr>(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::same_address;
+
+    #[test]
+    fn listen_values_are_compared_as_addresses() {
+        assert!(same_address("127.0.0.1:2575", "127.0.0.1:2575"));
+        assert!(same_address("[::1]:2575", "[0:0:0:0:0:0:0:1]:2575"));
+        assert!(!same_address("0.0.0.0:2575", "127.0.0.1:2575"));
+        assert!(!same_address("127.0.0.1:2575", "127.0.0.1:2576"));
     }
 }
 
@@ -1020,10 +1051,15 @@ impl FolderSource {
             if !path.is_file() || !glob_match(&self.pattern, name) {
                 continue;
             }
-            let modified = std::fs::metadata(&path)?
-                .modified()
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_default();
+            let modified = match std::fs::metadata(&path) {
+                Ok(meta) => meta
+                    .modified()
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_default(),
+                // Taken by a pass of the running source while this one lists.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             found.push((name.to_string(), modified));
         }
         Ok(found)

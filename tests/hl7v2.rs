@@ -284,8 +284,8 @@ async fn messages_over_mllp_are_spooled_acknowledged_and_delivered() {
 
 /// The connection test of a running MLLP source, through the API: its port is
 /// held by its own listener, so the test does not try it again and counts what
-/// waits in the spool. A definition that is not that source's is still told
-/// the port is taken.
+/// waits in the spool, nothing while no message has made it. A definition that
+/// is not that source's is still told the port is taken.
 #[tokio::test]
 async fn the_connection_test_of_a_running_mllp_source_does_not_try_its_own_port() {
     let Some(python) = python() else {
@@ -373,12 +373,6 @@ async fn the_connection_test_of_a_running_mllp_source_does_not_try_its_own_port(
     };
     assert_eq!(answered["status"], "failed", "{answered}");
 
-    let mut sender = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let ack = send(&mut sender, A01).await;
-    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
-
     let test = |body: Value| {
         let (http, api) = (http.clone(), api.clone());
         async move {
@@ -392,6 +386,21 @@ async fn the_connection_test_of_a_running_mllp_source_does_not_try_its_own_port(
                 .unwrap()
         }
     };
+    // Its own definition with a spool no message has made yet: nothing waits.
+    let mut unspooled = definition.clone();
+    unspooled["source"]["spool"] = json!("spool-new");
+    let own = test(unspooled).await;
+    assert_eq!(
+        (own["reachable"].as_bool(), own["objects"].as_u64()),
+        (Some(true), Some(0)),
+        "{own}"
+    );
+
+    let mut sender = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let ack = send(&mut sender, A01).await;
+    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
     // The source's own full definition: its port is its own.
     let own = test(definition.clone()).await;
     assert_eq!(
@@ -413,7 +422,10 @@ async fn the_connection_test_of_a_running_mllp_source_does_not_try_its_own_port(
             "{probe}"
         );
     }
-    // The running listener still answers.
+    // The running listener still takes new connections.
+    let mut sender = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     let ack = send(&mut sender, A08).await;
     assert!(ack.ends_with("MSA|AA|MSG0002|\r"), "{ack}");
 }
