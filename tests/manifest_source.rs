@@ -2179,7 +2179,8 @@ async fn an_outbound_kickoff_refused_as_a_repeat_still_settles() {
     let submission = {
         let content = "{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n";
         let sha = hie::reader::sha256_hex(content.as_bytes());
-        let id = hie::bulk::submission_id("drop", &[&sha]);
+        let identity = json!([sha, "drop.ndjson"]).to_string();
+        let id = hie::bulk::submission_id("drop", &[&identity]);
         std::fs::write(inbox.join("drop.ndjson"), content).unwrap();
         id
     };
@@ -2205,6 +2206,12 @@ async fn an_outbound_kickoff_refused_as_a_repeat_still_settles() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(e.state.db.feed_counts("drop").unwrap()["sent"], 1);
+    // The engine's kick-off was the repeat: the server holds only its own.
+    {
+        let world = w.lock().unwrap();
+        assert_eq!(world.kickoffs.len(), 1);
+        assert_eq!(world.subs.keys().collect::<Vec<_>>(), [&submission]);
+    }
     let (_, loads) = e.get("/api/sources/drop/loads").await;
     assert_eq!(loads["loads"][0]["manifest"], Value::Null);
 }

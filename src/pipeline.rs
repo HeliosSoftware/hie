@@ -1127,7 +1127,7 @@ impl FeedRunner {
             let mut entries = Vec::new();
             let mut claims = Vec::new();
             let mut records = 0usize;
-            let mut hashes = Vec::new();
+            let mut identities = Vec::new();
             for file in &files {
                 let url = match (file.origin.as_deref(), &file.source_key) {
                     // A file the engine keeps or reads from disk is served by it.
@@ -1167,13 +1167,19 @@ impl FeedRunner {
                 entries.push((file.resource_type.clone(), url, file.count));
                 claims.push((file.file_id, file.count));
                 records += file.count;
-                hashes.push(file.name.clone());
+                // Each file by its content and its name, in JSON so that no name
+                // can pass for a boundary: the same files taken again get the
+                // same id, and HFS refuses the repeat; a new drop under a name
+                // already delivered gets one of its own.
+                identities.push(json!([file.sha256, file.name]).to_string());
             }
             if entries.is_empty() {
                 continue;
             }
-            let hash_refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
-            let submission_id = bulk::submission_id(&self.feed.id, &hash_refs);
+            // In any order the files were taken in.
+            identities.sort();
+            let identity_refs: Vec<&str> = identities.iter().map(String::as_str).collect();
+            let submission_id = bulk::submission_id(&self.feed.id, &identity_refs);
             let manifest = bulk.manifest(&entries);
             if !self.db.create_submission_for_files(
                 &token,
