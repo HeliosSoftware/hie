@@ -1329,6 +1329,28 @@ async fn an_events_query_that_cannot_be_read_is_refused_naming_the_parameter() {
     assert_eq!(code, 200);
 }
 
+#[tokio::test]
+async fn an_unknown_event_kind_is_refused_without_repeating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_manager, state) = engine(dir.path(), "fhir_base_url: http://127.0.0.1:9\n", &[]);
+    let api = serve(hie::api::router(state)).await;
+    let mut sentences = Vec::new();
+    for (query, sent) in [
+        ("kind=records", "records"),
+        ("kind=record,Patient%3Ftoken%3Dhunter2", "hunter2"),
+        ("kind=%3Cb%3Eload%3C%2Fb%3E", "<b>"),
+    ] {
+        let (code, body) = get_json(&format!("{api}/api/events?{query}")).await;
+        assert_eq!(code, 400, "{query}: {body}");
+        assert_eq!(body["code"], "invalid_query", "{query}: {body}");
+        assert_eq!(body["field"], "kind", "{query}: {body}");
+        assert!(!body.to_string().contains(sent), "{query}: {body}");
+        sentences.push(body["error"].as_str().unwrap().to_string());
+    }
+    sentences.dedup();
+    assert_eq!(sentences.len(), 1, "one fixed sentence: {sentences:?}");
+}
+
 // ---- order across writers on PostgreSQL ---------------------------------------
 
 /// Waits until some session is blocked by the session `pid`, as seen from a

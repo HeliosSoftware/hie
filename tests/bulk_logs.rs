@@ -361,6 +361,51 @@ async fn a_token_endpoint_failure_keeps_its_url_out_of_logs_and_alerts() {
     }
 }
 
+/// A token endpoint that refuses the engine and repeats its client secret in the
+/// body, when a submission is kicked off: the reason reaches the logs, the
+/// stored submission, the alerts and the event log without the secret.
+#[tokio::test]
+async fn a_token_endpoint_that_echoes_the_secret_keeps_it_out_of_logs_and_alerts() {
+    logs();
+    let base = fhir_server().await;
+    let (listener, idp) = bind().await;
+    let app = Router::new().route(
+        "/token",
+        post(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                "{\"error\": \"invalid_client\", \"detail\": \"CANARY-CLIENT-SECRET is not the secret\"}",
+            )
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let tokens = hie::credentials::TokenSource::new(hie::credentials::CredentialSettings {
+        token_url: format!("{idp}/token"),
+        client_id: "hie".into(),
+        client_secret: "CANARY-CLIENT-SECRET".into(),
+        scope: None,
+    });
+    let db = Arc::new(hie::db::Db::in_memory().unwrap());
+    let runner = runner(
+        &db,
+        hie::fhir::FhirClient::with_credentials(&base, Some(Arc::new(tokens))),
+        &base,
+    );
+    submission(&db, "echo", None);
+    runner.tick().await.unwrap();
+
+    let logs = logged();
+    let (submissions, _, alerts) = stored(&db);
+    let (events, _) = logged_events(&db);
+    assert!(
+        submissions.contains("token from") && submissions.contains("invalid_client"),
+        "{submissions}"
+    );
+    for text in [&logs, &submissions, &alerts, &events] {
+        assert!(!text.contains("CANARY-CLIENT"), "{text}");
+    }
+}
+
 /// A delivery that works: the status URL the server hands back, credentials and
 /// all, is stored, and no event at any level shows it, statement parameters of
 /// the store included (on PostgreSQL, with `HIE_TEST_DATABASE_URL`).

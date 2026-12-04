@@ -1,5 +1,6 @@
-//! The engine's own identity towards HFS: an OAuth2 client-credentials grant at
-//! the identity provider's token endpoint, cached until shortly before it expires.
+//! The engine's own identity towards HFS, or towards a FHIR server a source
+//! pulls from: an OAuth2 client-credentials grant at the identity provider's
+//! token endpoint, cached until shortly before it expires or until it is refused.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,8 +76,8 @@ struct Cached {
     expires_at: Instant,
 }
 
-/// Hands out a bearer token for HFS, fetching a new one when the cached one is
-/// within a minute of expiring or was refused.
+/// Hands out a bearer token, fetching a new one when the cached one is within a
+/// minute of expiring or was refused.
 pub struct TokenSource {
     settings: CredentialSettings,
     http: reqwest::Client,
@@ -133,7 +134,7 @@ impl TokenSource {
         Ok(token)
     }
 
-    /// Forgets the cached token, after HFS answered 401 with it.
+    /// Forgets the cached token, after the server it was sent to refused it.
     pub async fn invalidate(&self) {
         *self.cached.lock().await = None;
     }
@@ -163,23 +164,30 @@ impl TokenSource {
             .map_err(reqwest::Error::without_url)
             .context("cannot reach the token endpoint")?;
         let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("token endpoint answer cut short")?;
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             bail!(
                 "token endpoint answered {status} for client {}: {}",
                 self.settings.client_id,
-                body.chars().take(200).collect::<String>()
+                refusal_reason(&body)
             );
         }
-        let body: TokenResponse = response
-            .json()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .context("token endpoint answered without an access_token")?;
+        // A body that does not parse is named by its length: serde's message
+        // would quote the value it refused, which may be the secret.
+        let body: TokenResponse = serde_json::from_slice(&body).map_err(|_| {
+            anyhow::anyhow!(
+                "token endpoint answered without an access_token (a body of {} bytes)",
+                body.len()
+            )
+        })?;
         tracing::debug!(
             client = %self.settings.client_id,
             expires_in = body.expires_in,
-            "fetched an HFS token"
+            "fetched a token"
         );
         Ok(Cached {
             token: body.access_token,
@@ -188,9 +196,40 @@ impl TokenSource {
     }
 }
 
+/// The OAuth2 error code of a refusal (RFC 6749, section 5.2), or the body's
+/// length. Nothing else of the answer is kept: a provider may repeat the client
+/// secret in it, escaped in ways no search for the secret would find.
+fn refusal_reason(body: &[u8]) -> String {
+    const CODES: [&str; 6] = [
+        "invalid_request",
+        "invalid_client",
+        "invalid_grant",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "invalid_scope",
+    ];
+    let code = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .filter(|code| CODES.contains(&code.as_str()));
+    code.unwrap_or_else(|| format!("a body of {} bytes", body.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_keeps_only_its_oauth2_error_code() {
+        let reason = |body: &str| refusal_reason(body.as_bytes());
+        assert_eq!(
+            reason(r#"{"error": "invalid_client", "error_description": "secret s3cr3t is wrong"}"#),
+            "invalid_client"
+        );
+        assert_eq!(reason(r#"{"error": "s3cr3t"}"#), "a body of 19 bytes");
+        assert_eq!(reason("client_secret=s3cr3t"), "a body of 20 bytes");
+        assert_eq!(reason(""), "a body of 0 bytes");
+    }
 
     #[test]
     fn debug_output_leaves_the_client_secret_out() {
