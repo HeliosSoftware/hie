@@ -954,6 +954,26 @@ pub struct Probe {
 impl Source {
     /// Lists the source once and reports what is there, without taking anything.
     pub async fn probe(&self) -> Result<Probe> {
+        self.probe_holding(None).await
+    }
+
+    /// Lists the source once, as `probe` does, for a definition of the source
+    /// `running`, which runs: an MLLP port its listener already holds is that
+    /// source's own, so it is not tried again.
+    pub async fn probe_beside(&self, running: &Source) -> Result<Probe> {
+        self.probe_holding(running.listening_on()).await
+    }
+
+    /// The address an MLLP source listens on, once its listener has started.
+    fn listening_on(&self) -> Option<&str> {
+        match self {
+            Source::Mllp(m) if *m.started.lock().expect("mllp mutex") => Some(&m.listen),
+            _ => None,
+        }
+    }
+
+    /// `held`: the address a running source of this definition listens on.
+    async fn probe_holding(&self, held: Option<&str>) -> Result<Probe> {
         let started = Instant::now();
         let found = match self {
             Source::Folder(f) => f.probe()?,
@@ -962,8 +982,11 @@ impl Source {
             Source::Database(d) => return d.probe(started).await,
             Source::Manifest => bail!("a manifest source has no connection to test"),
             Source::Mllp(m) => {
-                // Can the port be taken? Then what waits in the spool.
-                if !*m.started.lock().expect("mllp mutex") {
+                // Can the port be taken, unless the source already listens on
+                // it? Then what waits in the spool.
+                let listening =
+                    *m.started.lock().expect("mllp mutex") || held == Some(m.listen.as_str());
+                if !listening {
                     drop(
                         tokio::net::TcpListener::bind(&m.listen)
                             .await

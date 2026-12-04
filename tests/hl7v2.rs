@@ -282,6 +282,142 @@ async fn messages_over_mllp_are_spooled_acknowledged_and_delivered() {
     assert_eq!(probe.objects, 0);
 }
 
+/// The connection test of a running MLLP source, through the API: its port is
+/// held by its own listener, so the test does not try it again and counts what
+/// waits in the spool. A definition that is not that source's is still told
+/// the port is taken.
+#[tokio::test]
+async fn the_connection_test_of_a_running_mllp_source_does_not_try_its_own_port() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let hfs = serve(
+        Router::new()
+            .route("/", post(batch))
+            .with_state(Urls::default()),
+    )
+    .await;
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("transforms")).unwrap();
+    std::fs::copy(
+        repo().join("transforms/hl7_adt_patient.py"),
+        root.join("transforms/hl7_adt_patient.py"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("hie.yaml"),
+        format!("fhir_base_url: {hfs}\ndatabase: data/hie.db\npython: {python}\n"),
+    )
+    .unwrap();
+    let (config, feeds) = hie::config::load(&root.join("hie.yaml")).unwrap();
+    let (_manager, state) =
+        hie::build(&config, feeds, &repo().join("hie_runtime"), None, None).unwrap();
+    let api = serve(hie::api::router(state)).await;
+    let http = reqwest::Client::new();
+
+    let definition = json!({
+        "id": "adt", "name": "ADT over MLLP",
+        "source": {"type": "mllp", "listen": format!("127.0.0.1:{port}"), "spool": "spool", "poll_seconds": 3600},
+        "transform": "transforms/hl7_adt_patient.py",
+    });
+    let created = http
+        .post(format!("{api}/api/sources"))
+        .json(&definition)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    // Paused, the source listens and spools but takes nothing. A check asked
+    // for after the pause is answered by a pass that starts the listener first.
+    let paused = http
+        .post(format!("{api}/api/sources/adt/pause"))
+        .json(&json!({"by": "test"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(paused.status().is_success(), "{}", paused.status());
+    let check = http
+        .post(format!("{api}/api/sources/adt/check-now"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["check_id"]
+        .as_i64()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let answered = loop {
+        let v: Value = http
+            .get(format!("{api}/api/checks/{check}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["status"] != "pending" {
+            break v;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "the check was not answered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(answered["status"], "failed", "{answered}");
+
+    let mut sender = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let ack = send(&mut sender, A01).await;
+    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
+
+    let test = |body: Value| {
+        let (http, api) = (http.clone(), api.clone());
+        async move {
+            http.post(format!("{api}/api/sources/test"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    // The source's own full definition: its port is its own.
+    let own = test(definition.clone()).await;
+    assert_eq!(
+        (own["reachable"].as_bool(), own["objects"].as_u64()),
+        (Some(true), Some(1)),
+        "{own}"
+    );
+    // The same settings without an id, or under another id, are not that
+    // source: the port is taken.
+    let mut other = definition.clone();
+    other["id"] = json!("other");
+    for body in [json!({"source": definition["source"]}), other] {
+        let probe = test(body).await;
+        assert_eq!(probe["reachable"].as_bool(), Some(false), "{probe}");
+        assert!(
+            probe["newest_at"]
+                .as_str()
+                .is_some_and(|m| m.contains(&format!("127.0.0.1:{port}"))),
+            "{probe}"
+        );
+    }
+    // The running listener still answers.
+    let ack = send(&mut sender, A08).await;
+    assert!(ack.ends_with("MSA|AA|MSG0002|\r"), "{ack}");
+}
+
 #[test]
 fn an_mllp_source_is_checked_on_resolve() {
     let mut feed: hie::config::FeedConfig = serde_yaml::from_str(
