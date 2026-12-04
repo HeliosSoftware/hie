@@ -1344,9 +1344,8 @@ async fn an_unknown_event_kind_is_refused_without_repeating_it() {
         assert_eq!(code, 400, "{query}: {body}");
         assert_eq!(body["code"], "invalid_query", "{query}: {body}");
         assert_eq!(body["field"], "kind", "{query}: {body}");
-        let error = body["error"].as_str().unwrap().to_string();
-        assert!(!error.contains(sent), "{query}: {error}");
-        sentences.push(error);
+        assert!(!body.to_string().contains(sent), "{query}: {body}");
+        sentences.push(body["error"].as_str().unwrap().to_string());
     }
     sentences.dedup();
     assert_eq!(sentences.len(), 1, "one fixed sentence: {sentences:?}");

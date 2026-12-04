@@ -1485,7 +1485,7 @@ fn event_query(raw: Option<&str>) -> Result<crate::db::EventQuery, ApiError> {
                 // A fixed sentence: the value sent is never repeated.
                 return Err(invalid_query(
                     "kind",
-                    "kind must be event kinds or families (record, load, submission), separated by commas",
+                    "each comma-separated kind must name an event kind or a family (record, load, submission)",
                 ));
             }
             if !q.kinds.iter().any(|k| k == kind) {
