@@ -1354,11 +1354,12 @@ fn signed_object_runner(
     db: &Arc<hie::db::Db>,
     hfs_url: &str,
     served_url: &str,
+    first_signing_fails: bool,
 ) -> hie::pipeline::FeedRunner {
-    // Past its failing call: every URL is signed.
+    // The signer fails its second call only: start right before it, or past it.
     let signer = Arc::new(FlakySigner {
         base: served_url.to_string(),
-        calls: AtomicUsize::new(2),
+        calls: AtomicUsize::new(if first_signing_fails { 1 } else { 2 }),
     });
     let source = hie::source::Source::Object(
         hie::source::ObjectSource::new(store.clone(), "", "processed", "*.ndjson", Duration::ZERO)
@@ -1419,7 +1420,7 @@ async fn a_new_drop_under_an_earlier_name_is_a_submission_of_its_own() {
     let store = Arc::new(object_store::memory::InMemory::new());
     let db = Arc::new(hie::db::Db::in_memory().unwrap());
     let served_url = serve_objects(&store, &db).await;
-    let runner = signed_object_runner(&store, &db, &hfs_url, &served_url);
+    let runner = signed_object_runner(&store, &db, &hfs_url, &served_url, false);
 
     put_object(&store, "export.ndjson", "monday").await;
     runner.tick().await.unwrap();
@@ -1437,46 +1438,40 @@ async fn a_new_drop_under_an_earlier_name_is_a_submission_of_its_own() {
     assert_eq!(consumer.refused.load(Ordering::SeqCst), 0);
 }
 
-/// The same object taken again, by an engine on a store that does not know it,
-/// gets the same `submissionId`: the FHIR server refuses the repeat instead of
-/// ingesting it twice.
+/// The same objects taken again, by an engine on a store that does not know
+/// them and took them in another order, get the same `submissionId`: the FHIR
+/// server refuses the repeat instead of ingesting it twice.
 #[tokio::test]
-async fn the_same_object_taken_again_gets_the_same_submission_id() {
+async fn the_same_objects_taken_again_get_the_same_submission_id() {
     let (consumer, hfs_url) = serve_consumer(Consumer {
         refuse_repeats: true,
         ..Consumer::default()
     })
     .await;
-    let store = Arc::new(object_store::memory::InMemory::new());
-    put_object(&store, "export.ndjson", "monday").await;
 
+    // The first engine takes `a`, then `b`, and submits both.
+    let store = Arc::new(object_store::memory::InMemory::new());
+    put_object(&store, "a.ndjson", "a").await;
+    put_object(&store, "b.ndjson", "b").await;
     let first = Arc::new(hie::db::Db::in_memory().unwrap());
     let first_url = serve_objects(&store, &first).await;
-    signed_object_runner(&store, &first, &hfs_url, &first_url)
+    signed_object_runner(&store, &first, &hfs_url, &first_url, false)
         .tick()
         .await
         .unwrap();
-    // The second store has taken another file before, so the object's row id
-    // differs there.
+
+    // The second takes `b` first, which cannot be signed yet, then `a`, and
+    // submits both in one pass.
+    let again = Arc::new(object_store::memory::InMemory::new());
+    put_object(&again, "b.ndjson", "b").await;
     let second = Arc::new(hie::db::Db::in_memory().unwrap());
-    second
-        .insert_file(
-            "drops",
-            "Drops",
-            "older.ndjson",
-            "0",
-            1,
-            "done",
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    let second_url = serve_objects(&store, &second).await;
-    signed_object_runner(&store, &second, &hfs_url, &second_url)
-        .tick()
-        .await
-        .unwrap();
+    let second_url = serve_objects(&again, &second).await;
+    let runner = signed_object_runner(&again, &second, &hfs_url, &second_url, true);
+    runner.tick().await.unwrap();
+    assert_eq!(statuses(&second, "b.ndjson"), ["pending"]);
+    assert!(submission_ids(&second).is_empty());
+    put_object(&again, "a.ndjson", "a").await;
+    runner.tick().await.unwrap();
 
     assert_eq!(submission_ids(&first).len(), 1);
     assert_eq!(submission_ids(&first), submission_ids(&second));
