@@ -419,7 +419,7 @@ With auth off the engine logs a warning at start: `PUT /api/transforms/{name}` w
 
 ### The engine's identity towards HFS
 
-The engine calls HFS as itself, with an OAuth2 **client-credentials** grant at the identity provider's token endpoint (Keycloak first; the same providers HFS accepts). The token is cached and renewed a minute before it expires; a `401` or `403` from HFS discards it, the rows wait, and the next pass goes out with a fresh one. A token endpoint that cannot be reached or refuses the client is a transient delivery failure, so the data is kept and the outage alerts say why. A wrong endpoint or secret fails at startup.
+The engine calls HFS as itself, with an OAuth2 **client-credentials** grant at the identity provider's token endpoint (Keycloak first; the same providers HFS accepts). The token is cached and renewed a minute before it expires; a `401` or `403` from HFS discards it, the rows wait, and the next pass goes out with a fresh one. A token endpoint that cannot be reached or refuses the client is a transient delivery failure, so the data is kept and the outage alerts say why. A refusal's reason keeps only the provider's OAuth2 error code (such as `invalid_client`), or the length of an answer without one; an answer that cannot be read is named by its length too. Nothing else of what the provider says is kept, so a provider that repeats the client secret puts it in no log, alert or stored error. A wrong endpoint or secret fails at startup.
 
 | Variable | Default | Purpose |
 |---|---|---|

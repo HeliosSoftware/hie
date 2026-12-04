@@ -297,6 +297,69 @@ async fn an_unreachable_or_refusing_provider_is_a_transient_failure() {
     }
 }
 
+/// A token endpoint that repeats the client secret, as sent, escaped in JSON,
+/// percent-encoded in either case, across the point where a body would be cut,
+/// or in a success it cannot be read from: the error the engine keeps, at start
+/// and while it runs, carries none of it, and a refusal keeps its OAuth2 code.
+#[tokio::test]
+async fn a_token_endpoint_that_echoes_the_client_secret_keeps_it_out_of_the_error() {
+    const SECRET: &str = r#"CANARY-0b6c2f4e"+client/secret=&"#;
+    let json = serde_json::to_string(SECRET).unwrap();
+    let escaped = &json[1..json.len() - 1];
+    let cases = [
+        (
+            StatusCode::UNAUTHORIZED,
+            format!(
+                r#"{{"error": "invalid_client", "error_description": "secret {escaped} is wrong"}}"#
+            ),
+            "invalid_client",
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            "client_secret=CANARY-0b6c2f4e%22%2bclient%2fsecret%3d%26 refused".to_string(),
+            "a body of",
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            format!("{}{SECRET}", "x".repeat(195)),
+            "a body of",
+        ),
+        (
+            StatusCode::UNAUTHORIZED,
+            format!(r#"{{"error": {json}}}"#),
+            "a body of",
+        ),
+        (
+            StatusCode::OK,
+            format!(r#"{{"access_token": "t", "expires_in": {json}}}"#),
+            "without an access_token",
+        ),
+    ];
+    for (status, body, reason) in cases {
+        let idp = serve(
+            Router::new()
+                .route("/token", post(move || async move { (status, body) }))
+                .with_state(Shared::default()),
+        )
+        .await;
+        let echoing = TokenSource::new(CredentialSettings {
+            token_url: format!("{idp}/token"),
+            client_id: "hie".into(),
+            client_secret: SECRET.into(),
+            scope: None,
+        });
+        let at_start = format!("{:#}", echoing.check().await.unwrap_err());
+        let running = match echoing.bearer().await {
+            Err(hie::fhir::SendError::Transient(m)) => m,
+            other => panic!("expected a transient failure, got {other:?}"),
+        };
+        for text in [&at_start, &running] {
+            assert!(text.contains(reason), "{text}");
+            assert!(!text.contains("CANARY"), "{text}");
+        }
+    }
+}
+
 #[test]
 fn incomplete_settings_are_refused_and_absent_ones_mean_anonymous() {
     // Environment variables are process-wide; this test owns the HIE_FHIR_* ones.

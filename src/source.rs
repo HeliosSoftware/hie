@@ -1170,21 +1170,23 @@ impl FhirServerSource {
     }
 
     async fn get(&self, url: &str) -> Result<serde_json::Value> {
-        let mut request = self.http.get(url).header("Accept", "application/fhir+json");
-        if let Some(token) = &self.bearer {
-            request = request.bearer_auth(token);
+        let refused = |status: reqwest::StatusCode| matches!(status.as_u16(), 401 | 403);
+        let mut response = self.send(url).await?;
+        // A token can be revoked, rotated or given other grants before it
+        // expires. A refused one is dropped and the request goes once more with
+        // a fresh one; a fixed bearer token has no fresh one to fetch.
+        if refused(response.status())
+            && let Some(source) = &self.credentials
+        {
+            drop(response);
+            source.invalidate().await;
+            tracing::info!(feed = %self.feed_id, "the server refused the source's token; fetching a new one");
+            response = self.send(url).await?;
+            // Refused again: the next pass starts from another fresh token.
+            if refused(response.status()) {
+                source.invalidate().await;
+            }
         }
-        if let Some(source) = &self.credentials {
-            let token = source
-                .bearer()
-                .await
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            request = request.bearer_auth(token);
-        }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("cannot reach {url}"))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -1197,6 +1199,25 @@ impl FhirServerSource {
             .json()
             .await
             .with_context(|| format!("{url} did not answer with JSON"))
+    }
+
+    /// One request with the source's token, the cached one when it has one.
+    async fn send(&self, url: &str) -> Result<reqwest::Response> {
+        let mut request = self.http.get(url).header("Accept", "application/fhir+json");
+        if let Some(token) = &self.bearer {
+            request = request.bearer_auth(token);
+        }
+        if let Some(source) = &self.credentials {
+            let token = source
+                .bearer()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            request = request.bearer_auth(token);
+        }
+        request
+            .send()
+            .await
+            .with_context(|| format!("cannot reach {url}"))
     }
 
     /// Searches one type for what changed after its cursor, page by page.
