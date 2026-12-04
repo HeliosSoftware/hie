@@ -1164,6 +1164,82 @@ struct Pulled {
     newest: String,
 }
 
+/// The largest error answer read as an `OperationOutcome`: one is far smaller,
+/// and a longer body is named by its length without being parsed.
+const OUTCOME_MAX: usize = 64 * 1024;
+
+/// What a FHIR server's error answer leaves in the source's error: each
+/// `OperationOutcome` issue's severity and code, when they are FHIR's own
+/// (the IssueSeverity and IssueType code systems, R4 to R6) and none of
+/// `withheld`, at most 10 issues; otherwise the body's length. Nothing else of
+/// the body is kept: a server may repeat the token it was sent, escaped in ways
+/// no search for the token would find. `withheld` holds the source's own
+/// secrets, for one that happens to be a FHIR code.
+fn error_issues(body: &[u8], withheld: &[&str]) -> String {
+    const SEVERITIES: [&str; 5] = ["fatal", "error", "warning", "information", "success"];
+    const CODES: [&str; 33] = [
+        "invalid",
+        "structure",
+        "required",
+        "value",
+        "invariant",
+        "security",
+        "login",
+        "unknown",
+        "expired",
+        "forbidden",
+        "suppressed",
+        "processing",
+        "not-supported",
+        "duplicate",
+        "multiple-matches",
+        "not-found",
+        "deleted",
+        "too-long",
+        "code-invalid",
+        "extension",
+        "too-costly",
+        "business-rule",
+        "conflict",
+        "limited-filter",
+        "transient",
+        "lock-error",
+        "no-store",
+        "exception",
+        "timeout",
+        "incomplete",
+        "throttled",
+        "informational",
+        "success",
+    ];
+    let outcome = (body.len() <= OUTCOME_MAX)
+        .then(|| serde_json::from_slice::<serde_json::Value>(body).ok())
+        .flatten()
+        .filter(|v| v["resourceType"] == "OperationOutcome");
+    let issues: Vec<String> = outcome
+        .iter()
+        .flat_map(|v| v["issue"].as_array().into_iter().flatten())
+        .filter_map(|issue| {
+            let known = |key: &str, set: &[&str]| {
+                issue[key]
+                    .as_str()
+                    .filter(|v| set.contains(v) && !withheld.contains(v))
+            };
+            let words: Vec<&str> = [known("severity", &SEVERITIES), known("code", &CODES)]
+                .into_iter()
+                .flatten()
+                .collect();
+            (!words.is_empty()).then(|| words.join(" "))
+        })
+        .take(10)
+        .collect();
+    if issues.is_empty() {
+        format!("a body of {} bytes", body.len())
+    } else {
+        issues.join("; ")
+    }
+}
+
 impl FhirServerSource {
     pub fn new(
         feed_id: &str,
@@ -1248,10 +1324,20 @@ impl FhirServerSource {
         }
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
+            let body = response.bytes().await.unwrap_or_default();
+            let withheld: Vec<&str> = self
+                .bearer
+                .iter()
+                .map(String::as_str)
+                .chain(
+                    self.credentials
+                        .iter()
+                        .map(|c| c.settings().client_secret.as_str()),
+                )
+                .collect();
             bail!(
                 "{url} answered {status}: {}",
-                body.chars().take(300).collect::<String>()
+                error_issues(&body, &withheld)
             );
         }
         response
@@ -1611,5 +1697,47 @@ mod tests {
                 .unwrap(),
             "https://b.s3.us-east-1.amazonaws.com/a.ndjson"
         );
+    }
+
+    #[test]
+    fn an_error_answer_keeps_only_fhir_severities_and_codes() {
+        let reason = |body: &str| error_issues(body.as_bytes(), &[]);
+        assert_eq!(
+            reason(
+                r#"{"resourceType": "OperationOutcome", "text": {"div": "<div>s3cr3t</div>"}, "issue": [
+                    {"severity": "error", "code": "login", "diagnostics": "token s3cr3t is not valid"},
+                    {"severity": "s3cr3t", "code": "not-supported", "details": {"text": "s3cr3t"}},
+                    {"severity": "s3cr3t", "code": "s3cr3t"}]}"#
+            ),
+            "error login; not-supported"
+        );
+        // At most 10 issues.
+        let many = format!(
+            r#"{{"resourceType": "OperationOutcome", "issue": [{}]}}"#,
+            [r#"{"severity": "warning", "code": "too-costly"}"#; 12].join(",")
+        );
+        assert_eq!(reason(&many), ["warning too-costly"; 10].join("; "));
+        // A source secret that happens to be a FHIR word is not repeated.
+        let echoed = r#"{"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "timeout"}]}"#;
+        assert_eq!(error_issues(echoed.as_bytes(), &["timeout"]), "error");
+        assert_eq!(
+            error_issues(echoed.as_bytes(), &["error", "timeout"]),
+            format!("a body of {} bytes", echoed.len())
+        );
+        // An outcome too long to be one is not read.
+        let long = format!(
+            r#"{{"resourceType": "OperationOutcome", "issue": [{{"severity": "error", "code": "login", "diagnostics": "{}"}}]}}"#,
+            "x".repeat(OUTCOME_MAX)
+        );
+        assert_eq!(reason(&long), format!("a body of {} bytes", long.len()));
+        // Anything else, or an outcome with nothing FHIR defines, by its length.
+        for body in [
+            r#"{"resourceType": "Bundle", "issue": [{"severity": "error", "code": "login"}]}"#,
+            r#"{"resourceType": "OperationOutcome", "issue": [{"diagnostics": "s3cr3t"}]}"#,
+            "Bearer s3cr3t",
+            "",
+        ] {
+            assert_eq!(reason(body), format!("a body of {} bytes", body.len()));
+        }
     }
 }

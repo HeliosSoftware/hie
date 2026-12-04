@@ -1,12 +1,14 @@
 //! Pulling from another FHIR server: pages followed, a cursor per resource type
 //! that moves only once the records are stored, nothing pulled twice, a bearer
-//! token on every call, and the connection test's evidence.
+//! token on every call, the connection test's evidence, and a server's error
+//! that repeats the token kept out of the log and the test answer.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hie::alerts::Alerter;
@@ -15,6 +17,8 @@ use hie::fhir::FhirClient;
 use hie::pipeline::FeedRunner;
 use hie::source::Source;
 use serde_json::{Value, json};
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// The remote server: resources with a `meta.lastUpdated`, searchable by
 /// `_lastUpdated=gt`, sorted, paged with a `page` parameter.
@@ -139,6 +143,211 @@ fn python() -> Option<&'static str> {
 
 fn resource(resource_type: &str, id: &str, at: &str) -> Value {
     json!({"resourceType": resource_type, "id": id, "meta": {"lastUpdated": at}})
+}
+
+/// Everything the process logs.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The process's log, through the production filter asked for everything at
+/// `trace`, installed once.
+fn logged() -> String {
+    static LOGS: OnceLock<Captured> = OnceLock::new();
+    let logs = LOGS.get_or_init(|| {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .with_filter(hie::log_filter(Some("trace"))),
+            )
+            .init();
+        captured
+    });
+    String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned()
+}
+
+/// The token the stand-in identity provider hands out, and the client secret
+/// it is asked with: `+`, `/` and `=` change when percent-encoded, `"` and `\`
+/// when escaped in JSON.
+const ECHO_TOKEN: &str = r#"CANARY-ACCESS-TOKEN+/="\"#;
+const ECHO_SECRET: &str = r#"CANARY-CLIENT-SECRET+/="\"#;
+
+/// Every form of `secret` a server could repeat: as sent, escaped in JSON, and
+/// percent-encoded with upper and lower case hex digits.
+fn forms(secret: &str) -> Vec<String> {
+    let encoded = |hex: fn(u8) -> String| -> String {
+        secret
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => hex(b),
+            })
+            .collect()
+    };
+    let json = serde_json::to_string(secret).unwrap();
+    vec![
+        secret.to_string(),
+        json[1..json.len() - 1].to_string(),
+        encoded(|b| format!("%{b:02X}")),
+        encoded(|b| format!("%{b:02x}")),
+    ]
+}
+
+fn assert_withheld(text: &str, what: &str) {
+    for secret in [ECHO_TOKEN, ECHO_SECRET, "CANARY"] {
+        for form in forms(secret) {
+            assert!(!text.contains(&form), "{what} carries {form:?}: {text}");
+        }
+    }
+}
+
+/// A server that refuses every call and repeats in its answer the token it was
+/// sent and the client secret: in an `OperationOutcome` (as sent, escaped in
+/// JSON, percent-encoded, past the 300th character, and as an issue's code) or,
+/// with `plain`, as text.
+async fn echoing(State(plain): State<Arc<Mutex<bool>>>, headers: HeaderMap) -> Response {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_string();
+    if *plain.lock().unwrap() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "upstream rejected Authorization: Bearer {token} (client secret {ECHO_SECRET})"
+            ),
+        )
+            .into_response();
+    }
+    let encoded = forms(&token).swap_remove(3);
+    let outcome = json!({
+        "resourceType": "OperationOutcome",
+        "text": {"status": "generated", "div": format!("<div>token={encoded}</div>")},
+        "issue": [
+            {"severity": "error", "code": "login",
+             "diagnostics": format!("token \"{token}\" is not valid; client secret {ECHO_SECRET}")},
+            {"severity": "error", "code": "security",
+             "details": {"text": format!("{}{token}", "x".repeat(400))}},
+            {"severity": token.clone(), "code": token.clone()},
+        ]
+    });
+    (
+        StatusCode::UNAUTHORIZED,
+        [("content-type", "application/fhir+json")],
+        outcome.to_string(),
+    )
+        .into_response()
+}
+
+async fn token_endpoint() -> Json<Value> {
+    Json(json!({"access_token": ECHO_TOKEN, "token_type": "Bearer", "expires_in": 300}))
+}
+
+#[tokio::test]
+async fn a_server_that_repeats_the_token_keeps_it_out_of_the_log_and_the_test_answer() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    logged();
+    let plain = Arc::new(Mutex::new(false));
+    let remote = serve(
+        Router::new()
+            .route("/token", post(token_endpoint))
+            .route("/metadata", get(echoing))
+            .route("/{resource_type}", get(echoing))
+            .with_state(plain.clone()),
+    )
+    .await;
+    unsafe {
+        std::env::set_var("HIE_TEST_ECHO_SECRET", ECHO_SECRET);
+        std::env::set_var("HIE_TEST_ECHO_TOKEN", ECHO_TOKEN);
+    }
+
+    // The connection test through the API, with a client-credentials grant:
+    // unreachable, with the server's issue codes and nothing it repeated.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("hie.yaml"),
+        format!("fhir_base_url: {remote}\ndatabase: data/hie.db\npython: {python}\n"),
+    )
+    .unwrap();
+    let (config, feeds) = hie::config::load(&dir.path().join("hie.yaml")).unwrap();
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let (_manager, state) =
+        hie::build(&config, feeds, &repo.join("hie_runtime"), None, None).unwrap();
+    let api = serve(hie::api::router(state)).await;
+    let answer = reqwest::Client::new()
+        .post(format!("{api}/api/sources/test"))
+        .json(
+            &json!({"source": {"type": "fhir_server", "url": remote, "types": ["Patient"],
+            "auth": {"method": "client_credentials", "token_url": format!("{remote}/token"),
+                     "client_id": "hie", "client_secret_env": "HIE_TEST_ECHO_SECRET"}}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_withheld(&answer, "the test answer");
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["reachable"], false, "{answer}");
+    let reason = answer["newest_at"].as_str().unwrap();
+    assert!(
+        reason.ends_with("/metadata answered 401 Unauthorized: error login; error security"),
+        "{reason}"
+    );
+
+    // A pass with a fixed bearer token: the failed scan is logged with the
+    // status, and nothing the server repeated, whatever its body.
+    let mut feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
+        "id: echoing\nname: Echoing\nsource:\n  type: fhir_server\n  url: {remote}\n  types: [Patient]\n  auth:\n    method: bearer\n    token_env: HIE_TEST_ECHO_TOKEN\ntransform: transforms/fhir_passthrough.py\n"
+    ))
+    .unwrap();
+    feed.resolve(&repo).unwrap();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let runner = FeedRunner::with_source(
+        feed.clone(),
+        Source::from_config(&feed).unwrap().with_db(db.clone()),
+        db.clone(),
+        Arc::new(FhirClient::new(&remote)),
+        Arc::new(Alerter::new(db.clone(), None)),
+        python,
+        &repo.join("hie_runtime"),
+        &remote,
+        "http://127.0.0.1:0",
+    );
+    runner.tick().await.unwrap();
+    *plain.lock().unwrap() = true;
+    runner.tick().await.unwrap();
+    let log = logged();
+    assert_withheld(&log, "the log");
+    assert!(
+        log.contains("answered 401 Unauthorized: error login; error security"),
+        "{log}"
+    );
+    assert!(
+        log.contains("answered 500 Internal Server Error: a body of "),
+        "{log}"
+    );
 }
 
 #[tokio::test]
@@ -387,8 +596,8 @@ async fn issue(State(g): State<Guard>) -> (StatusCode, Json<Value>) {
     )
 }
 
-/// `None` when the token is accepted, otherwise the refusal, which names the
-/// request it answers (`refusal-{n}`, `n` counting from 0).
+/// `None` when the token is accepted, otherwise the refusal, whose FHIR issue
+/// code alternates by request index so a test can tell two refusals apart.
 fn admit(
     g: &Guard,
     headers: &HeaderMap,
@@ -414,10 +623,17 @@ fn admit(
     } else {
         StatusCode::UNAUTHORIZED
     };
-    let id = format!("refusal-{}", g.seen.len() - 1);
+    let code = if (g.seen.len() - 1).is_multiple_of(2) {
+        "login"
+    } else {
+        "expired"
+    };
     Some((
         status,
-        Json(json!({"resourceType": "OperationOutcome", "id": id})),
+        Json(json!({
+            "resourceType": "OperationOutcome",
+            "issue": [{"severity": "error", "code": code}],
+        })),
     ))
 }
 
@@ -524,7 +740,7 @@ async fn a_refused_token_is_dropped_and_the_request_sent_once_more_with_a_fresh_
     let err = source.list().await.unwrap_err();
     let err = format!("{err:#}");
     assert!(
-        err.contains("answered 401") && err.contains("refusal-8"),
+        err.contains("answered 401") && err.contains("error login"),
         "{err}"
     );
     assert_eq!(guard.lock().unwrap().issued, ["t1", "t2", "t3", "t4"]);
