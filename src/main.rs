@@ -129,7 +129,7 @@ async fn main() -> Result<()> {
             None
         }
     };
-    let (_manager, state) = hie::build_with(
+    let (manager, state) = hie::build_with(
         &config,
         feeds,
         &runtime_dir,
@@ -142,15 +142,26 @@ async fn main() -> Result<()> {
         .with_context(|| format!("binding {}", config.listen))?;
     tracing::info!("API on http://{}", config.listen);
     // The transform workers run in process groups of their own, so a signal to
-    // the engine does not reach them: the engine stops on it instead of dying,
-    // and returning from here drops every runner and call, which kills each
-    // worker's group and removes its run directory.
+    // the engine does not reach them: the engine stops on it instead of dying.
+    // Its runners are stopped and their sources' leases released, so another
+    // instance on the store takes each source at its next pass; returning from
+    // here then drops
+    // every runner and call, which kills each worker's group and removes its
+    // run directory.
     tokio::select! {
         served = axum::serve(listener, hie::api::router(state)) => served?,
-        signal = stop.recv() => tracing::info!("{signal}: stopping"),
+        signal = stop.recv() => {
+            tracing::info!("{signal}: stopping");
+            manager.stop(STOP_WAIT).await?;
+        }
     }
     Ok(())
 }
+
+/// How long a clean stop waits for its cancelled runners to end before it
+/// releases their sources' leases. A cancelled runner ends at once, unless it
+/// is inside a call to the store.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// S3 sources and their queues sign only with stored credentials: AWS credential
 /// variables left in the environment are named (never their values) so an
