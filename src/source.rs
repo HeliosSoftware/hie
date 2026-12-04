@@ -1002,6 +1002,26 @@ pub struct Probe {
 impl Source {
     /// Lists the source once and reports what is there, without taking anything.
     pub async fn probe(&self) -> Result<Probe> {
+        self.probe_holding(None).await
+    }
+
+    /// Lists the source once, as `probe` does, for a definition of the source
+    /// `running`, which runs: an MLLP port its listener already holds is that
+    /// source's own, so it is not tried again.
+    pub async fn probe_beside(&self, running: &Source) -> Result<Probe> {
+        self.probe_holding(running.listening_on()).await
+    }
+
+    /// The address an MLLP source listens on, once its listener has started.
+    fn listening_on(&self) -> Option<&str> {
+        match self {
+            Source::Mllp(m) if *m.started.lock().expect("mllp mutex") => Some(&m.listen),
+            _ => None,
+        }
+    }
+
+    /// `held`: the address a running source of this definition listens on.
+    async fn probe_holding(&self, held: Option<&str>) -> Result<Probe> {
         let started = Instant::now();
         let found = match self {
             Source::Folder(f) => f.probe()?,
@@ -1010,15 +1030,24 @@ impl Source {
             Source::Database(d) => return d.probe(started).await,
             Source::Manifest => bail!("a manifest source has no connection to test"),
             Source::Mllp(m) => {
-                // Can the port be taken? Then what waits in the spool.
-                if !*m.started.lock().expect("mllp mutex") {
+                // Can the port be taken, unless the source already listens on
+                // it? Then what waits in the spool.
+                let listening = *m.started.lock().expect("mllp mutex")
+                    || held.is_some_and(|held| same_address(held, &m.listen));
+                if !listening {
                     drop(
                         tokio::net::TcpListener::bind(&m.listen)
                             .await
                             .with_context(|| format!("cannot listen on {}", m.listen))?,
                     );
                 }
-                m.folder.probe()?
+                // The spool is made by the listener's first message or the
+                // source's first pass: until then nothing waits. Any other
+                // error reading it fails the test.
+                match std::fs::metadata(&m.folder.dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    _ => m.folder.probe()?,
+                }
             }
         };
         let newest = found.iter().max_by_key(|(_, at)| *at);
@@ -1029,6 +1058,31 @@ impl Source {
             newest: newest.map(|(k, _)| k.clone()),
             newest_at: newest.map(|(_, at)| at.to_rfc3339()),
         })
+    }
+}
+
+/// Whether two `listen` values name the same address: `[::1]:2575` and
+/// `[0:0:0:0:0:0:0:1]:2575` do; `0.0.0.0:2575` and `127.0.0.1:2575` do not.
+fn same_address(a: &str, b: &str) -> bool {
+    match (
+        a.parse::<std::net::SocketAddr>(),
+        b.parse::<std::net::SocketAddr>(),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::same_address;
+
+    #[test]
+    fn listen_values_are_compared_as_addresses() {
+        assert!(same_address("127.0.0.1:2575", "127.0.0.1:2575"));
+        assert!(same_address("[::1]:2575", "[0:0:0:0:0:0:0:1]:2575"));
+        assert!(!same_address("0.0.0.0:2575", "127.0.0.1:2575"));
+        assert!(!same_address("127.0.0.1:2575", "127.0.0.1:2576"));
     }
 }
 
@@ -1045,10 +1099,15 @@ impl FolderSource {
             if !path.is_file() || !glob_match(&self.pattern, name) {
                 continue;
             }
-            let modified = std::fs::metadata(&path)?
-                .modified()
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_default();
+            let modified = match std::fs::metadata(&path) {
+                Ok(meta) => meta
+                    .modified()
+                    .map(DateTime::<Utc>::from)
+                    .unwrap_or_default(),
+                // Taken by a pass of the running source while this one lists.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             found.push((name.to_string(), modified));
         }
         Ok(found)

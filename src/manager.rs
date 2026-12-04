@@ -1088,8 +1088,9 @@ impl SourceManager {
         Ok(())
     }
 
-    /// Tests a connection before a source exists: the body is a full definition or
-    /// just `{"source": {...}}`. Nothing is taken from the source.
+    /// Tests a connection before a source exists, or for a source that runs: the
+    /// body is a full definition or just `{"source": {...}}`. Nothing is taken
+    /// from the source.
     pub async fn test(&self, body: &Value) -> Result<Probe, ManagerError> {
         let source_value = body.get("source").unwrap_or(body);
         if source_value.get("type").and_then(Value::as_str) == Some("manifest") {
@@ -1137,7 +1138,19 @@ impl SourceManager {
         };
         let source = Source::from_config_with(&feed, revealed.as_ref())
             .map_err(|e| ManagerError::InvalidDefinition(format!("{e:#}")))?;
-        match source.probe().await {
+        // A full definition names its source. When that source runs here, the
+        // MLLP port its listener holds is its own and is not tried again.
+        let running = body
+            .get("source")
+            .and(body.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|id| self.runner(id))
+            .map(|runner| runner.source());
+        let probed = match &running {
+            Some(running) => source.probe_beside(running).await,
+            None => source.probe().await,
+        };
+        match probed {
             Ok(probe) => Ok(probe),
             Err(e) => Ok(Probe {
                 reachable: false,
