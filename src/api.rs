@@ -1482,11 +1482,10 @@ fn event_query(raw: Option<&str>) -> Result<crate::db::EventQuery, ApiError> {
     if let Some(kinds) = given.remove("kind") {
         for kind in kinds.split(',').map(str::trim) {
             if !crate::events::is_known(kind) {
+                // A fixed sentence: the value sent is never repeated.
                 return Err(invalid_query(
                     "kind",
-                    format!(
-                        "unknown event kind {kind:?} (use record, load, submission or an exact kind)"
-                    ),
+                    "kind must be event kinds or families (record, load, submission), separated by commas",
                 ));
             }
             if !q.kinds.iter().any(|k| k == kind) {
