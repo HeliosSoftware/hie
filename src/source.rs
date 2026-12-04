@@ -993,12 +993,12 @@ impl Source {
                             .with_context(|| format!("cannot listen on {}", m.listen))?,
                     );
                 }
-                // The listener makes the spool with its first message: until
-                // then nothing waits.
-                if m.folder.dir.exists() {
-                    m.folder.probe()?
-                } else {
-                    Vec::new()
+                // The spool is made by the listener's first message or the
+                // source's first pass: until then nothing waits. Any other
+                // error reading it fails the test.
+                match std::fs::metadata(&m.folder.dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    _ => m.folder.probe()?,
                 }
             }
         };

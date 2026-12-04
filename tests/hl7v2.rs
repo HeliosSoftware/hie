@@ -395,6 +395,11 @@ async fn the_connection_test_of_a_running_mllp_source_does_not_try_its_own_port(
         (Some(true), Some(0)),
         "{own}"
     );
+    // A spool that can never be made (under a file) is not taken for empty.
+    let mut unusable = definition.clone();
+    unusable["source"]["spool"] = json!("hie.yaml/spool");
+    let own = test(unusable).await;
+    assert_eq!(own["reachable"].as_bool(), Some(false), "{own}");
 
     let mut sender = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
