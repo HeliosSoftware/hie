@@ -31,6 +31,8 @@ The end-to-end tests run the real Python transforms against a stand-in FHIR serv
 
 They are skipped if no Python 3.9+ is found; set `HIE_TEST_PYTHON` to point at one.
 
+`HIE_TEST_DATABASE_URL=postgres://... cargo test` runs the stores the tests open on that PostgreSQL, each in a schema of its own that the test drops; a test whose engine must find its store again after a restart unsets the variable for that engine and keeps a SQLite file. Only a build with the `test-database` feature reads the variable. The package lists itself as a dev-dependency with that feature, so every build that compiles the tests has it: `cargo test` in any profile, and `cargo build --all-targets`; `--all-features` turns it on too. The engine binary such a build leaves in `target/debug/` or `target/release/` is a test build until the next `cargo build` without those flags. `cargo build`, `cargo run`, `cargo install` and the image do not have the feature, and open the store their configuration names; build an engine to deploy as the `Dockerfile` does, with `cargo build --release --locked --bin hie`.
+
 ## A local image
 
 From the repository root, `docker build -t hie:local .` builds the image the release publishes, from the sources as they are; `docker run --rm hie:local check` checks the configuration and the sources it ships with. A cold build compiles the whole engine in release mode, so it takes several minutes; a change to the sources builds again from that step.
