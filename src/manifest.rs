@@ -44,7 +44,7 @@ pub const GROUPS_TRACKED: usize = 1000;
 pub const RECEIPT_ATTEMPTS: u32 = 5;
 
 /// Redirects followed when a status page or a receipt file is read.
-pub(crate) const REDIRECTS: usize = 5;
+const REDIRECTS: usize = 5;
 
 /// The longest file name an uploaded manifest's load is shown with, in characters.
 pub const FILE_NAME_MAX: usize = 255;
@@ -129,28 +129,6 @@ pub fn origin(text: &str) -> Option<String> {
         Some(port) => format!("{}://{host}:{port}", url.scheme()),
         None => format!("{}://{host}", url.scheme()),
     })
-}
-
-/// Whether the engine's token may go with a request to `url`: only when it is
-/// on the FHIR server's origin or on the origin of the status URL that server
-/// gave (where HFS also serves its receipt files). Any other host, such as a
-/// pre-signed receipt URL, is read without it.
-pub(crate) fn token_goes_to(url: &str, fhir_base: &str, status_url: &str) -> bool {
-    let Some(target) = origin(url) else {
-        return false;
-    };
-    origin(fhir_base).as_deref() == Some(target.as_str())
-        || origin(status_url).as_deref() == Some(target.as_str())
-}
-
-/// Where a redirect from `from` points, its `Location` read against `from`.
-pub(crate) fn redirected_to(response: &reqwest::Response, from: &str) -> Option<String> {
-    let location = response
-        .headers()
-        .get(reqwest::header::LOCATION)?
-        .to_str()
-        .ok()?;
-    Some(url::Url::parse(from).ok()?.join(location).ok()?.to_string())
 }
 
 /// What a manifest submission hands over.
@@ -790,7 +768,11 @@ impl Client {
 
     /// Whether `url` is on an origin the engine sends its token to.
     fn trusted(&self, url: &str, status_url: &str) -> bool {
-        token_goes_to(url, &self.fhir_base, status_url)
+        let Some(target) = origin(url) else {
+            return false;
+        };
+        origin(&self.fhir_base).as_deref() == Some(target.as_str())
+            || origin(status_url).as_deref() == Some(target.as_str())
     }
 
     /// GET `url` with `http`, following redirects by hand: each hop gets the
@@ -814,9 +796,14 @@ impl Client {
                 StepError::Transient(format!("fetching {}: {}", shown(&target), e.without_url()))
             })?;
             if response.status().is_redirection() {
-                match redirected_to(&response, &target) {
+                let next = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|location| url::Url::parse(&target).ok()?.join(location).ok());
+                match next {
                     Some(next) => {
-                        target = next;
+                        target = next.to_string();
                         continue;
                     }
                     None => {
@@ -1181,44 +1168,6 @@ impl Tally {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The token goes by origin: scheme, host and port all count, the path does not.
-    #[test]
-    fn the_token_goes_only_to_the_fhir_server_and_status_origins() {
-        let base = "https://hfs.example:8443/fhir";
-        let status = "https://status.example/bulk/1";
-        assert!(token_goes_to(
-            "https://hfs.example:8443/receipts/1",
-            base,
-            status
-        ));
-        assert!(token_goes_to(
-            "https://status.example:443/r/2",
-            base,
-            status
-        ));
-        assert!(!token_goes_to(
-            "http://hfs.example:8443/receipts/1",
-            base,
-            status
-        ));
-        assert!(!token_goes_to(
-            "https://hfs.example/receipts/1",
-            base,
-            status
-        ));
-        assert!(!token_goes_to(
-            "https://hfs.example:8444/receipts/1",
-            base,
-            status
-        ));
-        assert!(!token_goes_to(
-            "https://store.example/k?X-Amz-Signature=a",
-            base,
-            status
-        ));
-        assert!(!token_goes_to("/receipts/1", base, status));
-    }
 
     #[test]
     fn a_stored_url_loses_its_query_fragment_and_user() {

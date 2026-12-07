@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::credentials::Credentials;
 use crate::destination::Destination;
 use crate::fhir::{self, SendError};
+use crate::manifest::origin;
 
 /// Whether `path` lies inside `dir`, as the filesystem resolves both (symbolic
 /// links and `..` included). A path that cannot be resolved, because it is missing
@@ -161,6 +162,32 @@ fn origin_of(url: &str) -> String {
         },
         Err(_) => "<URL>".into(),
     }
+}
+
+/// Redirects followed when a status page or a receipt file is read, as on the
+/// manifest path.
+const REDIRECTS: usize = 5;
+
+/// Whether the engine's token may go with a request to `url`: only when it is
+/// on the FHIR server's origin or on the origin of the status URL that server
+/// gave (where HFS also serves its receipt files), as on the manifest path.
+/// Any other origin, such as a pre-signed receipt URL, is read without it.
+fn token_goes_to(url: &str, fhir_base: &str, status_url: &str) -> bool {
+    let Some(target) = origin(url) else {
+        return false;
+    };
+    origin(fhir_base).as_deref() == Some(target.as_str())
+        || origin(status_url).as_deref() == Some(target.as_str())
+}
+
+/// Where a redirect from `from` points, its `Location` read against `from`.
+fn redirected_to(response: &reqwest::Response, from: &str) -> Option<String> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    Some(url::Url::parse(from).ok()?.join(location).ok()?.to_string())
 }
 
 /// What a status poll found.
@@ -363,7 +390,7 @@ impl BulkSubmitter {
 
     /// GET `url`, following redirects by hand: each hop gets the engine's token
     /// only when it is on the FHIR server's origin or the status URL's
-    /// (`manifest::token_goes_to`), so a status page or receipt file on any
+    /// (`token_goes_to`), so a status page or receipt file on any
     /// other host (a pre-signed URL) is read without it. Also says whether the
     /// answering hop was sent the token.
     async fn get(
@@ -373,10 +400,10 @@ impl BulkSubmitter {
         accept: &str,
     ) -> Result<(reqwest::Response, bool), SendError> {
         let mut target = url.to_string();
-        for _ in 0..=crate::manifest::REDIRECTS {
+        for _ in 0..=REDIRECTS {
             let mut request = self.pages.get(&target).header("Accept", accept);
-            let authorized = self.credentials.is_some()
-                && crate::manifest::token_goes_to(&target, &self.fhir_base, status_url);
+            let authorized =
+                self.credentials.is_some() && token_goes_to(&target, &self.fhir_base, status_url);
             if authorized {
                 request = fhir::authorize(request, &self.credentials).await?;
             }
@@ -384,7 +411,7 @@ impl BulkSubmitter {
                 SendError::Transient(format!("fetching {}: {}", shown(&target), e.without_url()))
             })?;
             if response.status().is_redirection() {
-                match crate::manifest::redirected_to(&response, &target) {
+                match redirected_to(&response, &target) {
                     Some(next) => {
                         target = next;
                         continue;
@@ -400,8 +427,7 @@ impl BulkSubmitter {
             return Ok((response, authorized));
         }
         Err(SendError::Transient(format!(
-            "more than {} redirects from {}",
-            crate::manifest::REDIRECTS,
+            "more than {REDIRECTS} redirects from {}",
             shown(url)
         )))
     }
@@ -592,6 +618,44 @@ pub fn token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The token goes by origin: scheme, host and port all count, the path does not.
+    #[test]
+    fn the_token_goes_only_to_the_fhir_server_and_status_origins() {
+        let base = "https://hfs.example:8443/fhir";
+        let status = "https://status.example/bulk/1";
+        assert!(token_goes_to(
+            "https://hfs.example:8443/receipts/1",
+            base,
+            status
+        ));
+        assert!(token_goes_to(
+            "https://status.example:443/r/2",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "http://hfs.example:8443/receipts/1",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "https://hfs.example/receipts/1",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "https://hfs.example:8444/receipts/1",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "https://store.example/k?X-Amz-Signature=a",
+            base,
+            status
+        ));
+        assert!(!token_goes_to("/receipts/1", base, status));
+    }
 
     /// A server that answers every request with `answer`, then closes.
     async fn cut_off_server(answer: &'static str) -> String {
