@@ -773,3 +773,148 @@ async fn a_refused_token_is_dropped_and_the_request_sent_once_more_with_a_fresh_
     assert_eq!(seen_since(&guard, 12), ["fixed-token"]);
     assert_eq!(guard.lock().unwrap().issued.len(), 6);
 }
+
+/// A source pulling Patients from a stand-in server that holds `resources`,
+/// `page_size` per page and `max_pages` pages a pass; the runner, its store and
+/// what HFS received.
+async fn pulling_patients(
+    python: &'static str,
+    resources: Vec<Value>,
+    page_size: usize,
+    max_pages: usize,
+) -> (FeedRunner, Arc<Db>, Urls) {
+    let remote: Shared = Arc::default();
+    remote.lock().unwrap().resources = resources;
+    let remote_url = serve(
+        Router::new()
+            .route("/metadata", get(metadata))
+            .route("/{resource_type}", get(search))
+            .with_state(remote.clone()),
+    )
+    .await;
+    remote.lock().unwrap().base = remote_url.clone();
+    let urls: Urls = Arc::default();
+    let hfs = serve(
+        Router::new()
+            .route("/", post(batch))
+            .with_state(urls.clone()),
+    )
+    .await;
+    unsafe { std::env::set_var("HIE_TEST_REMOTE_TOKEN", "remote-token") };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
+        "id: cut-fhir\nname: Cut FHIR\nsource:\n  type: fhir_server\n  url: {remote_url}\n  types: [Patient]\n  page_size: {page_size}\n  max_pages: {max_pages}\n  auth:\n    method: bearer\n    token_env: HIE_TEST_REMOTE_TOKEN\ntransform: transforms/fhir_passthrough.py\n"
+    ))
+    .unwrap();
+    feed.resolve(&repo).unwrap();
+    let db = Arc::new(Db::in_memory().unwrap());
+    let source = Source::from_config(&feed).unwrap().with_db(db.clone());
+    let runner = FeedRunner::with_source(
+        feed,
+        source,
+        db.clone(),
+        Arc::new(FhirClient::new(&hfs)),
+        Arc::new(Alerter::new(db.clone(), None)),
+        python,
+        &repo.join("hie_runtime"),
+        &hfs,
+        "http://127.0.0.1:0",
+    );
+    (runner, db, urls)
+}
+
+/// What HFS received so far, sorted, so a resource sent twice shows twice.
+fn received(urls: &Urls) -> Vec<String> {
+    let mut sent = urls.lock().unwrap().clone();
+    sent.sort();
+    sent
+}
+
+#[tokio::test]
+async fn resources_sharing_one_last_updated_across_the_page_cut_are_all_pulled() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    // One page of one resource a pass, and three Patients saved at one instant:
+    // the cut falls inside them on the first page.
+    let at = "2026-10-01T10:00:00Z";
+    let (runner, db, urls) = pulling_patients(
+        python,
+        vec![
+            resource("Patient", "p1", at),
+            resource("Patient", "p2", at),
+            resource("Patient", "p3", at),
+        ],
+        1,
+        1,
+    )
+    .await;
+    for _ in 0..3 {
+        runner.tick().await.unwrap();
+    }
+    assert_eq!(received(&urls), ["Patient/p1", "Patient/p2", "Patient/p3"]);
+    assert_eq!(
+        db.cursor("cut-fhir", "Patient").unwrap().as_deref(),
+        Some(at)
+    );
+}
+
+#[tokio::test]
+async fn a_cut_inside_a_run_of_one_last_updated_leaves_the_run_for_the_next_pass() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let (t0, t1, t2) = (
+        "2026-10-01T10:00:00Z",
+        "2026-10-02T10:00:00Z",
+        "2026-10-03T10:00:00Z",
+    );
+    let (runner, db, urls) = pulling_patients(
+        python,
+        vec![
+            resource("Patient", "p0", t0),
+            resource("Patient", "p1", t1),
+            resource("Patient", "p2", t1),
+            resource("Patient", "p3", t1),
+            resource("Patient", "p4", t2),
+            resource("Patient", "p5", t2),
+        ],
+        2,
+        1,
+    )
+    .await;
+    let cursor = || db.cursor("cut-fhir", "Patient").unwrap();
+
+    // The first page ends inside the run at t1: p1 waits, and the cursor stops
+    // at t0 so the next search still finds it.
+    runner.tick().await.unwrap();
+    assert_eq!(received(&urls), ["Patient/p0"]);
+    assert_eq!(cursor().as_deref(), Some(t0));
+
+    // The run at t1 fills the whole page, so the pass reads on until it ends,
+    // and leaves p4, where the next run starts, for the next pass.
+    runner.tick().await.unwrap();
+    assert_eq!(
+        received(&urls),
+        ["Patient/p0", "Patient/p1", "Patient/p2", "Patient/p3"]
+    );
+    assert_eq!(cursor().as_deref(), Some(t1));
+
+    // Then the rest, and nothing twice.
+    runner.tick().await.unwrap();
+    runner.tick().await.unwrap();
+    assert_eq!(
+        received(&urls),
+        [
+            "Patient/p0",
+            "Patient/p1",
+            "Patient/p2",
+            "Patient/p3",
+            "Patient/p4",
+            "Patient/p5"
+        ]
+    );
+    assert_eq!(cursor().as_deref(), Some(t2));
+}
