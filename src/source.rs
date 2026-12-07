@@ -83,7 +83,7 @@ impl Source {
                     min_age: Duration::ZERO,
                     archive: spool.join("processed"),
                 },
-                started: std::sync::Mutex::new(false),
+                listener: std::sync::Mutex::default(),
             }),
             SourceConfig::Database {
                 url_env,
@@ -139,27 +139,113 @@ impl Source {
         }
     }
 
-    /// Starts whatever listens: the MLLP port. Other sources have nothing to
+    /// Starts whatever listens: the MLLP port, once the listeners of earlier
+    /// definitions of the source have ended. Other sources have nothing to
     /// start. Safe to call again; a port that cannot be bound is reported and
-    /// tried again on the next call.
+    /// tried again on the next call. A source told to stop never listens again.
     pub async fn start(&self) -> Result<()> {
         let Source::Mllp(m) = self else {
             return Ok(());
         };
-        if *m.started.lock().expect("mllp mutex") {
+        let earlier = {
+            let slot = m.listener.lock().expect("mllp mutex");
+            if !slot.idle() {
+                return Ok(());
+            }
+            slot.earlier.clone()
+        };
+        all_ended(earlier).await;
+        // Bound under the lock `stop_listening` takes: a source told to stop
+        // holds no port afterwards.
+        let mut slot = m.listener.lock().expect("mllp mutex");
+        if !slot.idle() {
             return Ok(());
         }
-        let listener = tokio::net::TcpListener::bind(&m.listen)
-            .await
+        let listener = bind_now(&m.listen)
             .with_context(|| format!("cannot listen for MLLP on {}", m.listen))?;
+        slot.earlier.clear();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, ended) = tokio::sync::watch::channel(());
+        let (feed_id, listen, spool) = (m.feed_id.clone(), m.listen.clone(), m.folder.dir.clone());
+        tokio::spawn(async move {
+            crate::hl7::serve_until(feed_id.clone(), listener, spool, async move {
+                // A send or a dropped sender, the same: stop.
+                let _ = stopped.await;
+            })
+            .await;
+            tracing::info!(feed = %feed_id, %listen, "stopped listening for MLLP");
+            drop(ended_tx);
+        });
+        slot.running = Some(Listener {
+            stop: Some(stop),
+            ended,
+        });
         tracing::info!(feed = %m.feed_id, listen = %m.listen, spool = %m.folder.dir.display(), "listening for MLLP");
-        tokio::spawn(crate::hl7::serve(
-            m.feed_id.clone(),
-            listener,
-            m.folder.dir.clone(),
-        ));
-        *m.started.lock().expect("mllp mutex") = true;
         Ok(())
+    }
+
+    /// Tells whatever listens to stop, without waiting for it: the MLLP port
+    /// closes and the connections it accepted end at once, while the runner may
+    /// still finish what it was doing. The source never listens again. `stop`
+    /// waits for it. Other sources have nothing to stop.
+    pub(crate) fn stop_listening(&self) {
+        if let Source::Mllp(m) = self {
+            let mut slot = m.listener.lock().expect("mllp mutex");
+            slot.halted = true;
+            if let Some(listener) = slot.running.as_mut() {
+                listener.stop.take();
+            }
+        }
+    }
+
+    /// Stops whatever listens: once this returns, the MLLP port is closed and
+    /// the connections it accepted are ended, those of the listeners of earlier
+    /// definitions of the source included, so nothing acknowledges a message
+    /// for the source any more and another source may bind the port. Other
+    /// sources have nothing to stop. Safe to call again, and before `start`.
+    pub async fn stop(&self) {
+        self.stop_listening();
+        let Source::Mllp(m) = self else {
+            return;
+        };
+        let listening = {
+            let slot = m.listener.lock().expect("mllp mutex");
+            let mut listening = slot.earlier.clone();
+            listening.extend(slot.running.as_ref().map(|l| l.ended.clone()));
+            listening
+        };
+        all_ended(listening).await;
+    }
+
+    /// Follows `previous`, an earlier definition of this source that is being
+    /// replaced. When both listen on the same address and spool to the same
+    /// folder, this source takes over its listener: the port goes on accepting
+    /// while the runner of `previous` finishes, and `previous` never listens
+    /// again. Otherwise this source listens only once the listener of
+    /// `previous` has ended, and its `stop` waits for that listener too. Either
+    /// way `previous` is told to stop and never listens again.
+    pub(crate) fn follow(&self, previous: &Source) {
+        let (Source::Mllp(to), Source::Mllp(from)) = (self, previous) else {
+            return;
+        };
+        if std::ptr::eq(to, from) {
+            return;
+        }
+        let mut theirs = from.listener.lock().expect("mllp mutex");
+        let mut ours = to.listener.lock().expect("mllp mutex");
+        ours.earlier.append(&mut theirs.earlier);
+        let same = to.feed_id == from.feed_id
+            && same_address(&to.listen, &from.listen)
+            && to.folder.dir == from.folder.dir;
+        if same && !theirs.halted && ours.idle() {
+            ours.running = theirs.running.take();
+        } else if let Some(listener) = theirs.running.as_mut() {
+            // Told to stop here, under its lock, so it cannot start a
+            // listener this one would not wait for.
+            listener.stop.take();
+            ours.earlier.push(listener.ended.clone());
+        }
+        theirs.halted = true;
     }
 
     /// Gives a pulling source the store its cursors live in. Sources that take
@@ -547,7 +633,63 @@ pub struct MllpSource {
     feed_id: String,
     listen: String,
     folder: FolderSource,
-    started: std::sync::Mutex<bool>,
+    listener: std::sync::Mutex<ListenerSlot>,
+}
+
+/// The listener of an MLLP source, once started; whether the source was told
+/// to stop, after which it never listens again; and the listeners of earlier
+/// definitions of the source, which it waits for.
+#[derive(Default)]
+struct ListenerSlot {
+    running: Option<Listener>,
+    halted: bool,
+    earlier: Vec<tokio::sync::watch::Receiver<()>>,
+}
+
+impl ListenerSlot {
+    /// Neither listening nor told to stop: `start` may bind the port.
+    fn idle(&self) -> bool {
+        self.running.is_none() && !self.halted
+    }
+
+    /// Listening, and not told to stop.
+    fn listening(&self) -> bool {
+        self.running.is_some() && !self.halted
+    }
+}
+
+/// Waits until every listener whose channel is in `ended` has ended.
+async fn all_ended(ended: Vec<tokio::sync::watch::Receiver<()>>) {
+    for mut ended in ended {
+        // Closed when the listener's task ends, however it ends.
+        while ended.changed().await.is_ok() {}
+    }
+}
+
+/// Binds `listen` without awaiting, as `TcpListener::bind` does for an
+/// address, so the port is taken under the lock the caller holds.
+fn bind_now(listen: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let address: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(1024)
+}
+
+/// A running MLLP listener: the sender that stops it, taken once it was told
+/// to, and a channel closed once its task has ended. A source dropped without
+/// `Source::stop` drops the sender, which stops the listener too, only without
+/// waiting for it.
+struct Listener {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    ended: tokio::sync::watch::Receiver<()>,
 }
 
 /// A local folder, polled. A file is taken once it has not changed for `min_age`,
@@ -1015,7 +1157,9 @@ impl Source {
     /// The address an MLLP source listens on, once its listener has started.
     fn listening_on(&self) -> Option<&str> {
         match self {
-            Source::Mllp(m) if *m.started.lock().expect("mllp mutex") => Some(&m.listen),
+            Source::Mllp(m) if m.listener.lock().expect("mllp mutex").listening() => {
+                Some(&m.listen)
+            }
             _ => None,
         }
     }
@@ -1032,7 +1176,7 @@ impl Source {
             Source::Mllp(m) => {
                 // Can the port be taken, unless the source already listens on
                 // it? Then what waits in the spool.
-                let listening = *m.started.lock().expect("mllp mutex")
+                let listening = m.listener.lock().expect("mllp mutex").listening()
                     || held.is_some_and(|held| same_address(held, &m.listen));
                 if !listening {
                     drop(
@@ -1140,9 +1284,9 @@ impl ObjectSource {
 /// Another FHIR server, pulled by `_lastUpdated`. Each resource type is a key: a
 /// pass searches it for what changed after the type's cursor, in pages sorted by
 /// `_lastUpdated`, and hands the resources on as one NDJSON "file". The cursor
-/// moves to the newest `meta.lastUpdated` seen once the engine has stored the
-/// records, so a crash in between pulls the same resources again (idempotent
-/// `PUT`s) rather than skipping any.
+/// moves to the newest `meta.lastUpdated` handed on once the engine has stored
+/// the records, so a crash in between pulls the same resources again
+/// (idempotent `PUT`s) rather than skipping any.
 pub struct FhirServerSource {
     feed_id: String,
     base: String,
@@ -1365,7 +1509,15 @@ impl FhirServerSource {
             .with_context(|| format!("cannot reach {url}"))
     }
 
-    /// Searches one type for what changed after its cursor, page by page.
+    /// Searches one type for what changed after its cursor, page by page. The
+    /// next pass asks for what is strictly newer than the cursor, so a pass that
+    /// stops with pages left must not move the cursor to an instant whose
+    /// resources it has not all read: the resources sharing the newest
+    /// `meta.lastUpdated` it read wait for the next pass, and the cursor stops
+    /// at the instant before them. So a pass stops after `max_pages` pages only
+    /// once it has read an instant past the cursor older than the newest one;
+    /// until then (every resource past the cursor sharing one instant, or none
+    /// read yet) waiting would never move the cursor, and it reads on.
     async fn pull(&self, resource_type: &str) -> Result<Pulled> {
         let cursor = self.cursor(resource_type)?;
         let mut url = format!(
@@ -1375,13 +1527,24 @@ impl FhirServerSource {
         if let Some(c) = &cursor {
             url.push_str(&format!("&_lastUpdated=gt{c}"));
         }
-        let mut bytes = Vec::new();
-        let mut count = 0;
-        let mut newest = cursor.clone().unwrap_or_default();
+        // Each resource read, as an NDJSON line, with its `meta.lastUpdated`.
+        let mut read: Vec<(Option<String>, String)> = Vec::new();
+        // The newest instant read past the cursor, and whether one older than
+        // it was read past the cursor too.
+        let mut newest: Option<String> = None;
+        let mut older = false;
+        let mut held: Option<String> = None;
+        let mut followed = std::collections::HashSet::new();
         let mut next = Some(url);
         let mut pages = 0;
         while let Some(url) = next.take() {
-            if pages >= self.max_pages {
+            if pages >= self.max_pages && older {
+                held = newest.clone();
+                break;
+            }
+            // A server that links back to a page already read would keep the
+            // pass reading forever.
+            if !followed.insert(url.clone()) {
                 break;
             }
             pages += 1;
@@ -1391,14 +1554,24 @@ impl FhirServerSource {
                 if resource.get("resourceType").and_then(|t| t.as_str()) != Some(resource_type) {
                     continue;
                 }
-                if let Some(at) = resource["meta"]["lastUpdated"].as_str()
-                    && later(at, &newest)
+                let at = resource["meta"]["lastUpdated"].as_str().map(str::to_string);
+                // One at the cursor's own instant (a server that writes an
+                // instant less precisely than it compares) is handed on but
+                // decides nothing.
+                if let Some(at) = at
+                    .as_deref()
+                    .filter(|at| cursor.as_deref().is_none_or(|c| later(at, c)))
                 {
-                    newest = at.to_string();
+                    match &newest {
+                        None => newest = Some(at.to_string()),
+                        Some(n) if later(at, n) => {
+                            newest = Some(at.to_string());
+                            older = true;
+                        }
+                        Some(n) => older |= !same_instant(at, n),
+                    }
                 }
-                bytes.extend_from_slice(resource.to_string().as_bytes());
-                bytes.push(b'\n');
-                count += 1;
+                read.push((at, resource.to_string()));
             }
             next = bundle["link"]
                 .as_array()
@@ -1408,10 +1581,31 @@ impl FhirServerSource {
                 .and_then(|l| l["url"].as_str())
                 .map(str::to_string);
         }
+        let mut bytes = Vec::new();
+        let mut count = 0;
+        let mut moved = cursor.unwrap_or_default();
+        for (at, line) in read {
+            if let (Some(at), Some(held)) = (&at, &held)
+                && same_instant(at, held)
+            {
+                continue;
+            }
+            if let Some(at) = at
+                && later(&at, &moved)
+            {
+                moved = at;
+            }
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+            count += 1;
+        }
+        if let Some(held) = &held {
+            tracing::debug!(feed = %self.feed_id, resource_type, lastupdated = %held, "the pass stopped among resources that share one lastUpdated; they wait for the next pass");
+        }
         Ok(Pulled {
             bytes,
             count,
-            newest,
+            newest: moved,
         })
     }
 
@@ -1510,6 +1704,17 @@ fn later(a: &str, b: &str) -> bool {
     ) {
         (Ok(a), Ok(b)) => a > b,
         _ => a > b,
+    }
+}
+
+/// Whether instants `a` and `b` are the same, comparing as `later` does.
+fn same_instant(a: &str, b: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(a),
+        DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -1739,5 +1944,25 @@ mod tests {
         ] {
             assert_eq!(reason(body), format!("a body of {} bytes", body.len()));
         }
+    }
+    #[test]
+    fn instants_are_the_same_whatever_their_offset_or_fraction() {
+        // A server may write one instant in several forms; the resources held
+        // back at a cut are the newest instant's, however each is written.
+        assert!(same_instant(
+            "2026-10-01T10:00:00Z",
+            "2026-10-01T10:00:00+00:00"
+        ));
+        assert!(same_instant(
+            "2026-10-01T10:00:00Z",
+            "2026-10-01T12:00:00.000+02:00"
+        ));
+        assert!(!same_instant(
+            "2026-10-01T10:00:00Z",
+            "2026-10-01T10:00:00.001Z"
+        ));
+        // Text that is not an instant is compared as text, as `later` does.
+        assert!(same_instant("yesterday", "yesterday"));
+        assert!(!same_instant("yesterday", "2026-10-01T10:00:00Z"));
     }
 }

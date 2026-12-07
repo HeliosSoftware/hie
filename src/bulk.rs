@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::credentials::Credentials;
 use crate::destination::Destination;
 use crate::fhir::{self, SendError};
+use crate::manifest::origin;
 
 /// Whether `path` lies inside `dir`, as the filesystem resolves both (symbolic
 /// links and `..` included). A path that cannot be resolved, because it is missing
@@ -163,6 +164,33 @@ fn origin_of(url: &str) -> String {
     }
 }
 
+/// Redirects followed by a request to HFS, a status page or a receipt file:
+/// the HTTP client's own limit, which they had before they were judged hop
+/// by hop.
+const REDIRECTS: usize = 10;
+
+/// Whether the engine's token may go with a request to `url`: only when it is
+/// on the FHIR server's origin or on the origin of the status URL that server
+/// gave (where HFS also serves its receipt files), as on the manifest path.
+/// Any other origin, such as a pre-signed receipt URL, is read without it.
+fn token_goes_to(url: &str, fhir_base: &str, status_url: &str) -> bool {
+    let Some(target) = origin(url) else {
+        return false;
+    };
+    origin(fhir_base).as_deref() == Some(target.as_str())
+        || origin(status_url).as_deref() == Some(target.as_str())
+}
+
+/// Where a redirect from `from` points, its `Location` read against `from`.
+fn redirected_to(response: &reqwest::Response, from: &str) -> Option<String> {
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()?;
+    Some(url::Url::parse(from).ok()?.join(location).ok()?.to_string())
+}
+
 /// What a status poll found.
 #[derive(Debug)]
 pub enum Poll {
@@ -201,6 +229,10 @@ struct Answer {
 
 pub struct BulkSubmitter {
     http: reqwest::Client,
+    /// Reads the status pages and receipt files. It follows no redirect: `get`
+    /// follows them by hand, so that each hop decides on its own whether it
+    /// gets the token.
+    pages: reqwest::Client,
     fhir_base: String,
     public_url: String,
     credentials: Credentials,
@@ -217,12 +249,34 @@ pub const SUBMITTER_SYSTEM: &str = "urn:helios:hie:source";
 
 impl BulkSubmitter {
     pub fn new(fhir_base: &str, public_url: &str) -> Self {
+        // The HTTP client sends a request's own headers, the token included,
+        // again on every hop it follows, and drops them only on a hop to
+        // another host than the one before: a kick-off or status request
+        // redirected to another origin, then within it, would carry the token
+        // there. So the posts follow a redirect only within the origin they
+        // were sent to; another one is the answer (`classify`).
         let http = reqwest::Client::builder()
             .timeout(crate::fhir::HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let start = attempt.previous().first().map(|u| u.as_str());
+                if attempt.previous().len() > REDIRECTS {
+                    attempt.error("too many redirects")
+                } else if start.and_then(origin) == origin(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()
+            .expect("HTTP client");
+        let pages = reqwest::Client::builder()
+            .timeout(crate::fhir::HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("HTTP client");
         Self {
             http,
+            pages,
             fhir_base: fhir_base.trim_end_matches('/').to_string(),
             public_url: public_url.trim_end_matches('/').to_string(),
             credentials: None,
@@ -351,21 +405,59 @@ impl BulkSubmitter {
         }
     }
 
-    async fn get(&self, url: &str, accept: &str) -> Result<reqwest::Response, SendError> {
-        let request = self.http.get(url).header("Accept", accept);
-        fhir::authorize(request, &self.credentials)
-            .await?
-            .send()
-            .await
-            .map_err(|e| {
-                SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
-            })
+    /// GET `url`, following redirects by hand: each hop gets the engine's token
+    /// only when it is on the FHIR server's origin or the status URL's
+    /// (`token_goes_to`), so a status page or receipt file on any other origin
+    /// (a pre-signed URL) is read without it. The whole chain, the answer's
+    /// body included, has `HTTP_TIMEOUT`. Also says whether the answering hop
+    /// was sent the token.
+    async fn get(
+        &self,
+        url: &str,
+        status_url: &str,
+        accept: &str,
+    ) -> Result<(reqwest::Response, bool), SendError> {
+        let deadline = std::time::Instant::now() + crate::fhir::HTTP_TIMEOUT;
+        let mut target = url.to_string();
+        for _ in 0..=REDIRECTS {
+            let mut request = self
+                .pages
+                .get(&target)
+                .header("Accept", accept)
+                .timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+            let authorized =
+                self.credentials.is_some() && token_goes_to(&target, &self.fhir_base, status_url);
+            if authorized {
+                request = fhir::authorize(request, &self.credentials).await?;
+            }
+            let response = request.send().await.map_err(|e| {
+                SendError::Transient(format!("fetching {}: {}", shown(&target), e.without_url()))
+            })?;
+            // The redirects the HTTP client followed; another `3xx`, or one
+            // without a `Location`, is the answer, as the client took it.
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(next) = redirected_to(&response, &target)
+            {
+                target = next;
+                continue;
+            }
+            return Ok((response, authorized));
+        }
+        Err(SendError::Transient(format!(
+            "more than {REDIRECTS} redirects from {}",
+            shown(url)
+        )))
     }
 
     async fn classify(&self, answer: Answer) -> Result<Answer, SendError> {
         match answer.status {
             200..=299 => Ok(answer),
             status @ (429 | 500..=599) => Err(SendError::Transient(format!("HTTP {status}"))),
+            // A redirect to another origin is not followed: the FHIR server's
+            // address is wrong or moved, which may be set right.
+            status @ 300..=399 => Err(SendError::Transient(format!(
+                "HTTP {status}: the FHIR server redirected the request, and a redirect to another origin is not followed"
+            ))),
             status @ (401 | 403) if self.credentials.is_some() => {
                 Err(fhir::refused_token(status, &self.credentials).await)
             }
@@ -423,12 +515,20 @@ impl BulkSubmitter {
         let mut errors = Vec::new();
         let mut next = Some(status_url.to_string());
         while let Some(url) = next.take() {
-            let response = self.get(&url, "application/json").await?;
+            let (response, authorized) = self.get(&url, status_url, "application/json").await?;
             match response.status().as_u16() {
                 202 | 429 => return Ok(Poll::InProgress),
                 200 => {}
-                status @ (401 | 403) if self.credentials.is_some() => {
+                status @ (401 | 403) if authorized => {
                     return Err(fhir::refused_token(status, &self.credentials).await);
+                }
+                // A page on another origin was sent no token (an expired
+                // signed URL): the token is kept, and the poll is tried again.
+                status @ (401 | 403) if self.credentials.is_some() => {
+                    return Err(SendError::Transient(format!(
+                        "HTTP {status} polling {}",
+                        shown(&url)
+                    )));
                 }
                 status @ (500..=599) => {
                     return Err(SendError::Transient(format!(
@@ -450,7 +550,7 @@ impl BulkSubmitter {
             })?;
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    for line in self.lines(file_url).await? {
+                    for line in self.lines(file_url, status_url).await? {
                         if let Some(reference) = line.get("reference").and_then(Value::as_str) {
                             references.insert(reference.to_string());
                         }
@@ -459,7 +559,7 @@ impl BulkSubmitter {
             }
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    for line in self.lines(file_url).await? {
+                    for line in self.lines(file_url, status_url).await? {
                         errors.push(fhir::outcome_text(&line));
                     }
                 }
@@ -475,10 +575,15 @@ impl BulkSubmitter {
         Ok(Poll::Done { references, errors })
     }
 
-    async fn lines(&self, url: &str) -> Result<Vec<Value>, SendError> {
+    async fn lines(&self, url: &str, status_url: &str) -> Result<Vec<Value>, SendError> {
         let text = self
-            .get(url, "application/fhir+ndjson, application/x-ndjson, */*")
+            .get(
+                url,
+                status_url,
+                "application/fhir+ndjson, application/x-ndjson, */*",
+            )
             .await?
+            .0
             .error_for_status()
             .map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
@@ -535,6 +640,44 @@ pub fn token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The token goes by origin: scheme, host and port all count, the path does not.
+    #[test]
+    fn the_token_goes_only_to_the_fhir_server_and_status_origins() {
+        let base = "https://hfs.example:8443/fhir";
+        let status = "https://status.example/bulk/1";
+        assert!(token_goes_to(
+            "https://hfs.example:8443/receipts/1",
+            base,
+            status
+        ));
+        assert!(token_goes_to(
+            "https://status.example:443/r/2",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "http://hfs.example:8443/receipts/1",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "https://hfs.example/receipts/1",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "https://hfs.example:8444/receipts/1",
+            base,
+            status
+        ));
+        assert!(!token_goes_to(
+            "https://store.example/k?X-Amz-Signature=a",
+            base,
+            status
+        ));
+        assert!(!token_goes_to("/receipts/1", base, status));
+    }
 
     /// A server that answers every request with `answer`, then closes.
     async fn cut_off_server(answer: &'static str) -> String {

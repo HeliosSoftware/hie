@@ -26,6 +26,11 @@ default = ["secrets-native"]
 # Connector credentials encrypted in the engine's own store (SQLite or PostgreSQL).
 secrets-native = ["dep:chacha20poly1305", "dep:hkdf", "dep:base64"]
 # secrets-aws: reserved for a backend on AWS Secrets Manager; not built yet.
+# Reads `HIE_TEST_DATABASE_URL`, which puts every store on a PostgreSQL schema.
+# Builds that compile the tests turn it on (the dev-dependency below), for the
+# tests and the binary they start; a release build opens the store its
+# configuration names.
+test-database = []
 
 [dependencies]
 anyhow = "1.0.103"
@@ -74,4 +79,6 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 libc = "0.2"
 
 [dev-dependencies]
+# The package itself, so `cargo test` builds it with `test-database`.
+helios-hie = { path = ".", default-features = false, features = ["test-database"] }
 jsonwebtoken = "9"

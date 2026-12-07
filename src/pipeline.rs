@@ -507,6 +507,9 @@ impl FeedRunner {
         let _ = self.control.set(control.clone());
         loop {
             if control.stopped.load(Ordering::Acquire) {
+                // What listens has ended before the runner does, so the runner
+                // replacing this one can bind its port.
+                self.source().stop().await;
                 self.transformer.close().await;
                 if let Err(e) = self.db.release_lease(&self.feed.id, &self.instance) {
                     tracing::error!(feed = %self.feed.id, "{e:#}");
