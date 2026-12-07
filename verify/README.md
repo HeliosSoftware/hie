@@ -212,12 +212,12 @@ same change. Further failures after the named one fail the run too, unless the
 entry lists them in `also` (the oracles the same bug trips, such as
 `oracle:secret_canary` for an echoed secret). `self-check` validates the file.
 
-| Id | Scenario |
-|---|---|
-| `mllp-listener-handover` | `sources.mllp.listener_handover` |
-| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` |
-| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` |
-| `production-store-selection` | `ingest.store_selection.test_url_ignored` |
+| Id | Scenario | Issue |
+|---|---|---|
+| `mllp-listener-handover` | `sources.mllp.listener_handover` | #70 |
+| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` | #71 |
+| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` | #72 |
+| `production-store-selection` | `ingest.store_selection.test_url_ignored` | #73 |
 
 The bugs this tool found (#50 to #58) are fixed; their scenarios now pass as
 ordinary ones and prove their capabilities.
