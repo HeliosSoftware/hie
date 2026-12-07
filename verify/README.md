@@ -88,8 +88,8 @@ and its artifacts:
 
 ```
 FAIL  lifecycle.lease.clean_stop_releases                        postgres    10722 ms
-      [assertion] lifecycle.lease.released_on_clean_stop: 10 s after a's clean stop, b sees the lease as {"mine":false,"owner":"hv-a",...} (verify/src/scenarios/known_bugs.rs:274)
-      at verify/src/scenarios/known_bugs.rs:274
+      [assertion] lifecycle.lease.released_on_clean_stop: 10 s after a's clean stop, b sees the lease as {"mine":false,"owner":"hv-a",...} (verify/src/scenarios/known_bugs.rs:279)
+      at verify/src/scenarios/known_bugs.rs:279
       repro: cargo verify run --binary /abs/path/hie --keep --scenario lifecycle.lease.clean_stop_releases --profile postgres
       artifacts: target/hie-verify/runs/<run>/lifecycle_lease_clean_stop_releases.postgres.0/artifacts
 ```
@@ -212,22 +212,15 @@ same change. Further failures after the named one fail the run too, unless the
 entry lists them in `also` (the oracles the same bug trips, such as
 `oracle:secret_canary` for an echoed secret). `self-check` validates the file.
 
-| Id | Scenario | Issue |
-|---|---|---|
-| `mllp-listener-handover` | `sources.mllp.listener_handover` | — |
-| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` | — |
-| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` | — |
-| `production-store-selection` | `ingest.store_selection.test_url_ignored` | — |
-| `bulk-submission-id-by-name` | `delivery.bulk.same_name_new_content` | #53 |
-| `clean-stop-lease` | `lifecycle.lease.clean_stop_releases` | #52 |
-| `token-error-body-echo-start` | `auth.hfs_identity.echoed_secret_at_start` | #50 |
-| `token-error-body-echo-running` | `auth.hfs_identity.echoed_secret` | #50 |
-| `invalid-query-echo` | `events.walk.unknown_kind_not_echoed` | #51 |
-| `empty-aws-routing-value` | `sources.s3.empty_routing_value_refused` | #54 |
-| `sqs-failed-pass-receipts` | `sources.sqs.failed_receipts_not_reused` | #55 |
-| `fhir-source-401-refresh` | `sources.fhir_server.refresh_on_401` | #58 |
-| `fhir-source-error-body-echo` | `sources.fhir_server.echoed_secrets_withheld` | #56 |
-| `mllp-test-own-port` | `sources.mllp.test_own_running_source` | #57 |
+| Id | Scenario |
+|---|---|
+| `mllp-listener-handover` | `sources.mllp.listener_handover` |
+| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` |
+| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` |
+| `production-store-selection` | `ingest.store_selection.test_url_ignored` |
+
+The bugs this tool found (#50 to #58) are fixed; their scenarios now pass as
+ordinary ones and prove their capabilities.
 
 ## Mutations
 

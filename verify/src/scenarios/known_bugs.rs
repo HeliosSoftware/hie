@@ -1,5 +1,6 @@
-//! Scenario group: known_bugs. One scenario per confirmed engine bug, each
-//! listed in `verify/expected_failures.toml` as a strict expected failure.
+//! Scenario group: known_bugs. One scenario per confirmed engine bug. Those
+//! still open are listed in `verify/expected_failures.toml` as strict expected
+//! failures; the others pin their fix.
 //! Each owning group keeps its scenarios in its own register function below.
 
 #[allow(unused_imports)]
@@ -142,9 +143,8 @@ fn delivery(r: &mut Registry) {
             }),
     );
 
-    // bulk-submission-id-by-name: the source_objects submissionId is derived
-    // from the file names, not their content (src/pipeline.rs:1146), so a new
-    // drop under an earlier name reuses a completed submission's id.
+    // A new drop under an earlier file name gets a submission id of its own.
+    // Pins the fix for #53.
     r.add(
         scn!("delivery.bulk.same_name_new_content")
             .caps(&["delivery.bulk.source_objects"])
@@ -198,7 +198,7 @@ fn delivery(r: &mut Registry) {
 fn runtime(r: &mut Registry) {
     // production-store-selection: a released binary configured with a SQLite
     // file opens a PostgreSQL schema instead whenever HIE_TEST_DATABASE_URL is
-    // set (src/db.rs:1484-1505). The only scenario that sets that variable; it
+    // set (src/db.rs:1486-1507). The only scenario that sets that variable; it
     // points at this run's own throwaway database, dropped with it.
     r.add(
         scn!("ingest.store_selection.test_url_ignored")
@@ -257,9 +257,7 @@ fn runtime(r: &mut Registry) {
             }),
     );
 
-    // clean-stop-lease: a clean stop returns from main without the runners
-    // seeing themselves stopped (src/main.rs:147-151), and only a stopping
-    // runner releases its lease (src/pipeline.rs:507-512).
+    // A clean stop releases the lease at once. Pins the fix for #52.
     r.add(
         scn!("lifecycle.lease.clean_stop_releases")
             .caps(&["lifecycle.lease"])
@@ -321,9 +319,8 @@ async fn holder(
 
 // ==== group: alerts-events ====
 fn events(r: &mut Registry) {
-    // invalid-query-echo: an unknown kind is refused with a sentence that
-    // repeats it (src/api.rs:1484-1490), where docs/api.md says the sentence
-    // never repeats what was sent.
+    // An unknown kind is refused without repeating it, as docs/api.md says.
+    // Pins the fix for #51.
     r.add(
         scn!("events.walk.unknown_kind_not_echoed")
             .caps(&["events.walk"])

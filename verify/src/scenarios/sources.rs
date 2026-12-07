@@ -77,14 +77,19 @@ pub(crate) fn on_demand(mut def: Value) -> Value {
     def
 }
 
-/// Lets the pass a source runs when it starts finish, so what a scenario adds
-/// next is taken by its own checks only. A check asked for before the start
-/// pass reads its checks is answered by that pass, and the engine still owes
-/// the pass it was asked for, which then runs at once: a second answered
-/// check comes after that pass too.
+/// Waits until a source has no pass running or owed, so what a scenario adds
+/// next is taken by its own checks only. A check asked for while a pass runs,
+/// before that pass reads its checks, is answered by it, and the engine still
+/// owes the pass it was asked for, which runs at once. So each answered check
+/// is followed by a pause longer than the pass that answered it; a check asked
+/// for after that pause finds the engine waiting and leaves nothing owed.
 pub(crate) async fn idle(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
-    check(cx, hie, source).await?;
-    check(cx, hie, source).await.map(|_| ())
+    for _ in 0..2 {
+        let asked = std::time::Instant::now();
+        check(cx, hie, source).await?;
+        tokio::time::sleep(asked.elapsed() * 2 + Duration::from_millis(100)).await;
+    }
+    Ok(())
 }
 
 /// Asks for a check and waits until it is answered; returns the check.
@@ -1949,48 +1954,32 @@ fn s3(r: &mut Registry) {
             }),
     );
 
-    // Asserts docs/sources.md ("an empty one is refused, since it cannot be
-    // unset"). Fails on a38c4a1, which reads an empty value as unset: the
-    // expected failure `empty-aws-routing-value` (issue #54).
+    // Asserts docs/sources.md ("A variable set to an empty or blank value
+    // counts as unset"), which settled issue #54.
     r.add(
-        scn!("sources.s3.empty_routing_value_refused")
+        scn!("sources.s3.empty_routing_value_unset")
             .caps(&["sources.s3.routing_env"])
-            .about("an empty AWS_REGION or AWS_DEFAULT_REGION, for a source that sets no region, is refused by the connection test and by a create, and the bucket is never reached")
+            .about("an empty or blank AWS_REGION or AWS_DEFAULT_REGION counts as unset: the region comes from the next variable, else us-east-1")
             .run(|cx| async move {
                 let s3 = cx
                     .fake_s3("s3", "drops", Access::Signed(keyring(&[(AK, ROUTING_SECRET)])))
                     .await?;
                 let mut got = Vec::new();
-                for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
-                    let case = var.to_lowercase().replace('_', "-");
-                    let hie = cx.hie(&format!("env-{case}")).env(var, "").start().await?;
-                    // One store per scenario on PostgreSQL: a name per instance.
-                    let key = format!("key-{case}");
-                    store_credential(&hie, &key, AK, ROUTING_SECRET).await?;
-                    let before = s3.server.journal.len();
-                    let test = hie
-                        .post(
-                            "/api/sources/test",
-                            json!({"source": {"type": "s3", "bucket": s3.bucket, "credential": key,
-                                              "endpoint": s3.engine_endpoint()}}),
-                        )
-                        .await?;
-                    let reachable = test.json().ok().and_then(|v| v["reachable"].as_bool());
-                    let test_refused = test.status == 400 || reachable == Some(false);
-                    let reached = s3.server.journal.len() - before;
-                    let created = hie
-                        .post("/api/sources", s3_source(&format!("empty-{case}"), &s3, json!({"credential": key})))
-                        .await?
-                        .status;
-                    hie.stop().await?;
-                    got.push((var.to_string(), test_refused, reached, created));
+                for (case, env) in [
+                    ("empty-region", [("AWS_REGION", ""), ("AWS_DEFAULT_REGION", "ap-south-1")]),
+                    ("blank-region", [("AWS_REGION", "  "), ("AWS_DEFAULT_REGION", "ap-south-1")]),
+                    ("empty-both", [("AWS_REGION", ""), ("AWS_DEFAULT_REGION", "")]),
+                ] {
+                    let region = routed(&cx, &s3, case, &env, json!({})).await?.map(|(r, _)| r);
+                    got.push((case.to_string(), region));
                 }
                 cx.check_eq(
-                    "sources.s3.empty_routing_value_refused",
+                    "sources.s3.empty_routing_value_unset",
                     got,
                     vec![
-                        ("AWS_REGION".to_string(), true, 0, 400),
-                        ("AWS_DEFAULT_REGION".to_string(), true, 0, 400),
+                        ("empty-region".to_string(), Some("ap-south-1".to_string())),
+                        ("blank-region".to_string(), Some("ap-south-1".to_string())),
+                        ("empty-both".to_string(), Some("us-east-1".to_string())),
                     ],
                 )?;
                 Ok(())
@@ -2344,12 +2333,9 @@ fn deleted_after_store(q: &FakeSqs, ids: &[(&str, &str)]) -> (Vec<String>, bool)
     (seen, ok)
 }
 
-/// For an on-demand source just created: waits until no pass is left to run.
-/// A check asked before the pass at start reads its checks is answered by
-/// that pass and still leaves a poke behind, which runs one more pass; a
-/// second check is answered by that pass or a later one, and leaves none.
+/// For an on-demand source just created: waits until no pass is left to run
+/// (see `idle`).
 pub(crate) async fn quiet(cx: &Ctx, hie: &Hie, source: &str) -> Result<()> {
-    idle(cx, hie, source).await?;
     idle(cx, hie, source).await
 }
 
@@ -2458,7 +2444,7 @@ fn sqs_notifications(r: &mut Registry) {
     r.add(
         scn!("sources.sqs.failed_pass_keeps_messages")
             .caps(&["sources.sqs"])
-            .about("a pass that fails deletes no announcement, and what it could not fetch is still taken later")
+            .about("a pass the bucket refuses one object (403) takes the others, deletes only their announcements and fails; the refused object is still taken later")
             .run(|cx| async move {
                 let secret = cx.canary("s3-secret");
                 let ring = keyring(&[(AK, &secret)]);
@@ -2506,10 +2492,12 @@ fn sqs_notifications(r: &mut Registry) {
                         Some("reading an object from the source failed; the engine log has the details"),
                     ),
                 )?;
+                // The refused object holds back no other: a.csv is taken and its
+                // announcement deleted once it is a load; b.csv's stays.
                 cx.check_eq(
-                    "sources.sqs.failed_pass_deletes_nothing",
-                    (q.deleted(), q.remaining()),
-                    (Vec::<String>::new(), vec![a_id, b_id]),
+                    "sources.sqs.failed_pass_keeps_unfetched",
+                    (q.remaining(), deleted_after_store(&q, &[(&a_id, "a.csv")])),
+                    (vec![b_id], (vec![a_id.clone()], true)),
                 )?;
                 s3.faults.clear();
                 // The bucket is listed again every relist_seconds: what the failed
@@ -2601,12 +2589,9 @@ fn sqs_notifications(r: &mut Registry) {
             }),
     );
 
-    // Asserts docs/sources.md ("their messages are deleted once the objects
-    // are in the store, so a pass that fails leaves them to be delivered
-    // again"). Fails on a38c4a1: the receipts a failed pass took stay in the
-    // source and the next successful pass deletes them with its own
-    // (src/source.rs ObjectSource::announced / settle_notifications): the
-    // expected failure `sqs-failed-pass-receipts` (issue #55).
+    // Asserts docs/sources.md ("the pass that received a message deletes it
+    // once every object it announced is in the store"): a later pass that
+    // succeeds leaves a failed pass's messages alone. Pins the fix for #55.
     r.add(
         scn!("sources.sqs.failed_receipts_not_reused")
             .caps(&["sources.sqs.redelivery"])
@@ -3127,11 +3112,9 @@ fn fhir_server(r: &mut Registry) {
             }),
     );
 
-    // Asserts the SPEC's "client-credentials + 401 refresh": a token the server
-    // refuses with 401 is dropped and a new one fetched, once. Fails on
-    // a38c4a1: FhirServerSource::get (src/source.rs) keeps the cached token
-    // until it expires and never calls TokenSource::invalidate: the expected
-    // failure `fhir-source-401-refresh` (issue #58).
+    // Asserts docs/sources.md: a client-credentials token the server refuses
+    // with 401 is dropped, and the request goes once more with a new one in
+    // the same pass. Pins the fix for #58.
     r.add(
         scn!("sources.fhir_server.refresh_on_401")
             .caps(&["sources.fhir_server.auth"])
@@ -3241,13 +3224,9 @@ fn fhir_server(r: &mut Registry) {
             }),
     );
 
-    // Asserts that what a server echoes stays out of the engine log and of the
-    // connection test's answer. Fails on a38c4a1: FhirServerSource::get
-    // (src/source.rs) puts up to 300 characters of the error body in the
-    // error, which the pass logs and the test returns in `newest_at`
-    // (src/manager.rs test); TokenSource::fetch (src/credentials.rs) does the
-    // same with 200 characters of the token endpoint's body: the expected
-    // failure `fhir-source-error-body-echo` (issue #56).
+    // Asserts docs/sources.md: what a server or its token endpoint echoes in
+    // an error body stays out of the engine log and of the connection test's
+    // answer. Pins the fix for #56.
     r.add(
         scn!("sources.fhir_server.echoed_secrets_withheld")
             .caps(&["sources.fhir_server.error_bodies"])
@@ -4234,12 +4213,9 @@ fn mllp_sources(r: &mut Registry) {
     );
 
     // Asserts docs/sources.md ("The connection test checks the port can be
-    // taken (when the source is not already listening) and counts what waits
-    // in the spool") with docs/api.md ("`{"source": {...}}` or a full
-    // definition"). Fails on a38c4a1: Manager::test (src/manager.rs) builds a
-    // new source under the id `test`, whose listener has not started, so
-    // Source::probe (src/source.rs) tries to bind the port the running source
-    // holds: the expected failure `mllp-test-own-port` (issue #57).
+    // taken and counts what waits in the spool") with docs/api.md
+    // ("`{"source": {...}}` or a full definition"): testing a running MLLP
+    // source does not try its own port again. Pins the fix for #57.
     r.add(
         scn!("sources.mllp.test_own_running_source")
             .caps(&["sources.mllp.test_running"])

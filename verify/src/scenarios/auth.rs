@@ -967,9 +967,8 @@ pub fn register(r: &mut Registry) {
             }),
     );
 
-    // The two scenarios below assert the documented redaction and fail on the
-    // engine today: expected failures token-error-body-echo-start and
-    // token-error-body-echo-running (verify/expected_failures.toml).
+    // The two scenarios below assert the documented redaction of a token
+    // endpoint's refusal. They pin the fix for #50.
     r.add(
         scn!("auth.hfs_identity.echoed_secret_at_start")
             .caps(&["auth.hfs_identity.startup"])

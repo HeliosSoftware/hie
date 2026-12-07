@@ -762,11 +762,9 @@ fn multi(r: &mut Registry) {
                 )?;
                 let stop = a.stop().await?;
                 cx.check("lifecycle.lease.holder_stopped", stop.clean, format!("{stop:?}"))?;
-                // The documented clean-stop release (docs/running.md, "A clean
-                // stop releases the lease at once") does not happen: the engine
-                // returns from main and drops its runners, and only a runner
-                // that sees itself stopped releases (src/pipeline.rs:507-512).
-                // Recorded here, and the takeover proven once the lease lapses.
+                // A clean stop releases the lease at once (docs/running.md);
+                // lifecycle.lease.clean_stop_releases proves that. Here the
+                // takeover is proven past the lapse time, which holds either way.
                 let after = b.get_json("/api/sources/ls").await?;
                 cx.note(format!("lease seen by b right after a's clean stop: {}", after["lease"]));
                 cx.clock(&b).advance(Duration::from_secs(45))?;

@@ -199,7 +199,7 @@ pub(super) fn register(r: &mut Registry) {
                     ),
                 )?;
                 if after_file.status == 200 {
-                    cx.note("the settled, archived folder file is still served under its submission token (src/db.rs:1857-1862, src/api.rs:172-187)");
+                    cx.note("the settled, archived folder file is still served under its submission token (src/db.rs:1859-1864, src/api.rs:172-187)");
                 }
 
                 let events = source_events(&hie, "obj").await?;

@@ -22,7 +22,7 @@ use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -48,6 +48,11 @@ pub struct Req {
     #[serde(serialize_with = "ser_body")]
     pub body: Bytes,
     pub at: String,
+    /// When it arrived on the monotonic clock. Intervals between requests
+    /// are measured on it: a wall clock that is stepped (a VM's time sync)
+    /// would stretch or shrink them.
+    #[serde(skip)]
+    pub received: Instant,
     #[serde(skip)]
     pub fd: i32,
 }
@@ -57,6 +62,15 @@ fn ser_body<S: serde::Serializer>(b: &Bytes, s: S) -> Result<S::Ok, S::Error> {
 }
 
 impl Req {
+    /// Milliseconds from `earlier`'s arrival to this one's, on the monotonic clock.
+    pub fn ms_after(&self, earlier: &Req) -> i64 {
+        let ms = |d: Duration| d.as_millis() as i64;
+        match self.received.checked_duration_since(earlier.received) {
+            Some(d) => ms(d),
+            None => -ms(earlier.received - self.received),
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .get(&name.to_ascii_lowercase())
@@ -532,6 +546,7 @@ async fn serve_one(
         headers,
         body,
         at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        received: Instant::now(),
         fd,
     };
     journal.push(r.clone());

@@ -1653,8 +1653,7 @@ fn webhook(r: &mut Registry) {
                     fired.iter().all(|r| signature_ok(r, &secret)),
                     "an attempt's signature does not verify",
                 )?;
-                let ms = |r: &crate::fakes::Req| DateTime::parse_from_rfc3339(&r.at).map(|t| t.timestamp_millis()).unwrap_or(0);
-                let gaps: Vec<i64> = fired.windows(2).map(|p| ms(&p[1]) - ms(&p[0])).collect();
+                let gaps: Vec<i64> = fired.windows(2).map(|p| p[1].ms_after(&p[0])).collect();
                 cx.check(
                     "alerts.webhook.backoff_doubles",
                     gaps.len() == 4 && gaps.iter().zip([200, 400, 800, 1600]).all(|(g, b)| *g >= b - 20),
@@ -1764,11 +1763,11 @@ fn webhook(r: &mut Registry) {
                     &json!({"attempts": 2, "last_error": "timeout", "last_status": 204}),
                 )?;
                 let atts = w.attempts_for("fired");
-                let ms = |r: &crate::fakes::Req| DateTime::parse_from_rfc3339(&r.at).map(|t| t.timestamp_millis()).unwrap_or(0);
+                let gap = if atts.len() == 2 { atts[1].ms_after(&atts[0]) } else { 0 };
                 cx.check(
                     "alerts.webhook.timeout_bound",
-                    atts.len() == 2 && atts[0].body == atts[1].body && ms(&atts[1]) - ms(&atts[0]) >= 9_500,
-                    format!("{} attempts", atts.len()),
+                    atts.len() == 2 && atts[0].body == atts[1].body && gap >= 9_500,
+                    format!("{} attempts, {gap} ms apart", atts.len()),
                 )?;
                 Ok(())
             }),

@@ -162,9 +162,9 @@ assertions = ["sources.s3.read_only_taken", "sources.s3.read_only_known_skipped"
 
 [[capability]]
 id = "sources.s3.routing_env"
-summary = "Region and endpoint from AWS_REGION, AWS_DEFAULT_REGION, AWS_ENDPOINT_URL, AWS_ENDPOINT and AWS_VIRTUAL_HOSTED_STYLE_REQUEST; a source's own values win"
+summary = "Region and endpoint from AWS_REGION, AWS_DEFAULT_REGION, AWS_ENDPOINT_URL, AWS_ENDPOINT and AWS_VIRTUAL_HOSTED_STYLE_REQUEST, an empty or blank one counting as unset; a source's own values win"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.s3.default_region", "sources.s3.aws_region_first", "sources.s3.default_region_fallback", "sources.s3.source_region_wins", "sources.s3.source_endpoint_path_style", "sources.s3.endpoint_url_wins", "sources.s3.endpoint_fallback", "sources.s3.env_http_endpoint_refused"]
+assertions = ["sources.s3.default_region", "sources.s3.aws_region_first", "sources.s3.default_region_fallback", "sources.s3.source_region_wins", "sources.s3.source_endpoint_path_style", "sources.s3.endpoint_url_wins", "sources.s3.endpoint_fallback", "sources.s3.env_http_endpoint_refused", "sources.s3.empty_routing_value_unset"]
 covers = ["env:AWS_REGION", "env:AWS_DEFAULT_REGION", "env:AWS_ENDPOINT_URL", "env:AWS_ENDPOINT", "env:AWS_VIRTUAL_HOSTED_STYLE_REQUEST"]
 
 [[capability]]
@@ -188,16 +188,16 @@ assertions = ["sources.s3.no_secrets_test_unavailable"]
 
 [[capability]]
 id = "sources.sqs"
-summary = "SQS notifications: only announced objects are taken, noise is deleted at once and announcements once their objects are stored; a failed pass deletes nothing; relist_seconds still lists the bucket"
+summary = "SQS notifications: only announced objects are taken, noise is deleted at once and announcements once their objects are stored; a pass refused one object takes the others and keeps only that object's announcement; relist_seconds still lists the bucket"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.sqs.listed_at_start", "sources.sqs.announced_taken", "sources.sqs.queue_drained", "sources.sqs.deleted_after_store", "sources.sqs.no_listing_between", "sources.sqs.empty_segment_skipped", "sources.sqs.foreign_untouched", "sources.sqs.queue_signed", "sources.sqs.empty_at_start", "sources.sqs.failed_pass", "sources.sqs.failed_pass_deletes_nothing", "sources.sqs.failed_object_taken_later", "sources.sqs.lost_event_relisted"]
+assertions = ["sources.sqs.listed_at_start", "sources.sqs.announced_taken", "sources.sqs.queue_drained", "sources.sqs.deleted_after_store", "sources.sqs.no_listing_between", "sources.sqs.empty_segment_skipped", "sources.sqs.foreign_untouched", "sources.sqs.queue_signed", "sources.sqs.empty_at_start", "sources.sqs.failed_pass", "sources.sqs.failed_pass_keeps_unfetched", "sources.sqs.failed_object_taken_later", "sources.sqs.lost_event_relisted"]
 supersedes = ["tests/sqs_source.rs"]
 
 [[capability]]
 id = "sources.sqs.redelivery"
 summary = "SQS notifications after a failed pass: the announcement of an object that could not be fetched comes back after its visibility timeout, the object is taken from it without a listing, and the message is deleted only once the object is stored"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_taken", "sources.sqs.redelivered_deleted_after_store"]
+assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_taken", "sources.sqs.redelivered_deleted_after_store", "sources.sqs.failed_pass_message_kept"]
 
 [[capability]]
 id = "sources.fhir_server.pull"
@@ -211,7 +211,7 @@ supersedes = ["tests/fhir_server_source.rs"]
 id = "sources.fhir_server.auth"
 summary = "FHIR-server auth: a bearer token from token_env, or client_credentials with a cached token; a refused token fails the pass"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.fhir_server.bearer_pulled", "sources.fhir_server.bearer_sent", "sources.fhir_server.bearer_env_named_only", "sources.fhir_server.refused_token_fails", "sources.fhir_server.refused_token_logged", "sources.fhir_server.token_request", "sources.fhir_server.token_cached", "sources.fhir_server.token_sent"]
+assertions = ["sources.fhir_server.bearer_pulled", "sources.fhir_server.bearer_sent", "sources.fhir_server.bearer_env_named_only", "sources.fhir_server.refused_token_fails", "sources.fhir_server.refused_token_logged", "sources.fhir_server.token_request", "sources.fhir_server.token_cached", "sources.fhir_server.token_sent", "sources.fhir_server.refreshed_on_401"]
 covers = ["fhir_auth:bearer", "fhir_auth:client_credentials"]
 
 [[capability]]
@@ -224,7 +224,7 @@ assertions = ["sources.test.fhir_server_counts", "sources.test.fhir_server_reque
 id = "sources.fhir_server.error_bodies"
 summary = "FHIR-server error bodies that echo the bearer token or the client secret: the failed pass reports a fixed sentence and no API answer carries what was echoed"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.fhir_server.error_pass_fixed_reason", "sources.fhir_server.echo_not_in_api"]
+assertions = ["sources.fhir_server.error_pass_fixed_reason", "sources.fhir_server.echo_not_in_api", "sources.fhir_server.echo_not_in_log_or_test"]
 
 [[capability]]
 id = "sources.database"
@@ -252,7 +252,7 @@ supersedes = ["tests/hl7v2.rs"]
 id = "sources.mllp.test_running"
 summary = "Testing an MLLP definition on the port a running source holds reports the port cannot be taken and leaves the running listener answering"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.mllp.listening", "sources.test.mllp_held_port_refused", "sources.test.mllp_held_listener_kept"]
+assertions = ["sources.mllp.listening", "sources.test.mllp_held_port_refused", "sources.test.mllp_held_listener_kept", "sources.test.mllp_own_port_not_retried"]
 
 [[capability]]
 id = "sources.manifest"
@@ -336,7 +336,7 @@ supersedes = ["tests/overlap.rs"]
 id = "delivery.bulk.source_objects"
 summary = "$bulk-submit of source objects: kick-off parameters, the engine's manifest, preflight, settlement from receipts, archive after them"
 profiles = ["sqlite", "postgres"]
-assertions = ["delivery.bulk.kickoff.parameters", "delivery.bulk.manifest.shape", "delivery.bulk.manifest.file_bytes", "delivery.bulk.file_kept_until_receipts", "delivery.bulk.preflight", "delivery.bulk.settled_counts", "delivery.bulk.receipt_response", "delivery.bulk.archived_after_receipts", "delivery.bulk.events", "delivery.bulk.events_hide_token"]
+assertions = ["delivery.bulk.kickoff.parameters", "delivery.bulk.manifest.shape", "delivery.bulk.manifest.file_bytes", "delivery.bulk.file_kept_until_receipts", "delivery.bulk.preflight", "delivery.bulk.settled_counts", "delivery.bulk.receipt_response", "delivery.bulk.archived_after_receipts", "delivery.bulk.events", "delivery.bulk.events_hide_token", "delivery.bulk.same_name.both_loads_sent"]
 covers = ["delivery_method:bulk_submit", "bulk_from:source_objects", "event:submission.opened", "event:submission.settled"]
 
 [[capability]]
@@ -829,6 +829,7 @@ assertions = [
     "events.walk.empty_filter_moves",
     "events.walk.resumes_after_cursor",
     "events.walk.refused",
+  "events.walk.refusal_not_echoed",
 ]
 covers = ["route:GET /api/events"]
 supersedes = ["tests/events.rs"]
@@ -1279,7 +1280,7 @@ supersedes = ["tests/hfs_credentials.rs"]
 id = "auth.hfs_identity.startup"
 summary = "the engine fetches a token at start and refuses to start when it is refused or unreachable; without the settings it calls HFS anonymously and says so"
 profiles = ["sqlite", "postgres"]
-assertions = ["auth.hfs_identity.wrong_secret_refused", "auth.hfs_identity.unreachable_refused", "auth.hfs_identity.anonymous_warned", "auth.hfs_identity.anonymous_no_authorization"]
+assertions = ["auth.hfs_identity.wrong_secret_refused", "auth.hfs_identity.unreachable_refused", "auth.hfs_identity.anonymous_warned", "auth.hfs_identity.anonymous_no_authorization", "auth.hfs_identity.echo_not_in_refusal"]
 covers = ["env:HIE_FHIR_TOKEN_URL", "env:HIE_FHIR_CLIENT_ID", "env:HIE_FHIR_CLIENT_SECRET"]
 supersedes = ["tests/hfs_credentials.rs"]
 
@@ -1311,7 +1312,7 @@ supersedes = ["tests/hfs_credentials.rs"]
 id = "auth.hfs_identity.outage"
 summary = "a token endpoint outage holds the data, retries and alerts; when it is back the data goes out with issued tokens and the alert clears"
 profiles = ["sqlite", "postgres"]
-assertions = ["auth.hfs_identity.outage_alert", "auth.hfs_identity.outage_retried", "auth.hfs_identity.nothing_without_token", "auth.hfs_identity.data_waits", "auth.hfs_identity.delivered_after_outage", "auth.hfs_identity.outage_cleared", "auth.hfs_identity.batches_carry_issued_tokens"]
+assertions = ["auth.hfs_identity.outage_alert", "auth.hfs_identity.outage_retried", "auth.hfs_identity.nothing_without_token", "auth.hfs_identity.data_waits", "auth.hfs_identity.delivered_after_outage", "auth.hfs_identity.outage_cleared", "auth.hfs_identity.batches_carry_issued_tokens", "auth.hfs_identity.echo_not_logged"]
 covers = []
 
 [[capability]]
@@ -1676,7 +1677,7 @@ assertions = ["lifecycle.recreate.deleted", "lifecycle.recreate.created", "lifec
 id = "lifecycle.lease"
 summary = "Two instances on one store: one holds a source, the other stands by; a check sent to the standby is answered by the holder; the standby takes over after the holder stops"
 profiles = ["postgres"]
-assertions = ["lifecycle.lease.standby", "lifecycle.lease.standby_check_answered", "lifecycle.lease.loaded_once", "lifecycle.lease.standby_never_takes", "lifecycle.lease.holder_stopped", "lifecycle.lease.taken_after_stop", "lifecycle.lease.new_holder_loads"]
+assertions = ["lifecycle.lease.standby", "lifecycle.lease.standby_check_answered", "lifecycle.lease.loaded_once", "lifecycle.lease.standby_never_takes", "lifecycle.lease.holder_stopped", "lifecycle.lease.taken_after_stop", "lifecycle.lease.new_holder_loads", "lifecycle.lease.released_on_clean_stop"]
 
 [[capability]]
 id = "lifecycle.takeover"

@@ -15,7 +15,7 @@ assertion = "sources.mllp.port_closed_after_delete"
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "Deleting or replacing an MLLP source leaves its listener running: the port stays open and keeps acknowledging for a source that is gone."
-engine_refs = ["src/source.rs:141-159", "src/hl7.rs:179-196"]
+engine_refs = ["src/source.rs:145-163", "src/hl7.rs:179-196"]
 
 [[expected_failure]]
 id = "fhir-equal-timestamp-cut"
@@ -24,55 +24,7 @@ assertion = "sources.fhir_server.tied_all_arrive"
 profiles = ["sqlite", "postgres"]
 review_date = "2027-03-01"
 summary = "When resources share one lastUpdated across a max_pages cut, the cursor moves to that instant and the next search asks gt it, so the resources past the cut never arrive."
-engine_refs = ["src/source.rs:1154-1233"]
-
-[[expected_failure]]
-id = "empty-aws-routing-value"
-scenario = "sources.s3.empty_routing_value_refused"
-assertion = "sources.s3.empty_routing_value_refused"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "An empty AWS_REGION or AWS_DEFAULT_REGION counts as unset, so the S3 source is created and listed instead of refused as the source documentation says"
-engine_refs = ["src/source.rs:244-262", "src/source.rs:395-410"]
-
-[[expected_failure]]
-id = "sqs-failed-pass-receipts"
-scenario = "sources.sqs.failed_receipts_not_reused"
-assertion = "sources.sqs.failed_pass_message_kept"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "The receipts of a failed pass are kept and deleted by the next pass that succeeds, so a message whose object was never stored is acknowledged and the object waits for the next full relist instead of being delivered again"
-engine_refs = ["src/source.rs:694-735", "src/pipeline.rs:610-615"]
-
-[[expected_failure]]
-id = "fhir-source-401-refresh"
-scenario = "sources.fhir_server.refresh_on_401"
-assertion = "sources.fhir_server.refreshed_on_401"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "A FHIR-server source answered 401 keeps its cached token: the pull fails until the token expires instead of fetching a new one once, as HFS delivery does"
-engine_refs = ["src/source.rs:1124-1152", "src/credentials.rs:137"]
-
-[[expected_failure]]
-id = "fhir-source-error-body-echo"
-scenario = "sources.fhir_server.echoed_secrets_withheld"
-assertion = "sources.fhir_server.echo_not_in_log_or_test"
-also = ["oracle:secret_canary"]
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "Error bodies of a FHIR server and of its token endpoint are copied into errors unredacted, so a server that repeats the bearer token or client secret puts it in the engine log and the source test answer"
-engine_refs = ["src/source.rs:1141-1147", "src/credentials.rs:166-171", "src/manager.rs:1062-1069"]
-
-[[expected_failure]]
-id = "mllp-test-own-port"
-scenario = "sources.mllp.test_own_running_source"
-assertion = "sources.test.mllp_own_port_not_retried"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "Testing the definition of a running MLLP source builds a fresh source that tries to bind the port the source already holds, and reports it unreachable instead of checking the port only when the source is not listening"
-engine_refs = ["src/manager.rs:1015-1060", "src/source.rs:965-971"]
-
-# ==== end group: sources ====
+engine_refs = ["src/source.rs:1368-1447"]
 
 # ==== group: delivery ====
 
@@ -86,17 +38,6 @@ review_date = "2027-03-01"
 summary = "Outbound $bulk-submit reads every receipt file with the engine's HFS bearer, whatever its origin; the manifest path sends it only to the FHIR base and the status URL's origin"
 engine_refs = ["src/bulk.rs:354-363", "src/manifest.rs:769-776"]
 
-[[expected_failure]]
-id = "bulk-submission-id-by-name"
-scenario = "delivery.bulk.same_name_new_content"
-assertion = "delivery.bulk.same_name.both_loads_sent"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "The source_objects submissionId is derived from the source and its file names, not their content, so a later drop under an earlier name reuses a completed submission's id: HFS refuses that kick-off and the new drop's records are rejected"
-engine_refs = ["src/pipeline.rs:1146", "src/bulk.rs:501"]
-
-# ==== end group: delivery ====
-
 # ==== group: runtime ====
 
 [[expected_failure]]
@@ -107,53 +48,10 @@ also = ["oracle:input_accounting"]
 profiles = ["postgres"]
 review_date = "2027-03-01"
 summary = "Db::open prefers HIE_TEST_DATABASE_URL over the configured SQLite file, so a released binary run with that variable set writes a PostgreSQL schema named after the path and leaves data/hie.db empty"
-engine_refs = ["src/db.rs:1484-1505"]
-
-[[expected_failure]]
-id = "clean-stop-lease"
-scenario = "lifecycle.lease.clean_stop_releases"
-assertion = "lifecycle.lease.released_on_clean_stop"
-profiles = ["postgres"]
-review_date = "2027-03-01"
-summary = "A clean stop returns from main without the source runners seeing themselves stopped, so no lease is released and a standby waits for it to lapse; the documentation says a clean stop releases it at once"
-engine_refs = ["src/main.rs:147-151", "src/pipeline.rs:507-512"]
-
-# ==== end group: runtime ====
+engine_refs = ["src/db.rs:1486-1507"]
 
 # ==== group: auth-secrets ====
 
-[[expected_failure]]
-id = "token-error-body-echo-start"
-scenario = "auth.hfs_identity.echoed_secret_at_start"
-assertion = "auth.hfs_identity.echo_not_in_refusal"
-also = ["oracle:secret_canary"]
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "The token endpoint's error body is copied unredacted into the error, so a provider that repeats the client secret puts it in the refused start's log"
-engine_refs = ["src/credentials.rs:166-172"]
-
-[[expected_failure]]
-id = "token-error-body-echo-running"
-scenario = "auth.hfs_identity.echoed_secret"
-assertion = "auth.hfs_identity.echo_not_logged"
-also = ["oracle:secret_canary"]
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "While the engine runs, a token endpoint error body that repeats the client secret is carried unredacted into the log, alerts, events, records, source state and the store"
-engine_refs = ["src/credentials.rs:166-172"]
-
-# ==== end group: auth-secrets ====
-
 # ==== group: alerts-events ====
-
-[[expected_failure]]
-id = "invalid-query-echo"
-scenario = "events.walk.unknown_kind_not_echoed"
-assertion = "events.walk.refusal_not_echoed"
-also = ["oracle:error_hygiene"]
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "GET /api/events refuses an unknown kind with a sentence that repeats the value sent, where the API documentation says the sentence never repeats it"
-engine_refs = ["src/api.rs:1484-1490"]
 
 # ==== end group: alerts-events ====
