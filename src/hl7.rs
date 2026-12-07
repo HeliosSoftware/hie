@@ -177,24 +177,56 @@ pub fn frame(message: &str) -> Vec<u8> {
 /// file, acknowledging only once the file is on disk. A message that is not HL7
 /// is answered `AR` and not kept.
 pub async fn serve(feed_id: String, listener: TcpListener, spool: PathBuf) {
+    serve_until(feed_id, listener, spool, std::future::pending()).await;
+}
+
+/// Serves as `serve` does until `stop` completes; then the port is closed and
+/// every connection it accepted is ended before this returns, so a message
+/// that arrives later is not acknowledged.
+pub(crate) async fn serve_until(
+    feed_id: String,
+    listener: TcpListener,
+    spool: PathBuf,
+    stop: impl std::future::Future<Output = ()>,
+) {
     let seq = std::sync::Arc::new(AtomicU64::new(0));
+    let mut connections = tokio::task::JoinSet::new();
+    tokio::pin!(stop);
     loop {
-        let (socket, peer) = match listener.accept().await {
+        let accepted = tokio::select! {
+            // Nothing is accepted once told to stop.
+            biased;
+            () = &mut stop => break,
+            Some(ended) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(e) = ended
+                    && e.is_panic()
+                {
+                    tracing::error!(feed = %feed_id, "an MLLP connection panicked: {e}");
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (socket, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 tracing::error!(feed = %feed_id, "MLLP accept failed: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
+                tokio::select! {
+                    () = &mut stop => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => continue,
+                }
             }
         };
         tracing::info!(feed = %feed_id, %peer, "MLLP connection");
         let (feed_id, spool, seq) = (feed_id.clone(), spool.clone(), seq.clone());
-        tokio::spawn(async move {
+        connections.spawn(async move {
             if let Err(e) = connection(&feed_id, socket, &spool, &seq).await {
                 tracing::warn!(feed = %feed_id, %peer, "MLLP connection ended: {e:#}");
             }
         });
     }
+    drop(listener);
+    connections.shutdown().await;
 }
 
 async fn connection(
