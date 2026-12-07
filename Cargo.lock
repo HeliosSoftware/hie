@@ -1078,6 +1078,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "helios-auth",
+ "helios-hie",
  "hex",
  "hkdf",
  "hmac",

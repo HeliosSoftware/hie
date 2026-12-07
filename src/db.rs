@@ -4850,8 +4850,13 @@ impl Drop for Db {
 }
 
 /// `HIE_TEST_DATABASE_URL` runs every store the tests open on that PostgreSQL,
-/// each in a schema of its own.
+/// each in a schema of its own. Only a build with `test-database` (what a
+/// build of the tests has) reads it: a released engine opens the store its
+/// configuration names, whatever the environment holds.
 fn test_database_url() -> Option<String> {
+    if !cfg!(feature = "test-database") {
+        return None;
+    }
     std::env::var("HIE_TEST_DATABASE_URL")
         .ok()
         .filter(|u| !u.trim().is_empty())
