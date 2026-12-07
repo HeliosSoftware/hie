@@ -164,9 +164,9 @@ fn origin_of(url: &str) -> String {
     }
 }
 
-/// Redirects followed when a status page or a receipt file is read, as on the
-/// manifest path.
-const REDIRECTS: usize = 5;
+/// Redirects followed when a status page or a receipt file is read: the HTTP
+/// client's own limit, which these reads had before they followed them by hand.
+const REDIRECTS: usize = 10;
 
 /// Whether the engine's token may go with a request to `url`: only when it is
 /// on the FHIR server's origin or on the origin of the status URL that server
@@ -221,6 +221,8 @@ async fn read_whole(mut response: reqwest::Response, keep: bool) -> reqwest::Res
 
 /// An answer of HFS to a post, read whole (its body kept only for a refusal).
 struct Answer {
+    /// Where the answer came from, after any redirect.
+    url: String,
     status: u16,
     headers: reqwest::header::HeaderMap,
     body: Vec<u8>,
@@ -351,6 +353,7 @@ impl BulkSubmitter {
                 e.without_url()
             ))
         })?;
+        let url = response.url().to_string();
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         // Only a refusal's body is read by the engine (`classify`).
@@ -364,6 +367,7 @@ impl BulkSubmitter {
                     );
                 }
                 Ok(Answer {
+                    url,
                     status,
                     headers,
                     body,
@@ -390,18 +394,24 @@ impl BulkSubmitter {
 
     /// GET `url`, following redirects by hand: each hop gets the engine's token
     /// only when it is on the FHIR server's origin or the status URL's
-    /// (`token_goes_to`), so a status page or receipt file on any
-    /// other host (a pre-signed URL) is read without it. Also says whether the
-    /// answering hop was sent the token.
+    /// (`token_goes_to`), so a status page or receipt file on any other origin
+    /// (a pre-signed URL) is read without it. The whole chain, the answer's
+    /// body included, has `HTTP_TIMEOUT`. Also says whether the answering hop
+    /// was sent the token.
     async fn get(
         &self,
         url: &str,
         status_url: &str,
         accept: &str,
     ) -> Result<(reqwest::Response, bool), SendError> {
+        let deadline = std::time::Instant::now() + crate::fhir::HTTP_TIMEOUT;
         let mut target = url.to_string();
         for _ in 0..=REDIRECTS {
-            let mut request = self.pages.get(&target).header("Accept", accept);
+            let mut request = self
+                .pages
+                .get(&target)
+                .header("Accept", accept)
+                .timeout(deadline.saturating_duration_since(std::time::Instant::now()));
             let authorized =
                 self.credentials.is_some() && token_goes_to(&target, &self.fhir_base, status_url);
             if authorized {
@@ -410,19 +420,13 @@ impl BulkSubmitter {
             let response = request.send().await.map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(&target), e.without_url()))
             })?;
-            if response.status().is_redirection() {
-                match redirected_to(&response, &target) {
-                    Some(next) => {
-                        target = next;
-                        continue;
-                    }
-                    None => {
-                        return Err(SendError::Transient(format!(
-                            "a redirect without a Location from {}",
-                            shown(&target)
-                        )));
-                    }
-                }
+            // A `3xx` without a `Location` is an answer, as the HTTP client
+            // took it.
+            if response.status().is_redirection()
+                && let Some(next) = redirected_to(&response, &target)
+            {
+                target = next;
+                continue;
             }
             return Ok((response, authorized));
         }
@@ -476,6 +480,14 @@ impl BulkSubmitter {
         let body = Self::parameters(source_id, submission_id, vec![]);
         let answer = self.post("$bulk-submit-status", &body).await?;
         let answer = self.classify(answer).await?;
+        // The status URL's origin gets the engine's token, so only the FHIR
+        // server itself may name it, not a host it redirected the request to.
+        if self.credentials.is_some() && origin(&answer.url) != origin(&self.fhir_base) {
+            return Err(SendError::Transient(format!(
+                "the status request was answered by {}, not by the FHIR server",
+                shown(&answer.url)
+            )));
+        }
         answer
             .headers
             .get("content-location")
@@ -500,8 +512,8 @@ impl BulkSubmitter {
                 status @ (401 | 403) if authorized => {
                     return Err(fhir::refused_token(status, &self.credentials).await);
                 }
-                // A page on another host was sent no token (an expired signed
-                // URL): the token is kept, and the poll is tried again.
+                // A page on another origin was sent no token (an expired
+                // signed URL): the token is kept, and the poll is tried again.
                 status @ (401 | 403) if self.credentials.is_some() => {
                     return Err(SendError::Transient(format!(
                         "HTTP {status} polling {}",
