@@ -1350,7 +1350,7 @@ pub fn register(r: &mut Registry) {
             .run(|cx| async move {
                 let hie = cx.hie("hie").start().await?;
 
-                // Every route in src/api.rs:58-120 paired with wrong methods.
+                // Every route src/api.rs declares, paired with wrong methods.
                 let wrong_methods: &[(&str, &[&str])] = &[
                     ("/health", &["POST", "PUT", "DELETE", "PATCH"]),
                     ("/metrics", &["POST", "PUT", "DELETE", "PATCH"]),

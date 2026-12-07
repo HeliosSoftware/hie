@@ -8,7 +8,6 @@ pub mod container;
 pub mod delivery;
 pub mod events;
 pub mod ingest;
-pub mod known_bugs;
 pub mod lifecycle;
 pub mod real_services;
 pub mod secrets;
@@ -30,6 +29,5 @@ pub fn register(r: &mut Registry) {
     lifecycle::register(r);
     cli::register(r);
     container::register(r);
-    known_bugs::register(r);
     real_services::register(r);
 }

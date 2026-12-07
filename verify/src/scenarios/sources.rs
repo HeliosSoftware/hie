@@ -1955,7 +1955,7 @@ fn s3(r: &mut Registry) {
     );
 
     // Asserts docs/sources.md ("A variable set to an empty or blank value
-    // counts as unset"), which settled issue #54.
+    // counts as unset").
     r.add(
         scn!("sources.s3.empty_routing_value_unset")
             .caps(&["sources.s3.routing_env"])
@@ -2591,7 +2591,7 @@ fn sqs_notifications(r: &mut Registry) {
 
     // Asserts docs/sources.md ("the pass that received a message deletes it
     // once every object it announced is in the store"): a later pass that
-    // succeeds leaves a failed pass's messages alone. Pins the fix for #55.
+    // succeeds leaves a failed pass's messages alone.
     r.add(
         scn!("sources.sqs.failed_receipts_not_reused")
             .caps(&["sources.sqs.redelivery"])
@@ -3114,7 +3114,7 @@ fn fhir_server(r: &mut Registry) {
 
     // Asserts docs/sources.md: a client-credentials token the server refuses
     // with 401 is dropped, and the request goes once more with a new one in
-    // the same pass. Pins the fix for #58.
+    // the same pass.
     r.add(
         scn!("sources.fhir_server.refresh_on_401")
             .caps(&["sources.fhir_server.auth"])
@@ -3226,7 +3226,7 @@ fn fhir_server(r: &mut Registry) {
 
     // Asserts docs/sources.md: what a server or its token endpoint echoes in
     // an error body stays out of the engine log and of the connection test's
-    // answer. Pins the fix for #56.
+    // answer.
     r.add(
         scn!("sources.fhir_server.echoed_secrets_withheld")
             .caps(&["sources.fhir_server.error_bodies"])
@@ -3432,6 +3432,43 @@ fn fhir_server(r: &mut Registry) {
                     "sources.fhir_server.refusals_wrote_nothing",
                     files_in(&hie, "sources").is_empty(),
                     format!("sources/ holds {:?}", files_in(&hie, "sources")),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.fhir_server.equal_timestamp_cut")
+            .caps(&["sources.fhir_server.pull"])
+            .about("resources sharing one lastUpdated across a max_pages cut all arrive in later passes")
+            .run(|cx| async move {
+                let f = cx.fake_source_fhir(SourceAuth::Open).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                create_source(
+                    &hie,
+                    on_demand(fhir_source("pull", &f, &["Patient"], json!({"max_pages": 1}))),
+                )
+                .await?;
+                idle(&cx, &hie, "pull").await?;
+                for id in ["tie1", "tie2", "tie3"] {
+                    f.add("Patient", id, &at(1));
+                }
+                settle(&cx, &hie, "pull", 1).await?;
+                // Two more passes: enough for the third resource, a page later.
+                check(&cx, &hie, "pull").await?;
+                check(&cx, &hie, "pull").await?;
+                settle(&cx, &hie, "pull", 1).await?;
+                let mut got = Vec::new();
+                for l in loads_of(&hie, "pull").await? {
+                    got.extend(record_ids(&hie, &l).await?);
+                }
+                got.sort();
+                got.dedup();
+                cx.check_eq(
+                    "sources.fhir_server.tied_all_arrive",
+                    got,
+                    vec!["tie1".to_string(), "tie2".to_string(), "tie3".to_string()],
                 )?;
                 Ok(())
             }),
@@ -4215,7 +4252,7 @@ fn mllp_sources(r: &mut Registry) {
     // Asserts docs/sources.md ("The connection test checks the port can be
     // taken and counts what waits in the spool") with docs/api.md
     // ("`{"source": {...}}` or a full definition"): testing a running MLLP
-    // source does not try its own port again. Pins the fix for #57.
+    // source does not try its own port again.
     r.add(
         scn!("sources.mllp.test_own_running_source")
             .caps(&["sources.mllp.test_running"])
@@ -4238,6 +4275,33 @@ fn mllp_sources(r: &mut Registry) {
                 )?;
                 hie.resume("adt").await?;
                 cx.wait_loads_settled(&hie, "adt", 1, WAIT).await?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("sources.mllp.listener_handover")
+            .caps(&["sources.mllp"])
+            .about("deleting an MLLP source closes its port: nothing acknowledges for a source that is gone")
+            .run(|cx| async move {
+                let port = cx.port("mllp")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                create_source(&hie, mllp_source("adt", port)).await?;
+                listening(&cx, port).await?;
+                let ack = mllp::send_once(port, &mllp::adt_a01("HAND1", "MRN-H", "Ada")).await?;
+                cx.check_eq("sources.mllp.acked_before_delete", ack.code.as_str(), "AA")?;
+                let resp = hie.delete("/api/sources/adt").await?;
+                cx.check(
+                    "sources.mllp.deleted",
+                    (200..300).contains(&resp.status),
+                    format!("DELETE answered {}: {}", resp.status, resp.text()),
+                )?;
+                cx.check(
+                    "sources.mllp.port_closed_after_delete",
+                    port_reaches(port, false, Duration::from_secs(5)).await,
+                    format!("127.0.0.1:{port} still accepts connections after the source was deleted"),
+                )?;
                 Ok(())
             }),
     );

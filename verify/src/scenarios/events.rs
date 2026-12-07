@@ -313,6 +313,30 @@ fn walking(r: &mut Registry) {
                 Ok(())
             }),
     );
+
+    // An unknown kind is refused without repeating it, as docs/api.md says.
+    r.add(
+        scn!("events.walk.unknown_kind_not_echoed")
+            .caps(&["events.walk"])
+            .about("/api/events refuses an unknown kind with 400 invalid_query, and the sentence does not repeat the value sent")
+            .run(|cx| async move {
+                let hie = cx.hie("hie").start().await?;
+                let sent = "hv-marker-9d41";
+                let r = hie.get(&format!("/api/events?kind={sent}")).await?;
+                let v = r.json().unwrap_or(Value::Null);
+                cx.check(
+                    "events.walk.unknown_kind_refused",
+                    r.status == 400 && v["code"] == "invalid_query" && v["field"] == "kind",
+                    format!("answered {} {v}", r.status),
+                )?;
+                cx.check(
+                    "events.walk.refusal_not_echoed",
+                    !r.text().contains(sent),
+                    format!("the refusal repeats the value sent: {}", r.text()),
+                )?;
+                Ok(())
+            }),
+    );
 }
 
 /// Expected `/failures` day windows: `(day, from, to, records, filtered)`.

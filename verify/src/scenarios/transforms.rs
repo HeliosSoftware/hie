@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use crate::fakes::hts::FakeHts;
 use crate::harness::Ctx;
 use crate::instance::Hie;
-#[allow(unused_imports)]
-use crate::registry::{Allow, Profile, Registry};
+use crate::registry::{Allow, Registry};
 use crate::scenarios::ingest::{
     events, fixture_sha, json_of, records, rows, rt_source, sha256_hex, wait_path,
 };

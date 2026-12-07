@@ -429,7 +429,7 @@ pub(super) fn register(r: &mut Registry) {
                     want.insert(code, (json!("sent"), vec![format!("HTTP {code} from the FHIR server")], true));
                 }
                 cx.check_eq("delivery.rest.statuses.transient", got, want)?;
-                cx.note("a whole-batch 408 is left out: REST rejects it while the manifest path treats it as lost (src/fhir.rs:152-161)");
+                cx.note("a whole-batch 408 is left out: REST rejects it while the manifest path treats it as lost (src/fhir.rs)");
                 Ok(())
             }),
     );

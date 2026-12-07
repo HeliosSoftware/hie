@@ -7,8 +7,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
-#[allow(unused_imports)]
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::harness::lab_folder_source;
 use crate::registry::{Profile, Registry};

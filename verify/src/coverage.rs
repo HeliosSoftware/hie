@@ -72,14 +72,6 @@ impl Catalog {
     }
 }
 
-/// One declaration found in the engine's source.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)]
-pub struct Decl {
-    pub key: String,
-    pub location: String,
-}
-
 /// What the extractor found, and the shapes it could not read.
 #[derive(Default, Debug)]
 pub struct Surface {

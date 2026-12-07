@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use anyhow::Result;
 use jsonwebtoken::Algorithm;
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 
 use crate::fakes::idp::{
@@ -18,8 +17,7 @@ use crate::fakes::idp::{
 use crate::fakes::{Fault, Req};
 use crate::harness::{Ctx, InstanceBuilder, lab_folder_source};
 use crate::instance::Hie;
-#[allow(unused_imports)]
-use crate::registry::{Allow, Profile, Registry};
+use crate::registry::{Allow, Registry};
 use crate::scenarios::secrets::refused_start;
 use crate::scn;
 
@@ -968,7 +966,7 @@ pub fn register(r: &mut Registry) {
     );
 
     // The two scenarios below assert the documented redaction of a token
-    // endpoint's refusal. They pin the fix for #50.
+    // endpoint's refusal.
     r.add(
         scn!("auth.hfs_identity.echoed_secret_at_start")
             .caps(&["auth.hfs_identity.startup"])

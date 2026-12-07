@@ -199,7 +199,7 @@ pub(super) fn register(r: &mut Registry) {
                     ),
                 )?;
                 if after_file.status == 200 {
-                    cx.note("the settled, archived folder file is still served under its submission token (src/db.rs:1859-1864, src/api.rs:172-187)");
+                    cx.note("the settled, archived folder file is still served under its submission token (src/db.rs, src/api.rs)");
                 }
 
                 let events = source_events(&hie, "obj").await?;
@@ -819,6 +819,97 @@ pub(super) fn register(r: &mut Registry) {
                     "delivery.bulk.restart.one_kickoff",
                     (hfs.manifest_kickoffs().len(), hfs.submissions().len()),
                     (1, 1),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("delivery.bulk.credential_origin")
+            .caps(&["delivery.bulk.source_objects"])
+            .about("outbound $bulk-submit: the engine's token goes to the FHIR base and the status URL's origin only; receipt files served from another origin are read without it")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let idp = cx.fake_idp().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .env("HIE_FHIR_TOKEN_URL", &idp.token_url())
+                    .env("HIE_FHIR_CLIENT_ID", &idp.client_id)
+                    .env("HIE_FHIR_CLIENT_SECRET", &idp.client_secret)
+                    .source(ndjson_source("co", json!({"method": "bulk_submit"})))
+                    .start()
+                    .await?;
+                let body = ndjson(&[json!({"resourceType": "Patient", "id": "c1"})]);
+                cx.drop_file(&hie, "co", "inbox/co/d.ndjson", &body).await?;
+                let load = wait_load(&cx, &hie, "co", "d.ndjson", Duration::from_secs(25)).await?;
+                cx.check_eq("delivery.bulk.credential_origin.sent", load["sent"].as_i64(), Some(1))?;
+                let polls = hfs.status_polls();
+                cx.check(
+                    "delivery.bulk.credential_origin.status_has_token",
+                    !polls.is_empty() && polls.iter().all(|r| r.server == "hfs-status" && r.bearer().is_some()),
+                    format!("{} status poll(s)", polls.len()),
+                )?;
+                let reads = hfs.receipt_reads();
+                // The receipts were read, from the third origin: what follows
+                // is about the bearer alone.
+                cx.check(
+                    "delivery.bulk.receipts_read_on_foreign_origin",
+                    !reads.is_empty() && reads.iter().all(|r| r.server == "hfs-receipts"),
+                    format!("receipt reads: {:?}", reads.iter().map(|r| &r.server).collect::<Vec<_>>()),
+                )?;
+                let carried = reads.iter().filter(|r| r.header("authorization").is_some()).count();
+                cx.check(
+                    "delivery.bulk.receipts_no_bearer_foreign_origin",
+                    carried == 0,
+                    format!("{carried} of {} receipt read(s) on the third origin carried the engine's bearer", reads.len()),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("delivery.bulk.same_name_new_content")
+            .caps(&["delivery.bulk.source_objects"])
+            .about("a second drop under an earlier file name, with new content, reaches HFS as a submission of its own")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(ndjson_source(
+                        "sn",
+                        json!({"method": "bulk_submit", "bulk_from": "source_objects"}),
+                    ))
+                    .start()
+                    .await?;
+                let first = ndjson(&[json!({"resourceType": "Patient", "id": "sn1"})]);
+                cx.drop_file(&hie, "sn", "inbox/sn/d.ndjson", &first).await?;
+                cx.wait_loads_settled(&hie, "sn", 1, Duration::from_secs(25))
+                    .await?;
+                let second = ndjson(&[json!({"resourceType": "Patient", "id": "sn2"})]);
+                cx.drop_file(&hie, "sn", "inbox/sn/d.ndjson", &second).await?;
+                hie.check_now("sn").await?;
+                let loads = cx
+                    .wait_loads_settled(&hie, "sn", 2, Duration::from_secs(25))
+                    .await?;
+                cx.check(
+                    "delivery.bulk.same_name.both_loads_sent",
+                    loads.len() == 2 && loads.iter().all(|l| l["sent"] == 1),
+                    format!("loads: {loads:?}"),
+                )?;
+                let subs = hfs.submissions();
+                let stored: Vec<String> = subs
+                    .values()
+                    .flat_map(|s| s.references.iter().map(|(_, r)| r.clone()))
+                    .collect();
+                cx.check(
+                    "delivery.bulk.same_name.new_content_stored",
+                    stored.iter().any(|r| r == "Patient/sn2"),
+                    format!(
+                        "HFS stored {stored:?} under submission(s) {:?}; the second drop's resource never arrived",
+                        subs.keys().collect::<Vec<_>>()
+                    ),
                 )?;
                 Ok(())
             }),

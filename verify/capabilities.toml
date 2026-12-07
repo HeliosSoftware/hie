@@ -201,9 +201,9 @@ assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_tak
 
 [[capability]]
 id = "sources.fhir_server.pull"
-summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, definition rules"
+summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, resources sharing one lastUpdated across a max_pages cut all arrive, definition rules"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.fhir_server.load_per_type", "sources.fhir_server.search_shape", "sources.fhir_server.pages_followed", "sources.fhir_server.delivered", "sources.fhir_server.format_ndjson", "sources.fhir_server.next_pass_new_only", "sources.fhir_server.cursor_follows", "sources.fhir_server.since_respected", "sources.fhir_server.cursor_per_pass", "sources.fhir_server.failed_page_fails_pass", "sources.fhir_server.cursor_not_moved", "sources.fhir_server.all_taken_after_failure", "sources.fhir_server.definition_refusals", "sources.fhir_server.refusals_wrote_nothing"]
+assertions = ["sources.fhir_server.load_per_type", "sources.fhir_server.search_shape", "sources.fhir_server.pages_followed", "sources.fhir_server.delivered", "sources.fhir_server.format_ndjson", "sources.fhir_server.next_pass_new_only", "sources.fhir_server.cursor_follows", "sources.fhir_server.since_respected", "sources.fhir_server.cursor_per_pass", "sources.fhir_server.failed_page_fails_pass", "sources.fhir_server.cursor_not_moved", "sources.fhir_server.all_taken_after_failure", "sources.fhir_server.definition_refusals", "sources.fhir_server.refusals_wrote_nothing", "sources.fhir_server.tied_all_arrive"]
 covers = ["source_type:fhir_server"]
 supersedes = ["tests/fhir_server_source.rs"]
 
@@ -242,9 +242,9 @@ assertions = ["sources.database.unreachable_fails", "sources.database.recovers",
 
 [[capability]]
 id = "sources.mllp"
-summary = "MLLP sources: spool before AA, AR and AE, framing, duplicates, pause, definition rules and connection test"
+summary = "MLLP sources: spool before AA, AR and AE, framing, duplicates, pause, definition rules, connection test, and a deleted source closes its port"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.mllp.listening", "sources.mllp.ack_aa", "sources.mllp.ack_header", "sources.mllp.spooled_before_ack", "sources.mllp.message_is_load", "sources.mllp.patient_delivered", "sources.mllp.ar_not_hl7", "sources.mllp.ar_not_utf8", "sources.mllp.ae_when_not_stored", "sources.mllp.nothing_spooled_on_ae", "sources.mllp.resend_after_ae", "sources.mllp.only_accepted_loaded", "sources.mllp.fragmented_one_message", "sources.mllp.pipelined_in_order", "sources.mllp.both_acknowledged", "sources.mllp.resend_duplicate", "sources.alert.listener_raised", "sources.mllp.listener_retried", "sources.mllp.paused_still_acks", "sources.mllp.loaded_after_resume", "sources.mllp.definition_refusals", "sources.mllp.refusals_wrote_nothing", "sources.test.mllp_free_port", "sources.test.mllp_port_taken", "sources.test.mllp_bad_listen"]
+assertions = ["sources.mllp.listening", "sources.mllp.ack_aa", "sources.mllp.ack_header", "sources.mllp.spooled_before_ack", "sources.mllp.message_is_load", "sources.mllp.patient_delivered", "sources.mllp.ar_not_hl7", "sources.mllp.ar_not_utf8", "sources.mllp.ae_when_not_stored", "sources.mllp.nothing_spooled_on_ae", "sources.mllp.resend_after_ae", "sources.mllp.only_accepted_loaded", "sources.mllp.fragmented_one_message", "sources.mllp.pipelined_in_order", "sources.mllp.both_acknowledged", "sources.mllp.resend_duplicate", "sources.alert.listener_raised", "sources.mllp.listener_retried", "sources.mllp.paused_still_acks", "sources.mllp.loaded_after_resume", "sources.mllp.definition_refusals", "sources.mllp.refusals_wrote_nothing", "sources.test.mllp_free_port", "sources.test.mllp_port_taken", "sources.test.mllp_bad_listen", "sources.mllp.port_closed_after_delete"]
 covers = ["source_type:mllp"]
 supersedes = ["tests/hl7v2.rs"]
 
@@ -334,9 +334,9 @@ supersedes = ["tests/overlap.rs"]
 
 [[capability]]
 id = "delivery.bulk.source_objects"
-summary = "$bulk-submit of source objects: kick-off parameters, the engine's manifest, preflight, settlement from receipts, archive after them"
+summary = "$bulk-submit of source objects: kick-off parameters, the engine's manifest, preflight, settlement from receipts, archive after them; the engine's token goes to the FHIR base and the status URL's origin only"
 profiles = ["sqlite", "postgres"]
-assertions = ["delivery.bulk.kickoff.parameters", "delivery.bulk.manifest.shape", "delivery.bulk.manifest.file_bytes", "delivery.bulk.file_kept_until_receipts", "delivery.bulk.preflight", "delivery.bulk.settled_counts", "delivery.bulk.receipt_response", "delivery.bulk.archived_after_receipts", "delivery.bulk.events", "delivery.bulk.events_hide_token", "delivery.bulk.same_name.both_loads_sent"]
+assertions = ["delivery.bulk.kickoff.parameters", "delivery.bulk.manifest.shape", "delivery.bulk.manifest.file_bytes", "delivery.bulk.file_kept_until_receipts", "delivery.bulk.preflight", "delivery.bulk.settled_counts", "delivery.bulk.receipt_response", "delivery.bulk.archived_after_receipts", "delivery.bulk.events", "delivery.bulk.events_hide_token", "delivery.bulk.same_name.both_loads_sent", "delivery.bulk.receipts_no_bearer_foreign_origin"]
 covers = ["delivery_method:bulk_submit", "bulk_from:source_objects", "event:submission.opened", "event:submission.settled"]
 
 [[capability]]
@@ -1508,8 +1508,8 @@ covers = ["env:HIE_DATABASE_URL"]
 
 [[capability]]
 id = "ingest.store_selection"
-summary = "Known bug production-store-selection: a binary configured with a SQLite file opens a PostgreSQL schema when HIE_TEST_DATABASE_URL is set. Proven only as a strict expected failure; no profile is required until it is fixed"
-profiles = []
+summary = "A binary configured with a SQLite file keeps it when HIE_TEST_DATABASE_URL is set: a released build does not read that variable"
+profiles = ["postgres"]
 assertions = ["ingest.store_selection.sqlite_file_used", "ingest.store_selection.no_test_schema"]
 covers = ["env:HIE_TEST_DATABASE_URL"]
 

@@ -11,17 +11,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-#[allow(unused_imports)]
 use serde_json::{Value, json};
 
 use crate::fakes::Fault;
 use crate::fakes::s3::{Access, FakeS3};
 use crate::fakes::sqs::{FakeSqs, s3_event as sqs_event};
 use crate::harness::Ctx;
-#[allow(unused_imports)]
-use crate::harness::lab_folder_source;
 use crate::instance::Hie;
-#[allow(unused_imports)]
 use crate::registry::{Allow, Profile, Registry};
 use crate::scn;
 
@@ -1248,6 +1244,63 @@ fn stores(r: &mut Registry) {
                 )?;
                 let n = pg_count(&url, "SELECT COUNT(*) FROM files WHERE feed_id = 'pgs'").await?;
                 cx.check_eq("ingest.store.rows_in_postgres", n, 1)?;
+                Ok(())
+            }),
+    );
+
+    // The only scenario that sets HIE_TEST_DATABASE_URL, which a released
+    // binary does not read (docs/development.md). It points at this run's own
+    // throwaway database, dropped with it.
+    r.add(
+        scn!("ingest.store_selection.test_url_ignored")
+            .caps(&["ingest.store_selection"])
+            .about("a binary configured with a SQLite file keeps it when HIE_TEST_DATABASE_URL is set")
+            .profiles(&[Profile::Postgres])
+            .run(|cx| async move {
+                let throwaway = cx.pg_url().context("the postgres profile gives a database")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .no_env("HIE_DATABASE_URL")
+                    .env("HIE_TEST_DATABASE_URL", &throwaway)
+                    .set("database", "data/hie.db")
+                    .source(rt_source("sel", "runtime_modes"))
+                    .start()
+                    .await?;
+                cx.drop_file(&hie, "sel", "inbox/sel/s.csv", &rows(&[("s1", "ok", "")]))
+                    .await?;
+                hie.check_now("sel").await?;
+                cx.wait_loads_settled(&hie, "sel", 1, Duration::from_secs(20))
+                    .await?;
+                // Restarted without the variable, the configured SQLite store
+                // must hold the load it took.
+                hie.stop().await?;
+                hie.update_launch(|l| {
+                    l.env.remove("HIE_TEST_DATABASE_URL");
+                });
+                hie.start().await?;
+                let listed = hie.get_json("/api/sources/sel/loads").await?;
+                let n = listed["loads"]
+                    .as_array()
+                    .or_else(|| listed.as_array())
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                cx.check_eq("ingest.store_selection.sqlite_file_used", n, 1)?;
+                // And the PostgreSQL database it was never configured with
+                // gained no tables.
+                let (client, conn) =
+                    tokio_postgres::connect(&throwaway, tokio_postgres::NoTls).await?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let schemas = client
+                    .query(
+                        "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
+                        &[],
+                    )
+                    .await?;
+                cx.check_eq("ingest.store_selection.no_test_schema", schemas.len(), 0)?;
                 Ok(())
             }),
     );

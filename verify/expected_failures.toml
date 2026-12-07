@@ -5,53 +5,5 @@
 #
 # Fields: id, scenario, assertion, profiles, review_date (YYYY-MM-DD),
 # summary, engine_refs (`src/<file>.rs:<line>[-<line>]`), also.
-
-# ==== group: sources ====
-
-[[expected_failure]]
-id = "mllp-listener-handover"
-scenario = "sources.mllp.listener_handover"
-assertion = "sources.mllp.port_closed_after_delete"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "Deleting or replacing an MLLP source leaves its listener running: the port stays open and keeps acknowledging for a source that is gone (issue #70)"
-engine_refs = ["src/source.rs:145-163", "src/hl7.rs:179-196"]
-
-[[expected_failure]]
-id = "fhir-equal-timestamp-cut"
-scenario = "sources.fhir_server.equal_timestamp_cut"
-assertion = "sources.fhir_server.tied_all_arrive"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "When resources share one lastUpdated across a max_pages cut, the cursor moves to that instant and the next search asks gt it, so the resources past the cut never arrive (issue #71)"
-engine_refs = ["src/source.rs:1368-1447"]
-
-# ==== group: delivery ====
-
-[[expected_failure]]
-id = "bulk-credential-origin-policy"
-scenario = "delivery.bulk.credential_origin"
-assertion = "delivery.bulk.receipts_no_bearer_foreign_origin"
-also = ["oracle:credential_origin"]
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "Outbound $bulk-submit reads every receipt file with the engine's HFS bearer, whatever its origin; the manifest path sends it only to the FHIR base and the status URL's origin (issue #72)"
-engine_refs = ["src/bulk.rs:354-363", "src/manifest.rs:769-776"]
-
-# ==== group: runtime ====
-
-[[expected_failure]]
-id = "production-store-selection"
-scenario = "ingest.store_selection.test_url_ignored"
-assertion = "ingest.store_selection.sqlite_file_used"
-also = ["oracle:input_accounting"]
-profiles = ["postgres"]
-review_date = "2027-03-01"
-summary = "Db::open prefers HIE_TEST_DATABASE_URL over the configured SQLite file, so a released binary run with that variable set writes a PostgreSQL schema named after the path and leaves data/hie.db empty (issue #73)"
-engine_refs = ["src/db.rs:1486-1507"]
-
-# ==== group: auth-secrets ====
-
-# ==== group: alerts-events ====
-
-# ==== end group: alerts-events ====
+#
+# No entry today: every scenario passes on the current engine.

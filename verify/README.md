@@ -88,8 +88,8 @@ and its artifacts:
 
 ```
 FAIL  lifecycle.lease.clean_stop_releases                        postgres    10722 ms
-      [assertion] lifecycle.lease.released_on_clean_stop: 10 s after a's clean stop, b sees the lease as {"mine":false,"owner":"hv-a",...} (verify/src/scenarios/known_bugs.rs:279)
-      at verify/src/scenarios/known_bugs.rs:279
+      [assertion] lifecycle.lease.released_on_clean_stop: 10 s after a's clean stop, b sees the lease as {"mine":false,"owner":"hv-a",...} (verify/src/scenarios/lifecycle.rs:995)
+      at verify/src/scenarios/lifecycle.rs:995
       repro: cargo verify run --binary /abs/path/hie --keep --scenario lifecycle.lease.clean_stop_releases --profile postgres
       artifacts: target/hie-verify/runs/<run>/lifecycle_lease_clean_stop_releases.postgres.0/artifacts
 ```
@@ -203,24 +203,17 @@ the same steps with the candidate on both sides (`ingest.reopen`).
 
 ## Expected failures
 
-`verify/expected_failures.toml` lists confirmed engine bugs. Each names a
-scenario that asserts the documented behaviour, the assertion it must fail at
-(its first failure), the profiles, a review date and the engine lines
-involved. Such a run reports `XFAIL`. A pass (`XPASS`) or a failure at another
-assertion fails the run, so a fix shows up at once: delete the entry in the
-same change. Further failures after the named one fail the run too, unless the
-entry lists them in `also` (the oracles the same bug trips, such as
-`oracle:secret_canary` for an echoed secret). `self-check` validates the file.
+`verify/expected_failures.toml` lists confirmed engine bugs that are not fixed
+yet. Each names a scenario that asserts the documented behaviour, the
+assertion it must fail at (its first failure), the profiles, a review date and
+the engine lines involved. Such a run reports `XFAIL`. A pass (`XPASS`) or a
+failure at another assertion fails the run, so a fix shows up at once: delete
+the entry in the same change. Further failures after the named one fail the
+run too, unless the entry lists them in `also` (the oracles the same bug
+trips, such as `oracle:secret_canary` for an echoed secret). `self-check`
+validates the file.
 
-| Id | Scenario | Issue |
-|---|---|---|
-| `mllp-listener-handover` | `sources.mllp.listener_handover` | #70 |
-| `fhir-equal-timestamp-cut` | `sources.fhir_server.equal_timestamp_cut` | #71 |
-| `bulk-credential-origin-policy` | `delivery.bulk.credential_origin` | #72 |
-| `production-store-selection` | `ingest.store_selection.test_url_ignored` | #73 |
-
-The bugs this tool found (#50 to #58) are fixed; their scenarios now pass as
-ordinary ones and prove their capabilities.
+The file has no entry: every scenario passes on the current engine.
 
 ## Mutations
 
@@ -283,4 +276,4 @@ of the v0.2.0 runs, which has no `/api/events`):
 
 So the scenarios pin the current contract rather than any older one: `diff`
 against a recent base is the tool for refactors, and the replay shows that
-the known bugs are long-standing, not regressions.
+the bugs the scenarios found were long-standing, not regressions.

@@ -20,8 +20,7 @@ use crate::fakes::hfs_bulk::FakeProvider;
 use crate::fakes::{Fault, Req};
 use crate::harness::Ctx;
 use crate::instance::Hie;
-#[allow(unused_imports)]
-use crate::registry::{Allow, Profile, Registry};
+use crate::registry::{Allow, Registry};
 use crate::scenarios::delivery::{ndjson, ndjson_source, param_str, provider, wait_for};
 use crate::scenarios::ingest::{
     events, json_of, records, rows, rt_source, wait_load, wait_no_processes, wait_path,
@@ -975,6 +974,32 @@ fn multi(r: &mut Registry) {
                 Ok(())
             }),
     );
+
+    r.add(
+        scn!("lifecycle.lease.clean_stop_releases")
+            .caps(&["lifecycle.lease"])
+            .about("a clean stop releases the lease at once: the standby takes the source without waiting for it to lapse")
+            .multi_instance()
+            .budget(60)
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let a = cx.hie("a").hfs(&hfs).source(rt_source("cs", "runtime_modes")).start().await?;
+                wait_holder(&cx, &a, "cs", true).await?;
+                let b = cx.hie("b").hfs(&hfs).same_dir_as(&a).start().await?;
+                wait_holder(&cx, &b, "cs", false).await?;
+                let stop = a.stop().await?;
+                cx.check("lifecycle.lease.clean_stop", stop.clean, format!("{stop:?}"))?;
+                // Well inside the lease's lifetime: only a release lets b in.
+                let taken = wait_holder_within(&cx, &b, "cs", true, Duration::from_secs(10)).await;
+                let seen = b.get_json("/api/sources/cs").await?;
+                cx.check(
+                    "lifecycle.lease.released_on_clean_stop",
+                    taken.is_ok(),
+                    format!("10 s after a's clean stop, b sees the lease as {}", seen["lease"]),
+                )?;
+                Ok(())
+            }),
+    );
 }
 
 // ---- helpers -------------------------------------------------------------------
@@ -1010,6 +1035,17 @@ fn check_once(
 /// Waits until `hie` reports itself the holder of `source` (or, with
 /// `mine == false`, a standby for another holder). Returns the source.
 async fn wait_holder(cx: &Ctx, hie: &Hie, source: &str, mine: bool) -> Result<Value> {
+    wait_holder_within(cx, hie, source, mine, T).await
+}
+
+/// `wait_holder` with its own limit.
+async fn wait_holder_within(
+    cx: &Ctx,
+    hie: &Hie,
+    source: &str,
+    mine: bool,
+    limit: Duration,
+) -> Result<Value> {
     let h = hie.clone();
     let path = format!("/api/sources/{source}");
     let what = format!(
@@ -1017,7 +1053,7 @@ async fn wait_holder(cx: &Ctx, hie: &Hie, source: &str, mine: bool) -> Result<Va
         hie.name(),
         if mine { "the holder" } else { "a standby" }
     );
-    cx.wait_until(&what, T, move || {
+    cx.wait_until(&what, limit, move || {
         let h = h.clone();
         let path = path.clone();
         async move {
