@@ -27,6 +27,11 @@ struct Remote {
     base: String,
     resources: Vec<Value>,
     requests: Vec<String>,
+    /// `_lastUpdated=gt` also finds what is at that instant, as on a server
+    /// that writes instants less precisely than it compares them.
+    at_cursor_too: bool,
+    /// Every page links to itself as the next one.
+    links_to_itself: bool,
 }
 
 type Shared = Arc<Mutex<Remote>>;
@@ -75,9 +80,10 @@ async fn search(
         .iter()
         .filter(|r| r["resourceType"] == resource_type.as_str())
         .filter(|r| {
-            after
-                .as_ref()
-                .is_none_or(|a| r["meta"]["lastUpdated"].as_str().unwrap() > a.as_str())
+            after.as_ref().is_none_or(|a| {
+                let at = r["meta"]["lastUpdated"].as_str().unwrap();
+                at > a.as_str() || (s.at_cursor_too && at == a.as_str())
+            })
         })
         .cloned()
         .collect();
@@ -97,10 +103,14 @@ async fn search(
         .map(|r| json!({"resource": r}))
         .collect();
     let mut links = vec![];
-    if (page + 1) * count < total {
+    if (page + 1) * count < total || s.links_to_itself {
         let mut next = q.clone();
-        next.insert("page".into(), (page + 1).to_string());
-        let query: Vec<String> = next.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        if !s.links_to_itself {
+            next.insert("page".into(), (page + 1).to_string());
+        }
+        // In one order, so a page that links to itself links to one URL.
+        let mut query: Vec<String> = next.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        query.sort();
         links.push(json!({"relation": "next", "url": format!("{}/{resource_type}?{}", s.base, query.join("&"))}));
     }
     (
@@ -774,17 +784,15 @@ async fn a_refused_token_is_dropped_and_the_request_sent_once_more_with_a_fresh_
     assert_eq!(guard.lock().unwrap().issued.len(), 6);
 }
 
-/// A source pulling Patients from a stand-in server that holds `resources`,
-/// `page_size` per page and `max_pages` pages a pass; the runner, its store and
-/// what HFS received.
+/// A source pulling Patients from the stand-in `remote`, `page_size` per page
+/// and `max_pages` pages a pass; the runner, its store and what HFS received.
 async fn pulling_patients(
     python: &'static str,
-    resources: Vec<Value>,
+    remote: Remote,
     page_size: usize,
     max_pages: usize,
 ) -> (FeedRunner, Arc<Db>, Urls) {
-    let remote: Shared = Arc::default();
-    remote.lock().unwrap().resources = resources;
+    let remote: Shared = Arc::new(Mutex::new(remote));
     let remote_url = serve(
         Router::new()
             .route("/metadata", get(metadata))
@@ -841,11 +849,14 @@ async fn resources_sharing_one_last_updated_across_the_page_cut_are_all_pulled()
     let at = "2026-10-01T10:00:00Z";
     let (runner, db, urls) = pulling_patients(
         python,
-        vec![
-            resource("Patient", "p1", at),
-            resource("Patient", "p2", at),
-            resource("Patient", "p3", at),
-        ],
+        Remote {
+            resources: vec![
+                resource("Patient", "p1", at),
+                resource("Patient", "p2", at),
+                resource("Patient", "p3", at),
+            ],
+            ..Default::default()
+        },
         1,
         1,
     )
@@ -873,14 +884,17 @@ async fn a_cut_inside_a_run_of_one_last_updated_leaves_the_run_for_the_next_pass
     );
     let (runner, db, urls) = pulling_patients(
         python,
-        vec![
-            resource("Patient", "p0", t0),
-            resource("Patient", "p1", t1),
-            resource("Patient", "p2", t1),
-            resource("Patient", "p3", t1),
-            resource("Patient", "p4", t2),
-            resource("Patient", "p5", t2),
-        ],
+        Remote {
+            resources: vec![
+                resource("Patient", "p0", t0),
+                resource("Patient", "p1", t1),
+                resource("Patient", "p2", t1),
+                resource("Patient", "p3", t1),
+                resource("Patient", "p4", t2),
+                resource("Patient", "p5", t2),
+            ],
+            ..Default::default()
+        },
         2,
         1,
     )
@@ -917,4 +931,85 @@ async fn a_cut_inside_a_run_of_one_last_updated_leaves_the_run_for_the_next_pass
         ]
     );
     assert_eq!(cursor().as_deref(), Some(t2));
+}
+
+/// What HFS received so far, each resource once.
+fn received_once(urls: &Urls) -> Vec<String> {
+    let mut sent = received(urls);
+    sent.dedup();
+    sent
+}
+
+#[tokio::test]
+async fn resources_returned_at_the_cursor_do_not_hold_the_source_back() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let (t0, t1) = ("2026-10-01T10:00:00Z", "2026-10-02T10:00:00Z");
+    let (runner, db, urls) = pulling_patients(
+        python,
+        Remote {
+            resources: vec![
+                resource("Patient", "p0", t0),
+                resource("Patient", "p1", t1),
+                resource("Patient", "p2", t1),
+                resource("Patient", "p3", t1),
+            ],
+            at_cursor_too: true,
+            ..Default::default()
+        },
+        2,
+        1,
+    )
+    .await;
+    let cursor = || db.cursor("cut-fhir", "Patient").unwrap();
+
+    runner.tick().await.unwrap();
+    assert_eq!(received(&urls), ["Patient/p0"]);
+    assert_eq!(cursor().as_deref(), Some(t0));
+
+    // The search past t0 finds p0 again: it is sent again, but the only instant
+    // past the cursor is t1, so the pass reads on to its end.
+    runner.tick().await.unwrap();
+    assert_eq!(
+        received_once(&urls),
+        ["Patient/p0", "Patient/p1", "Patient/p2", "Patient/p3"]
+    );
+    assert_eq!(cursor().as_deref(), Some(t1));
+
+    // Past t1 the server finds only resources at t1: sent again, the cursor stays.
+    runner.tick().await.unwrap();
+    assert_eq!(cursor().as_deref(), Some(t1));
+}
+
+#[tokio::test]
+async fn a_page_that_links_to_itself_ends_the_pass() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let at = "2026-10-01T10:00:00Z";
+    let (runner, db, urls) = pulling_patients(
+        python,
+        Remote {
+            resources: vec![resource("Patient", "p1", at), resource("Patient", "p2", at)],
+            links_to_itself: true,
+            ..Default::default()
+        },
+        2,
+        1,
+    )
+    .await;
+    // Every resource read shares one instant, so the pass reads on; the link
+    // back to a page it read stops it.
+    tokio::time::timeout(std::time::Duration::from_secs(30), runner.tick())
+        .await
+        .expect("the pass ends")
+        .unwrap();
+    assert_eq!(received_once(&urls), ["Patient/p1", "Patient/p2"]);
+    assert_eq!(
+        db.cursor("cut-fhir", "Patient").unwrap().as_deref(),
+        Some(at)
+    );
 }

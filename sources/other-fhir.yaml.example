@@ -8,6 +8,7 @@ source:
   poll_seconds: 300
   page_size: 200          # _count per page
   max_pages: 20           # pages per type per pass; the rest waits for the next pass
+                          # (more while what it read shares one lastUpdated)
   # since: 2026-01-01T00:00:00Z   # where to start the first time; everything when unset
   auth:                   # or omit for an open server
     method: client_credentials

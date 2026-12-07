@@ -1365,14 +1365,15 @@ impl FhirServerSource {
             .with_context(|| format!("cannot reach {url}"))
     }
 
-    /// Searches one type for what changed after its cursor, page by page, up to
-    /// `max_pages` pages. The next pass asks for what is strictly newer than the
-    /// cursor, so a pass that stops with pages left must not move the cursor to
-    /// an instant whose resources it has not all read: the resources sharing the
-    /// newest `meta.lastUpdated` it read wait for the next pass, and the cursor
-    /// stops at the instant before them. When every resource it read shares one
-    /// instant, waiting would never move the cursor, so it reads on past
-    /// `max_pages` until that instant ends.
+    /// Searches one type for what changed after its cursor, page by page. The
+    /// next pass asks for what is strictly newer than the cursor, so a pass that
+    /// stops with pages left must not move the cursor to an instant whose
+    /// resources it has not all read: the resources sharing the newest
+    /// `meta.lastUpdated` it read wait for the next pass, and the cursor stops
+    /// at the instant before them. So a pass stops after `max_pages` pages only
+    /// once it has read an instant past the cursor older than the newest one;
+    /// until then (every resource past the cursor sharing one instant, or none
+    /// read yet) waiting would never move the cursor, and it reads on.
     async fn pull(&self, resource_type: &str) -> Result<Pulled> {
         let cursor = self.cursor(resource_type)?;
         let mut url = format!(
@@ -1384,20 +1385,23 @@ impl FhirServerSource {
         }
         // Each resource read, as an NDJSON line, with its `meta.lastUpdated`.
         let mut read: Vec<(Option<String>, String)> = Vec::new();
+        // The newest instant read past the cursor, and whether one older than
+        // it was read past the cursor too.
         let mut newest: Option<String> = None;
+        let mut older = false;
         let mut held: Option<String> = None;
+        let mut followed = std::collections::HashSet::new();
         let mut next = Some(url);
         let mut pages = 0;
         while let Some(url) = next.take() {
-            if pages >= self.max_pages {
-                let one_instant = newest.as_deref().is_some_and(|n| {
-                    read.iter()
-                        .all(|(at, _)| at.as_deref().is_none_or(|at| same_instant(at, n)))
-                });
-                if !one_instant {
-                    held = newest.clone();
-                    break;
-                }
+            if pages >= self.max_pages && older {
+                held = newest.clone();
+                break;
+            }
+            // A server that links back to a page already read would keep the
+            // pass reading forever.
+            if !followed.insert(url.clone()) {
+                break;
             }
             pages += 1;
             let bundle = self.get(&url).await?;
@@ -1407,10 +1411,21 @@ impl FhirServerSource {
                     continue;
                 }
                 let at = resource["meta"]["lastUpdated"].as_str().map(str::to_string);
-                if let Some(at) = &at
-                    && newest.as_deref().is_none_or(|n| later(at, n))
+                // One at the cursor's own instant (a server that writes an
+                // instant less precisely than it compares) is handed on but
+                // decides nothing.
+                if let Some(at) = at
+                    .as_deref()
+                    .filter(|at| cursor.as_deref().is_none_or(|c| later(at, c)))
                 {
-                    newest = Some(at.clone());
+                    match &newest {
+                        None => newest = Some(at.to_string()),
+                        Some(n) if later(at, n) => {
+                            newest = Some(at.to_string());
+                            older = true;
+                        }
+                        Some(n) => older |= !same_instant(at, n),
+                    }
                 }
                 read.push((at, resource.to_string()));
             }
