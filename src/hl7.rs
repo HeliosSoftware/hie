@@ -194,7 +194,17 @@ pub(crate) async fn serve_until(
     tokio::pin!(stop);
     loop {
         let accepted = tokio::select! {
+            // Nothing is accepted once told to stop.
+            biased;
             () = &mut stop => break,
+            Some(ended) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(e) = ended
+                    && e.is_panic()
+                {
+                    tracing::error!(feed = %feed_id, "an MLLP connection panicked: {e}");
+                }
+                continue;
+            }
             accepted = listener.accept() => accepted,
         };
         let (socket, peer) = match accepted {
@@ -208,14 +218,6 @@ pub(crate) async fn serve_until(
             }
         };
         tracing::info!(feed = %feed_id, %peer, "MLLP connection");
-        // Forget the connections that have ended.
-        while let Some(ended) = connections.try_join_next() {
-            if let Err(e) = ended
-                && e.is_panic()
-            {
-                tracing::error!(feed = %feed_id, "an MLLP connection panicked: {e}");
-            }
-        }
         let (feed_id, spool, seq) = (feed_id.clone(), spool.clone(), seq.clone());
         connections.spawn(async move {
             if let Err(e) = connection(&feed_id, socket, &spool, &seq).await {

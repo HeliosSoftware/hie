@@ -139,41 +139,48 @@ impl Source {
         }
     }
 
-    /// Starts whatever listens: the MLLP port. Other sources have nothing to
+    /// Starts whatever listens: the MLLP port, once the listeners of earlier
+    /// definitions of the source have ended. Other sources have nothing to
     /// start. Safe to call again; a port that cannot be bound is reported and
     /// tried again on the next call. A source told to stop never listens again.
     pub async fn start(&self) -> Result<()> {
         let Source::Mllp(m) = self else {
             return Ok(());
         };
-        if m.listener.lock().expect("mllp mutex").idle() {
-            let listener = tokio::net::TcpListener::bind(&m.listen)
-                .await
-                .with_context(|| format!("cannot listen for MLLP on {}", m.listen))?;
-            let mut slot = m.listener.lock().expect("mllp mutex");
-            // Told to stop while the port was bound: the port is let go.
+        let earlier = {
+            let slot = m.listener.lock().expect("mllp mutex");
             if !slot.idle() {
                 return Ok(());
             }
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let (ended_tx, ended) = tokio::sync::watch::channel(());
-            let (feed_id, listen, spool) =
-                (m.feed_id.clone(), m.listen.clone(), m.folder.dir.clone());
-            tokio::spawn(async move {
-                crate::hl7::serve_until(feed_id.clone(), listener, spool, async move {
-                    // A send or a dropped sender, the same: stop.
-                    let _ = stopped.await;
-                })
-                .await;
-                tracing::info!(feed = %feed_id, %listen, "stopped listening for MLLP");
-                drop(ended_tx);
-            });
-            slot.running = Some(Listener {
-                stop: Some(stop),
-                ended,
-            });
-            tracing::info!(feed = %m.feed_id, listen = %m.listen, spool = %m.folder.dir.display(), "listening for MLLP");
+            slot.earlier.clone()
+        };
+        all_ended(earlier).await;
+        // Bound under the lock `stop_listening` takes: a source told to stop
+        // holds no port afterwards.
+        let mut slot = m.listener.lock().expect("mllp mutex");
+        if !slot.idle() {
+            return Ok(());
         }
+        let listener = bind_now(&m.listen)
+            .with_context(|| format!("cannot listen for MLLP on {}", m.listen))?;
+        slot.earlier.clear();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, ended) = tokio::sync::watch::channel(());
+        let (feed_id, listen, spool) = (m.feed_id.clone(), m.listen.clone(), m.folder.dir.clone());
+        tokio::spawn(async move {
+            crate::hl7::serve_until(feed_id.clone(), listener, spool, async move {
+                // A send or a dropped sender, the same: stop.
+                let _ = stopped.await;
+            })
+            .await;
+            tracing::info!(feed = %feed_id, %listen, "stopped listening for MLLP");
+            drop(ended_tx);
+        });
+        slot.running = Some(Listener {
+            stop: Some(stop),
+            ended,
+        });
+        tracing::info!(feed = %m.feed_id, listen = %m.listen, spool = %m.folder.dir.display(), "listening for MLLP");
         Ok(())
     }
 
@@ -192,48 +199,49 @@ impl Source {
     }
 
     /// Stops whatever listens: once this returns, the MLLP port is closed and
-    /// the connections it accepted are ended, so nothing acknowledges a message
-    /// for this source any more and another source may bind the port. Other
+    /// the connections it accepted are ended, those of the listeners of earlier
+    /// definitions of the source included, so nothing acknowledges a message
+    /// for the source any more and another source may bind the port. Other
     /// sources have nothing to stop. Safe to call again, and before `start`.
     pub async fn stop(&self) {
         self.stop_listening();
         let Source::Mllp(m) = self else {
             return;
         };
-        let ended = m
-            .listener
-            .lock()
-            .expect("mllp mutex")
-            .running
-            .as_ref()
-            .map(|l| l.ended.clone());
-        if let Some(mut ended) = ended {
-            // Closed when the listener's task ends, however it ends.
-            while ended.changed().await.is_ok() {}
-        }
+        let listening = {
+            let slot = m.listener.lock().expect("mllp mutex");
+            let mut listening = slot.earlier.clone();
+            listening.extend(slot.running.as_ref().map(|l| l.ended.clone()));
+            listening
+        };
+        all_ended(listening).await;
     }
 
-    /// Takes over the listener of `from`, an earlier definition of this
-    /// source, when both listen on the same address and spool to the same
-    /// folder: the port goes on accepting while the runner of `from` finishes,
-    /// and `from` never listens again. Otherwise nothing changes.
-    pub fn take_listener(&self, from: &Source) {
-        let (Source::Mllp(to), Source::Mllp(from)) = (self, from) else {
+    /// Follows `previous`, an earlier definition of this source that is being
+    /// replaced. When both listen on the same address and spool to the same
+    /// folder, this source takes over its listener: the port goes on accepting
+    /// while the runner of `previous` finishes, and `previous` never listens
+    /// again. Otherwise this source listens only once the listener of
+    /// `previous` has ended, and its `stop` waits for that listener too.
+    pub fn follow(&self, previous: &Source) {
+        let (Source::Mllp(to), Source::Mllp(from)) = (self, previous) else {
             return;
         };
-        if to.feed_id != from.feed_id
-            || !same_address(&to.listen, &from.listen)
-            || to.folder.dir != from.folder.dir
-        {
+        if std::ptr::eq(to, from) {
             return;
         }
         let mut theirs = from.listener.lock().expect("mllp mutex");
         let mut ours = to.listener.lock().expect("mllp mutex");
-        if theirs.halted || !ours.idle() {
-            return;
+        ours.earlier.append(&mut theirs.earlier);
+        let same = to.feed_id == from.feed_id
+            && same_address(&to.listen, &from.listen)
+            && to.folder.dir == from.folder.dir;
+        if same && !theirs.halted && ours.idle() {
+            ours.running = theirs.running.take();
+            theirs.halted = true;
+        } else if let Some(listener) = theirs.running.as_ref() {
+            ours.earlier.push(listener.ended.clone());
         }
-        ours.running = theirs.running.take();
-        theirs.halted = true;
     }
 
     /// Gives a pulling source the store its cursors live in. Sources that take
@@ -624,12 +632,14 @@ pub struct MllpSource {
     listener: std::sync::Mutex<ListenerSlot>,
 }
 
-/// The listener of an MLLP source, once started, and whether the source was
-/// told to stop, after which it never listens again.
+/// The listener of an MLLP source, once started; whether the source was told
+/// to stop, after which it never listens again; and the listeners of earlier
+/// definitions of the source, which it waits for.
 #[derive(Default)]
 struct ListenerSlot {
     running: Option<Listener>,
     halted: bool,
+    earlier: Vec<tokio::sync::watch::Receiver<()>>,
 }
 
 impl ListenerSlot {
@@ -642,6 +652,31 @@ impl ListenerSlot {
     fn listening(&self) -> bool {
         self.running.is_some() && !self.halted
     }
+}
+
+/// Waits until every listener whose channel is in `ended` has ended.
+async fn all_ended(ended: Vec<tokio::sync::watch::Receiver<()>>) {
+    for mut ended in ended {
+        // Closed when the listener's task ends, however it ends.
+        while ended.changed().await.is_ok() {}
+    }
+}
+
+/// Binds `listen` without awaiting, as `TcpListener::bind` does for an
+/// address, so the port is taken under the lock the caller holds.
+fn bind_now(listen: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let address: std::net::SocketAddr = listen
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let socket = if address.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(1024)
 }
 
 /// A running MLLP listener: the sender that stops it, taken once it was told

@@ -427,8 +427,9 @@ impl SourceManager {
         );
         if let Some(p) = previous {
             // A listener on the same address and spool goes on with the new
-            // definition, accepting while the old runner finishes.
-            runner.source().take_listener(&p.runner.source());
+            // definition, accepting while the old runner finishes; another
+            // one is waited for before the new definition listens.
+            runner.source().follow(&p.runner.source());
             Self::halt(&p);
         }
         let mut runners = self.runners.lock().expect("manager mutex");
@@ -467,8 +468,14 @@ impl SourceManager {
     /// then lapses: released earlier, the lease could be taken again by that
     /// runner. An error names what was not released.
     pub async fn stop(&self, wait: Duration) -> Result<()> {
+        let mut listening: HashMap<String, Arc<Source>> = HashMap::new();
         let by_source: BTreeMap<String, Vec<RunnerTask>> = {
             let sources = self.sources.lock().expect("manager mutex");
+            listening.extend(
+                sources
+                    .iter()
+                    .map(|(id, managed)| (id.clone(), managed.runner.source())),
+            );
             self.stopping.store(true, Ordering::Release);
             for managed in sources.values() {
                 Self::halt(managed);
@@ -492,10 +499,18 @@ impl SourceManager {
         let deadline = tokio::time::Instant::now() + wait;
         let mut ending = tokio::task::JoinSet::new();
         for (id, mut tasks) in by_source {
+            // An aborted runner does not wait for its listener: the lease
+            // goes once the port is free too, for an instance taking it here.
+            let source = listening.remove(&id);
             ending.spawn(async move {
-                let ended = tokio::time::timeout_at(deadline, all_ended(&mut tasks))
-                    .await
-                    .is_ok();
+                let ended = tokio::time::timeout_at(deadline, async {
+                    all_ended(&mut tasks).await;
+                    if let Some(source) = source {
+                        source.stop().await;
+                    }
+                })
+                .await
+                .is_ok();
                 (id, ended)
             });
         }
@@ -916,9 +931,6 @@ impl SourceManager {
             return Err(ManagerError::NotFound(format!("source {id} not found")));
         };
         Self::halt(&managed);
-        // Answered once its port is closed and its connections ended: nothing
-        // is acknowledged for the source after the delete.
-        managed.runner.source().stop().await;
         let path = self.file_for(id);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
@@ -939,6 +951,10 @@ impl SourceManager {
                     .end_orphans(&id, ended_at, crate::pipeline::instance_id());
             }
         });
+        // Answered once its port is closed and its connections ended: nothing
+        // is acknowledged for the source after the delete. Waited for last,
+        // so a delete whose caller goes away meanwhile is still complete.
+        managed.runner.source().stop().await;
         Ok(())
     }
 

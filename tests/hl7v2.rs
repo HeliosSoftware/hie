@@ -563,16 +563,19 @@ async fn try_send(port: u16, message: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[1..buf.len() - 2]).into_owned())
 }
 
-/// The messages waiting in a spool folder.
+/// The messages a spool folder received: waiting, or taken by a pass.
 fn spooled(dir: &std::path::Path) -> usize {
-    std::fs::read_dir(dir).map_or(0, |entries| {
-        entries
-            .filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".hl7"))
-            })
-            .count()
-    })
+    let count = |dir: &std::path::Path| {
+        std::fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .filter(|e| {
+                    e.as_ref()
+                        .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".hl7"))
+                })
+                .count()
+        })
+    };
+    count(dir) + count(&dir.join("processed"))
 }
 
 /// Deleting an MLLP source closes its port and the connections it had open:
