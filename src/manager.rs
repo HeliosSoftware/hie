@@ -523,6 +523,9 @@ impl SourceManager {
 
     fn halt(managed: &Managed) {
         managed.control.stopped.store(true, Ordering::Release);
+        // What listens stops now, not once the runner has finished its record:
+        // nothing is acknowledged for a source that was deleted or replaced.
+        managed.runner.source().stop_listening();
         managed.control.poke.notify_one();
     }
 

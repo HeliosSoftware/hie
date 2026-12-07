@@ -465,3 +465,313 @@ fn an_mllp_source_is_checked_on_resolve() {
         )
     );
 }
+
+/// An engine behind its API with no source yet, in its own folder. The
+/// manager is kept so its runners live as long as the test.
+struct Engine {
+    api: String,
+    http: reqwest::Client,
+    root: tempfile::TempDir,
+    _manager: Arc<hie::manager::SourceManager>,
+}
+
+async fn engine(python: &str) -> Engine {
+    let hfs = serve(
+        Router::new()
+            .route("/", post(batch))
+            .with_state(Urls::default()),
+    )
+    .await;
+    engine_with(python, &hfs).await
+}
+
+/// An engine as `engine` builds it, delivering to the FHIR server at `hfs`.
+async fn engine_with(python: &str, hfs: &str) -> Engine {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("transforms")).unwrap();
+    std::fs::copy(
+        repo().join("transforms/hl7_adt_patient.py"),
+        root.path().join("transforms/hl7_adt_patient.py"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("hie.yaml"),
+        format!("fhir_base_url: {hfs}\ndatabase: data/hie.db\npython: {python}\n"),
+    )
+    .unwrap();
+    let (config, feeds) = hie::config::load(&root.path().join("hie.yaml")).unwrap();
+    let (manager, state) =
+        hie::build(&config, feeds, &repo().join("hie_runtime"), None, None).unwrap();
+    Engine {
+        api: serve(hie::api::router(state)).await,
+        http: reqwest::Client::new(),
+        root,
+        _manager: manager,
+    }
+}
+
+fn free_port() -> u16 {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap().port()
+}
+
+fn mllp_definition(port: u16, spool: &str) -> Value {
+    json!({
+        "id": "adt", "name": "ADT over MLLP",
+        "source": {"type": "mllp", "listen": format!("127.0.0.1:{port}"), "spool": spool, "poll_seconds": 3600},
+        "transform": "transforms/hl7_adt_patient.py",
+    })
+}
+
+/// Whether the port reaches the wanted state, accepting connections or not,
+/// within `within`.
+async fn port_reaches(port: u16, accepting: bool, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let open = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok();
+        if open == accepting {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The acknowledgement of `message` on a new connection, or `None` when no
+/// one listens or the connection ends first.
+async fn try_send(port: u16, message: &str) -> Option<String> {
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    stream.write_all(&hl7::frame(message)).await.ok()?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.ends_with(&hl7::END) {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(String::from_utf8_lossy(&buf[1..buf.len() - 2]).into_owned())
+}
+
+/// The messages waiting in a spool folder.
+fn spooled(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".hl7"))
+            })
+            .count()
+    })
+}
+
+/// Deleting an MLLP source closes its port and the connections it had open:
+/// nothing acknowledges a message for a source that is gone.
+#[tokio::test]
+async fn deleting_an_mllp_source_closes_its_port_and_its_connections() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let e = engine(python).await;
+    let port = free_port();
+    let created = e
+        .http
+        .post(format!("{}/api/sources", e.api))
+        .json(&mllp_definition(port, "spool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert!(
+        port_reaches(port, true, std::time::Duration::from_secs(20)).await,
+        "the source never listened on {port}"
+    );
+    let mut held = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let ack = send(&mut held, A01).await;
+    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
+
+    let deleted = e
+        .http
+        .delete(format!("{}/api/sources/adt", e.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 204);
+    assert!(
+        port_reaches(port, false, std::time::Duration::from_secs(5)).await,
+        "127.0.0.1:{port} still accepts connections after the source was deleted"
+    );
+    // The connection opened before the delete is closed: a message sent on it
+    // is not acknowledged.
+    let _ = held.write_all(&hl7::frame(A08)).await;
+    let mut chunk = [0u8; 4096];
+    let answer =
+        tokio::time::timeout(std::time::Duration::from_secs(5), held.read(&mut chunk)).await;
+    assert!(
+        matches!(answer, Ok(Ok(0)) | Ok(Err(_))),
+        "a connection of the deleted source still answers: {answer:?}"
+    );
+    assert_eq!(spooled(&e.root.path().join("spool")), 1);
+}
+
+/// Replacing an MLLP source hands its port to the new definition: the old
+/// listener stops with the old runner, and the new one listens on the same
+/// address, spools where its definition says, and raises no `listener` alert.
+#[tokio::test]
+async fn replacing_an_mllp_source_hands_its_port_to_the_new_definition() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let e = engine(python).await;
+    let port = free_port();
+    let created = e
+        .http
+        .post(format!("{}/api/sources", e.api))
+        .json(&mllp_definition(port, "spool-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert!(
+        port_reaches(port, true, std::time::Duration::from_secs(20)).await,
+        "the source never listened on {port}"
+    );
+    let ack = try_send(port, A01).await.expect("an acknowledgement");
+    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
+    let (a, b) = (e.root.path().join("spool-a"), e.root.path().join("spool-b"));
+    assert_eq!(spooled(&a), 1);
+
+    let replaced = e
+        .http
+        .put(format!("{}/api/sources/adt", e.api))
+        .json(&mllp_definition(port, "spool-b"))
+        .send()
+        .await
+        .unwrap();
+    assert!(replaced.status().is_success(), "{}", replaced.status());
+    // Once the old runner has ended, the new one takes the port: what is sent
+    // from then on goes to the new spool.
+    let started = std::time::Instant::now();
+    while spooled(&b) == 0 {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "after the replace, messages still go to the old spool ({} there)",
+            spooled(&a)
+        );
+        let _ = try_send(port, A08).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let before = spooled(&a);
+    let ack = try_send(port, ORU).await.expect("an acknowledgement");
+    assert!(ack.ends_with("MSA|AA|MSG0003|\r"), "{ack}");
+    assert_eq!((spooled(&a), spooled(&b)), (before, 2));
+    let alerts: Value = e
+        .http
+        .get(format!("{}/api/alerts?source=adt", e.api))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listener: Vec<_> = alerts["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "listener")
+        .collect();
+    assert!(listener.is_empty(), "{listener:?}");
+}
+
+/// A FHIR server that holds every request until the test lets it answer, and
+/// says when the first one has arrived.
+#[derive(Clone)]
+struct Held {
+    arrived: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+async fn held_batch(State(held): State<Held>, Json(bundle): Json<Value>) -> Json<Value> {
+    held.arrived.notify_one();
+    let _permit = held.gate.acquire().await.unwrap();
+    let entries: Vec<Value> = bundle["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|_| json!({"response": {"status": "201 Created"}}))
+        .collect();
+    Json(json!({"resourceType": "Bundle", "type": "batch-response", "entry": entries}))
+}
+
+/// A source deleted while its runner waits on a delivery stops listening at
+/// once, not when the runner has finished that record.
+#[tokio::test]
+async fn an_mllp_source_deleted_during_a_delivery_stops_listening_at_once() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let held = Held {
+        arrived: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let hfs = serve(
+        Router::new()
+            .route("/", post(held_batch))
+            .with_state(held.clone()),
+    )
+    .await;
+    let e = engine_with(python, &hfs).await;
+    let port = free_port();
+    let created = e
+        .http
+        .post(format!("{}/api/sources", e.api))
+        .json(&mllp_definition(port, "spool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert!(
+        port_reaches(port, true, std::time::Duration::from_secs(20)).await,
+        "the source never listened on {port}"
+    );
+    let ack = try_send(port, A01).await.expect("an acknowledgement");
+    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
+    let checked = e
+        .http
+        .post(format!("{}/api/sources/adt/check-now", e.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checked.status(), 202);
+    tokio::time::timeout(std::time::Duration::from_secs(30), held.arrived.notified())
+        .await
+        .expect("the delivery never reached the FHIR server");
+
+    let deleted = e
+        .http
+        .delete(format!("{}/api/sources/adt", e.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 204);
+    assert!(
+        port_reaches(port, false, std::time::Duration::from_secs(5)).await,
+        "127.0.0.1:{port} still accepts connections while the deleted source's runner delivers"
+    );
+    held.gate.add_permits(1000);
+}
