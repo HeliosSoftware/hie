@@ -426,6 +426,9 @@ impl SourceManager {
             },
         );
         if let Some(p) = previous {
+            // A listener on the same address and spool goes on with the new
+            // definition, accepting while the old runner finishes.
+            runner.source().take_listener(&p.runner.source());
             Self::halt(&p);
         }
         let mut runners = self.runners.lock().expect("manager mutex");
@@ -913,6 +916,9 @@ impl SourceManager {
             return Err(ManagerError::NotFound(format!("source {id} not found")));
         };
         Self::halt(&managed);
+        // Answered once its port is closed and its connections ended: nothing
+        // is acknowledged for the source after the delete.
+        managed.runner.source().stop().await;
         let path = self.file_for(id);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;

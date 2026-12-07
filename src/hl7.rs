@@ -175,10 +175,15 @@ pub fn frame(message: &str) -> Vec<u8> {
 
 /// Listens for MLLP connections and writes every message to `spool` as its own
 /// file, acknowledging only once the file is on disk. A message that is not HL7
-/// is answered `AR` and not kept. Runs until `stop` completes; then the port is
-/// closed and every connection it accepted is ended before this returns, so a
-/// message that arrives later is not acknowledged.
-pub async fn serve(
+/// is answered `AR` and not kept.
+pub async fn serve(feed_id: String, listener: TcpListener, spool: PathBuf) {
+    serve_until(feed_id, listener, spool, std::future::pending()).await;
+}
+
+/// Serves as `serve` does until `stop` completes; then the port is closed and
+/// every connection it accepted is ended before this returns, so a message
+/// that arrives later is not acknowledged.
+pub(crate) async fn serve_until(
     feed_id: String,
     listener: TcpListener,
     spool: PathBuf,
@@ -204,7 +209,13 @@ pub async fn serve(
         };
         tracing::info!(feed = %feed_id, %peer, "MLLP connection");
         // Forget the connections that have ended.
-        while connections.try_join_next().is_some() {}
+        while let Some(ended) = connections.try_join_next() {
+            if let Err(e) = ended
+                && e.is_panic()
+            {
+                tracing::error!(feed = %feed_id, "an MLLP connection panicked: {e}");
+            }
+        }
         let (feed_id, spool, seq) = (feed_id.clone(), spool.clone(), seq.clone());
         connections.spawn(async move {
             if let Err(e) = connection(&feed_id, socket, &spool, &seq).await {

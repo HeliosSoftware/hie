@@ -610,12 +610,8 @@ async fn deleting_an_mllp_source_closes_its_port_and_its_connections() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), 204);
-    assert!(
-        port_reaches(port, false, std::time::Duration::from_secs(5)).await,
-        "127.0.0.1:{port} still accepts connections after the source was deleted"
-    );
-    // The connection opened before the delete is closed: a message sent on it
-    // is not acknowledged.
+    // Once the delete has answered, the connection opened before it is closed:
+    // a message sent on it is not acknowledged.
     let _ = held.write_all(&hl7::frame(A08)).await;
     let mut chunk = [0u8; 4096];
     let answer =
@@ -623,6 +619,12 @@ async fn deleting_an_mllp_source_closes_its_port_and_its_connections() {
     assert!(
         matches!(answer, Ok(Ok(0)) | Ok(Err(_))),
         "a connection of the deleted source still answers: {answer:?}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "127.0.0.1:{port} still accepts connections after the source was deleted"
     );
     assert_eq!(spooled(&e.root.path().join("spool")), 1);
 }
@@ -762,6 +764,7 @@ async fn an_mllp_source_deleted_during_a_delivery_stops_listening_at_once() {
         .await
         .expect("the delivery never reached the FHIR server");
 
+    let asked = std::time::Instant::now();
     let deleted = e
         .http
         .delete(format!("{}/api/sources/adt", e.api))
@@ -770,8 +773,130 @@ async fn an_mllp_source_deleted_during_a_delivery_stops_listening_at_once() {
         .unwrap();
     assert_eq!(deleted.status(), 204);
     assert!(
-        port_reaches(port, false, std::time::Duration::from_secs(5)).await,
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
         "127.0.0.1:{port} still accepts connections while the deleted source's runner delivers"
     );
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(5),
+        "the delete took {:?}",
+        asked.elapsed()
+    );
     held.gate.add_permits(1000);
+}
+
+/// A replace that keeps the address and the spool keeps the listener: a
+/// message is acknowledged while the old runner still waits on a delivery, and
+/// the new runner, once it runs, raises no `listener` alert.
+#[tokio::test]
+async fn a_replace_that_keeps_the_address_and_spool_keeps_listening() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let held = Held {
+        arrived: Arc::default(),
+        gate: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let hfs = serve(
+        Router::new()
+            .route("/", post(held_batch))
+            .with_state(held.clone()),
+    )
+    .await;
+    let e = engine_with(python, &hfs).await;
+    let port = free_port();
+    let created = e
+        .http
+        .post(format!("{}/api/sources", e.api))
+        .json(&mllp_definition(port, "spool"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert!(
+        port_reaches(port, true, std::time::Duration::from_secs(20)).await,
+        "the source never listened on {port}"
+    );
+    let ack = try_send(port, A01).await.expect("an acknowledgement");
+    assert!(ack.ends_with("MSA|AA|MSG0001|\r"), "{ack}");
+    let checked = e
+        .http
+        .post(format!("{}/api/sources/adt/check-now", e.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checked.status(), 202);
+    tokio::time::timeout(std::time::Duration::from_secs(30), held.arrived.notified())
+        .await
+        .expect("the delivery never reached the FHIR server");
+
+    let mut renamed = mllp_definition(port, "spool");
+    renamed["name"] = json!("ADT over MLLP, renamed");
+    let replaced = e
+        .http
+        .put(format!("{}/api/sources/adt", e.api))
+        .json(&renamed)
+        .send()
+        .await
+        .unwrap();
+    assert!(replaced.status().is_success(), "{}", replaced.status());
+    // The old runner still waits on its delivery; the port still answers.
+    let ack = try_send(port, A08)
+        .await
+        .expect("no acknowledgement while the old runner finishes");
+    assert!(ack.ends_with("MSA|AA|MSG0002|\r"), "{ack}");
+
+    held.gate.add_permits(1000);
+    // A check the new runner's pass answers: that pass started the source.
+    let check = e
+        .http
+        .post(format!("{}/api/sources/adt/check-now", e.api))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["check_id"]
+        .as_i64()
+        .unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let v: Value = e
+            .http
+            .get(format!("{}/api/checks/{check}", e.api))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["status"] != "pending" {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the check was not answered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let ack = try_send(port, ORU).await.expect("an acknowledgement");
+    assert!(ack.ends_with("MSA|AA|MSG0003|\r"), "{ack}");
+    let alerts: Value = e
+        .http
+        .get(format!("{}/api/alerts?source=adt", e.api))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listener: Vec<_> = alerts["alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "listener")
+        .collect();
+    assert!(listener.is_empty(), "{listener:?}");
 }
