@@ -610,14 +610,10 @@ pub(super) fn register(r: &mut Registry) {
                 cx.drop_file(&hie, "slow", "inbox/slow/many.ndjson", &patients(&refs)).await?;
                 let load = wait_load(&cx, &hie, "slow", "many.ndjson", Duration::from_secs(30)).await?;
                 cx.check_eq("delivery.rest.overlap.sent", load["sent"].as_i64(), Some(250))?;
-                let at: Vec<i64> = hfs
-                    .batches()
-                    .iter()
-                    .filter_map(|r| chrono::DateTime::parse_from_rfc3339(&r.at).ok())
-                    .map(|t| t.timestamp_millis())
-                    .collect();
-                // Each resource says when it was transformed: the first batch
-                // reached HFS well before the last record was transformed.
+                let at: Vec<i64> = hfs.batches().iter().map(|r| r.mono_ms).collect();
+                // Each resource says when it was transformed, on the same
+                // monotonic clock: the first batch reached HFS well before
+                // the last record was transformed.
                 let last_transformed = hfs
                     .ledger()
                     .values()

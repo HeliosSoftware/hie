@@ -386,6 +386,9 @@ fn superseded(repo: &Path) -> Result<()> {
         if c.summary.trim().is_empty() {
             bail!("capability {} has no summary", c.id);
         }
+        if let Some(p) = c.profiles.iter().find(|p| Profile::parse(p).is_none()) {
+            bail!("capability {} names an unknown profile {p}", c.id);
+        }
         for f in &c.supersedes {
             if !repo.join(f).exists() {
                 bail!("capability {} supersedes {f}, which does not exist", c.id);

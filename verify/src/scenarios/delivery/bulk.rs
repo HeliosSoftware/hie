@@ -885,8 +885,23 @@ pub(super) fn register(r: &mut Registry) {
                     .await?;
                 let first = ndjson(&[json!({"resourceType": "Patient", "id": "sn1"})]);
                 cx.drop_file(&hie, "sn", "inbox/sn/d.ndjson", &first).await?;
-                cx.wait_loads_settled(&hie, "sn", 1, Duration::from_secs(25))
+                let settled = cx
+                    .wait_loads_settled(&hie, "sn", 1, Duration::from_secs(25))
                     .await?;
+                // The load settles before its file is archived: the second
+                // drop waits for the first to leave the inbox.
+                let archived = format!(
+                    "inbox/sn/processed/{}-d.ndjson",
+                    settled[0]["id"].as_i64().unwrap_or_default()
+                );
+                {
+                    let h = hie.clone();
+                    cx.wait_until("the first drop archived", SETTLE, move || {
+                        let (h, a) = (h.clone(), archived.clone());
+                        async move { Ok(h.exists(&a).await.then_some(())) }
+                    })
+                    .await?;
+                }
                 let second = ndjson(&[json!({"resourceType": "Patient", "id": "sn2"})]);
                 cx.drop_file(&hie, "sn", "inbox/sn/d.ndjson", &second).await?;
                 hie.check_now("sn").await?;

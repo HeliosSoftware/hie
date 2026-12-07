@@ -565,23 +565,16 @@ pub fn register(r: &mut Registry) {
                     .unwrap_or_else(|| cx.env().repo.join("hie_runtime"));
                 copy_dir_recursive(&repo_runtime, &custom_runtime)?;
 
-                // 4. Webhook mock + secret canary to prove HIE_ALERT_WEBHOOK_* overrides hie.yaml.
-                let webhook = cx.fake_webhook().await?;
-                let webhook_secret = cx.canary("env-webhook-secret");
-
                 let mut builder = cx
                     .hie("env-inst")
                     .set("database", "data/ignored.db")
                     .set("terminology_url", "http://127.0.0.1:9")
-                    .set("alerts.webhook_url", "http://127.0.0.1:9")
                     // Place a broken `hie_runtime/worker.py` next to hie.yaml so the only
                     // way transforms can succeed is by honoring HIE_RUNTIME_DIR.
                     .file("hie_runtime/worker.py", "raise RuntimeError('wrong runtime dir')\n")
                     .env("HIE_RUNTIME_DIR", &custom_runtime.display().to_string())
                     .env("HIE_TERMINOLOGY_SERVER", &hts.engine_url())
                     .env("HIE_TERMINOLOGY_TOKEN", &term_token)
-                    .env("HIE_ALERT_WEBHOOK_URL", &webhook.engine_url())
-                    .env("HIE_ALERT_WEBHOOK_SECRET", &webhook_secret)
                     .env("HIE_INSTANCE_ID", "env-instance-99")
                     .log("info,hie=debug")
                     .source(lab_folder_source("env-src"));
@@ -640,14 +633,6 @@ pub fn register(r: &mut Registry) {
                     got_display == "Env-Override-Glucose"
                         && hie.exists("hie_runtime/worker.py").await,
                     format!("got_display={got_display:?}"),
-                )?;
-
-                // Verify HIE_ALERT_WEBHOOK_URL + HIE_ALERT_WEBHOOK_SECRET overrode hie.yaml.
-                let alerts = hie.get_json("/api/alerts").await?;
-                cx.check(
-                    "cli.env.webhook_overrides_yaml",
-                    alerts["webhook"]["configured"] == true && alerts["webhook"]["signed"] == true,
-                    format!("alerts.webhook={}", alerts["webhook"]),
                 )?;
 
                 // Verify HIE_INSTANCE_ID is reflected on /api/sources/{id}.

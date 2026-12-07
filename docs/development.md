@@ -36,7 +36,7 @@ They are skipped if no Python 3.9+ is found; set `HIE_TEST_PYTHON` to point at o
 
 ### Black-box verification
 
-`cargo verify` builds `hie` and checks it from the outside only: it starts the binary (or the image) with source definitions, files, API calls, signals and stand-in servers, and judges it by what it answers, sends, logs and stores. It runs the `core` tier, then checks that every capability in `verify/capabilities.toml` was proven. It does not depend on the engine crate, so moving code inside `src/` does not break it; a change in behaviour does. Use it before and after a refactor:
+`cargo verify` builds `hie` and checks it from the outside only: it starts the binary (or the image) with source definitions, files, API calls, signals and stand-in servers, and judges it by what it answers, sends, logs and stores. It runs the `core` tier, then checks that every capability that tier runs whole was proven (`cargo verify run --tier full` checks the whole catalog in `verify/capabilities.toml`). It does not depend on the engine crate, so moving code inside `src/` does not break it; a change in behaviour does. Use it before and after a refactor:
 
 ```sh
 cargo verify                                   # core tier on SQLite, then coverage

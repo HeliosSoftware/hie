@@ -68,6 +68,14 @@ pub struct FakeS3 {
     pub access: Arc<Mutex<Access>>,
 }
 
+/// `LastModified` for a new object: a few seconds in the past. A host
+/// whose wall clock is stepped back (a VM's time sync) would otherwise show
+/// the engine an object from its future, which it treats as too young to
+/// take; real S3 stamps objects with its own, steady clock.
+fn stamp() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() - chrono::Duration::seconds(5)
+}
+
 impl FakeS3 {
     pub async fn start(
         name: &str,
@@ -113,7 +121,7 @@ impl FakeS3 {
     }
 
     pub fn put_object(&self, key: &str, bytes: impl Into<Bytes>) {
-        self.put_object_at(key, bytes, chrono::Utc::now());
+        self.put_object_at(key, bytes, stamp());
     }
 
     pub fn put_object_at(
@@ -409,7 +417,7 @@ fn serve(state: &Mutex<S3State>, access: &Mutex<Access>, bucket: &str, req: &Req
                         st.objects.insert(
                             key,
                             Object {
-                                last_modified: now,
+                                last_modified: stamp(),
                                 ..o
                             },
                         );
@@ -432,7 +440,7 @@ fn serve(state: &Mutex<S3State>, access: &Mutex<Access>, bucket: &str, req: &Req
                     key,
                     Object {
                         bytes: req.body.clone(),
-                        last_modified: chrono::Utc::now(),
+                        last_modified: stamp(),
                         etag: etag.clone(),
                     },
                 );

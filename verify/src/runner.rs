@@ -574,8 +574,12 @@ pub fn default_jobs() -> usize {
         .min(8)
 }
 
+/// Where a run's results go for `coverage`. `HIE_VERIFY_RESULTS_DIR` moves
+/// them (`mutate` does, so a mutant's passes never count as coverage).
 pub fn results_path(repo: &std::path::Path, tag: &str) -> PathBuf {
-    repo.join("target/hie-verify/results")
+    std::env::var_os("HIE_VERIFY_RESULTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("target/hie-verify/results"))
         .join(format!("{tag}.json"))
 }
 

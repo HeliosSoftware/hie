@@ -605,16 +605,16 @@ pub(super) fn register(r: &mut Registry) {
                 let done = wait_closed(&cx, &hie, id, SETTLE).await?;
                 cx.check_eq("delivery.manifest.poll_faults.settled", done["status"].clone(), json!("done"))?;
                 // The alert is cleared right after the load settles, in a
-                // step of its own.
+                // step of its own: the same alert, kept with its clearing.
                 let h = hie.clone();
+                let alert_id = alert["id"].clone();
                 cx.wait_until("the delivery alert cleared", SETTLE, move || {
-                    let h = h.clone();
+                    let (h, alert_id) = (h.clone(), alert_id.clone());
                     async move {
                         let alerts = source_alerts(&h, "mq").await?;
                         Ok(alerts
                             .iter()
-                            .filter(|a| a["kind"] == "delivery")
-                            .all(|a| !a["cleared_at"].is_null())
+                            .any(|a| a["id"] == alert_id && !a["cleared_at"].is_null())
                             .then_some(()))
                     }
                 })

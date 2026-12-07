@@ -1826,6 +1826,24 @@ fn webhook(r: &mut Registry) {
                 let all = wait_alerts(&cx, &hie, "the first alert", |a| !of_kind(a, "rejected_records").is_empty()).await?;
                 let x = of_kind(&all, "rejected_records")[0]["id"].as_i64().unwrap_or(0);
                 wait_attempts(&cx, &wa, "the first attempt at A", 1).await?;
+                // The engine records the attempt after A answers: restart
+                // only once it is stored.
+                {
+                    let h = hie.clone();
+                    cx.wait_until("attempt 1 at A recorded", Duration::from_secs(20), move || {
+                        let h = h.clone();
+                        async move {
+                            let v = h.get_json("/api/alerts?limit=1000").await?;
+                            let recorded = v["alerts"].as_array().is_some_and(|a| {
+                                a.iter().any(|a| {
+                                    a["id"] == x && a["webhook"]["attempts"].as_i64().unwrap_or(0) >= 1
+                                })
+                            });
+                            Ok(recorded.then_some(()))
+                        }
+                    })
+                    .await?;
+                }
                 // Now at URL B: X waits for A.
                 set_alerts(&hie, Some(&wb.engine_url()), Some(&s1), 6000);
                 hie.restart().await?;

@@ -1073,6 +1073,19 @@ async fn process_hygiene(cx: &Ctx, s: &crate::registry::Scenario, v: &mut Vec<Vi
                     format!("{}: exited on its own with {:?}", h.name(), e.code),
                 ));
             }
+            // Found ended while the scenario still used it: whatever the
+            // status, the observations after it were never read.
+            if e.how == "died" && !s.allows(&Allow::NonZeroExit) {
+                v.push(Violation::new(
+                    "process_hygiene",
+                    format!(
+                        "{}: ended on its own with {:?}/{:?} while the scenario still used it",
+                        h.name(),
+                        e.code,
+                        e.signal
+                    ),
+                ));
+            }
         }
         if h.is_container() {
             continue;
@@ -1183,6 +1196,8 @@ pub fn processes_under(dir: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     let me = std::process::id();
     let Ok(rd) = std::fs::read_dir("/proc") else {
+        // Not a vacuous pass: without /proc nothing here can be checked.
+        out.push("/proc cannot be read: this check needs Linux".to_string());
         return out;
     };
     for e in rd.flatten() {

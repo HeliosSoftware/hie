@@ -515,6 +515,17 @@ pub fn register(r: &mut Registry) {
                     async move { Ok(signers(&b).iter().any(|s| s == "AKIDSECOND").then_some(())) }
                 })
                 .await?;
+                // Requests of later passes too, not just the first one.
+                let b = bucket.clone();
+                cx.wait_until("later passes signing", Duration::from_secs(20), move || {
+                    let b = b.clone();
+                    async move {
+                        let s = signers(&b);
+                        let first = s.iter().position(|x| x == "AKIDSECOND").unwrap_or(s.len());
+                        Ok((s.len() >= first + 3).then_some(()))
+                    }
+                })
+                .await?;
                 let s = signers(&bucket);
                 let first_new = s.iter().position(|x| x == "AKIDSECOND").unwrap_or(0);
                 cx.check(

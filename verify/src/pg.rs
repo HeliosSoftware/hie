@@ -110,21 +110,21 @@ impl Pg {
         ))
         .await
         .context("creating the scenario's database")?;
-        Ok(self.url_for(&name))
+        self.url_for(&name)
     }
 
-    pub fn url_for(&self, db: &str) -> String {
-        match self.admin_url.rsplit_once('/') {
-            Some((base, _)) => format!("{base}/{db}"),
-            None => self.admin_url.clone(),
-        }
+    /// The admin URL with its database replaced by `db`; its options
+    /// (`sslmode`, `application_name`, ...) are kept.
+    pub fn url_for(&self, db: &str) -> Result<String> {
+        let mut u = url::Url::parse(&self.admin_url).context("reading the PostgreSQL admin URL")?;
+        u.set_path(&format!("/{db}"));
+        Ok(u.to_string())
     }
 
     pub async fn drop_db(&self, url: &str) {
-        let Some(name) = url
-            .rsplit('/')
-            .next()
-            .map(|s| s.split('?').next().unwrap_or(s).to_string())
+        let Some(name) = url::Url::parse(url)
+            .ok()
+            .map(|u| u.path().trim_start_matches('/').to_string())
         else {
             return;
         };

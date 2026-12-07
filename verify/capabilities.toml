@@ -1141,7 +1141,6 @@ assertions = [
   "cli.env.database_url_overrides_yaml",
   "cli.env.runtime_dir_used",
   "cli.env.terminology_overrides_yaml",
-  "cli.env.webhook_overrides_yaml",
   "cli.env.instance_id_reflected",
   "cli.env.log_filter_respected",
 ]

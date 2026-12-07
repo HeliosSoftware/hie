@@ -2922,7 +2922,7 @@ fn fhir_server(r: &mut Registry) {
     r.add(
         scn!("sources.fhir_server.since_and_max_pages")
             .caps(&["sources.fhir_server.pull"])
-            .about("since sets where a source starts; max_pages bounds a pass, the rest waits for the next")
+            .about("since sets where a source starts; max_pages bounds a pass, and a pass cut with pages left holds back the resources sharing the newest lastUpdated it read for the next")
             .run(|cx| async move {
                 let f = cx.fake_source_fhir(SourceAuth::Open).await?;
                 let hfs = cx.fake_hfs().await?;
@@ -2951,9 +2951,11 @@ fn fhir_server(r: &mut Registry) {
                 cx.check_eq(
                     "sources.fhir_server.since_respected",
                     by_pass,
+                    // The first pass reads s3 and s4 and stops with a page
+                    // left: s4, the newest it read, waits with s5.
                     vec![
-                        vec!["s3".to_string(), "s4".to_string()],
-                        vec!["s5".to_string()],
+                        vec!["s3".to_string()],
+                        vec!["s4".to_string(), "s5".to_string()],
                     ],
                 )?;
                 let mut seen = cursors(&f, "Patient");
@@ -2963,7 +2965,7 @@ fn fhir_server(r: &mut Registry) {
                     seen,
                     vec![
                         Some(format!("gt{}", at(2))),
-                        Some(format!("gt{}", at(4))),
+                        Some(format!("gt{}", at(3))),
                         Some(format!("gt{}", at(5))),
                     ],
                 )?;
@@ -3351,6 +3353,7 @@ fn fhir_server(r: &mut Registry) {
                 cx.check(
                     "sources.test.fhir_server_requests",
                     paths.first().map(String::as_str) == Some("/metadata")
+                        && paths.len() >= 3
                         && paths.iter().skip(1).all(|p| p.contains("_sort=-_lastUpdated") && p.contains("_count=1")),
                     format!("requests {paths:?}"),
                 )?;
@@ -3440,7 +3443,7 @@ fn fhir_server(r: &mut Registry) {
     r.add(
         scn!("sources.fhir_server.equal_timestamp_cut")
             .caps(&["sources.fhir_server.pull"])
-            .about("resources sharing one lastUpdated across a max_pages cut all arrive in later passes")
+            .about("resources sharing one lastUpdated across a max_pages cut come whole in one pass; the pages after them still wait for the next passes")
             .run(|cx| async move {
                 let f = cx.fake_source_fhir(SourceAuth::Open).await?;
                 let hfs = cx.fake_hfs().await?;
@@ -3451,24 +3454,27 @@ fn fhir_server(r: &mut Registry) {
                 )
                 .await?;
                 idle(&cx, &hie, "pull").await?;
+                // Pages of two: tie1 tie2 | tie3 n2 | n3 n4. The first page
+                // shares one instant, so the first pass reads on until it
+                // ends, then stops with a page left and holds back n2.
                 for id in ["tie1", "tie2", "tie3"] {
                     f.add("Patient", id, &at(1));
                 }
-                settle(&cx, &hie, "pull", 1).await?;
-                // Two more passes: enough for the third resource, a page later.
-                check(&cx, &hie, "pull").await?;
-                check(&cx, &hie, "pull").await?;
-                settle(&cx, &hie, "pull", 1).await?;
-                let mut got = Vec::new();
-                for l in loads_of(&hie, "pull").await? {
-                    got.extend(record_ids(&hie, &l).await?);
+                for n in 2..=4 {
+                    f.add("Patient", &format!("n{n}"), &at(n));
                 }
-                got.sort();
-                got.dedup();
+                let loads = settle(&cx, &hie, "pull", 3).await?;
+                let mut ordered = loads.clone();
+                ordered.sort_by_key(|l| l["id"].as_i64());
+                let mut by_pass = Vec::new();
+                for l in &ordered {
+                    by_pass.push(record_ids(&hie, l).await?);
+                }
+                let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
                 cx.check_eq(
                     "sources.fhir_server.tied_all_arrive",
-                    got,
-                    vec!["tie1".to_string(), "tie2".to_string(), "tie3".to_string()],
+                    by_pass,
+                    vec![s(&["tie1", "tie2", "tie3"]), s(&["n2"]), s(&["n3", "n4"])],
                 )?;
                 Ok(())
             }),

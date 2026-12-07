@@ -1242,8 +1242,20 @@ fn stores(r: &mut Registry) {
                     !hie.path("data/hie.db").exists(),
                     "data/hie.db was created although HIE_DATABASE_URL is set",
                 )?;
-                let n = pg_count(&url, "SELECT COUNT(*) FROM files WHERE feed_id = 'pgs'").await?;
-                cx.check_eq("ingest.store.rows_in_postgres", n, 1)?;
+                // The layout of the store is not a contract: the database
+                // gained tables, and the API lists the load from it.
+                let tables = pg_count(
+                    &url,
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
+                )
+                .await?;
+                let listed = hie.get_json("/api/sources/pgs/loads").await?;
+                let loads = listed["loads"].as_array().map(Vec::len).unwrap_or(0);
+                cx.check(
+                    "ingest.store.rows_in_postgres",
+                    tables > 0 && loads == 1,
+                    format!("{tables} table(s) in the database, {loads} load(s) listed"),
+                )?;
                 Ok(())
             }),
     );

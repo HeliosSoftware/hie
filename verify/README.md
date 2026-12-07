@@ -26,7 +26,7 @@ no libfaketime, a binary that does not build).
 
 ## Requirements
 
-- Linux or macOS with the Rust toolchain of the repository.
+- Linux with the Rust toolchain of the repository (the tool reads `/proc` and controls the engine's clock with `libfaketime`).
 - `python3` 3.9 or newer (the engine's transform runtime).
 - `libfaketime` (package `faketime` or `libfaketime`) for scenarios that move
   the engine's clock.
@@ -89,7 +89,7 @@ and its artifacts:
 ```
 FAIL  lifecycle.lease.clean_stop_releases                        postgres    10722 ms
       [assertion] lifecycle.lease.released_on_clean_stop: 10 s after a's clean stop, b sees the lease as {"mine":false,"owner":"hv-a",...} (verify/src/scenarios/lifecycle.rs:995)
-      at verify/src/scenarios/lifecycle.rs:995
+      at verify/src/scenarios/lifecycle.rs:979
       repro: cargo verify run --binary /abs/path/hie --keep --scenario lifecycle.lease.clean_stop_releases --profile postgres
       artifacts: target/hie-verify/runs/<run>/lifecycle_lease_clean_stop_releases.postgres.0/artifacts
 ```

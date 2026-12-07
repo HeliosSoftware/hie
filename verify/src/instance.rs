@@ -458,8 +458,15 @@ impl Hie {
         }
     }
 
-    /// The exit status if the process has ended (recording it once).
+    /// The exit status if the process has ended (recording it once). For a
+    /// scenario that expects the process to end.
     pub async fn exited(&self) -> Option<Option<i32>> {
+        self.reap_as("exited").await
+    }
+
+    /// Records an ended process as `how`: `exited` when the scenario waits
+    /// for the end, `died` when it is found ended while still in use.
+    async fn reap_as(&self, how: &'static str) -> Option<Option<i32>> {
         let mut guard = self.inner.proc.lock().await;
         match guard.as_mut() {
             Some(Proc::Local(child)) => match child.try_wait() {
@@ -467,7 +474,7 @@ impl Hie {
                     use std::os::unix::process::ExitStatusExt;
                     self.inner.log.drained(Duration::from_secs(2)).await;
                     let rec = ExitRec {
-                        how: "exited",
+                        how,
                         code: status.code(),
                         signal: status.signal(),
                         took: Duration::ZERO,
@@ -485,7 +492,7 @@ impl Hie {
                 } else {
                     let code = docker::wait_exit(id, 5).await;
                     self.inner.exits.lock().unwrap().push(ExitRec {
-                        how: "exited",
+                        how,
                         code,
                         signal: None,
                         took: Duration::ZERO,
@@ -502,7 +509,7 @@ impl Hie {
     }
 
     pub async fn is_running(&self) -> bool {
-        self.exited().await.is_none()
+        self.reap_as("died").await.is_none()
     }
 
     /// The container id of an instance running from an image.

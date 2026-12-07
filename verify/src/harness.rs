@@ -575,10 +575,14 @@ impl Ctx {
             let mut last_err = None;
             let mut delay = Duration::from_millis(20);
             loop {
-                match probe().await {
-                    Ok(Some(v)) => return Ok(v),
-                    Ok(None) => {}
-                    Err(e) => last_err = Some(format!("{e:#}")),
+                // A probe still running at the deadline does not count: a
+                // condition met only after it is not met in time.
+                let left = deadline.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(left, probe()).await {
+                    Ok(Ok(Some(v))) => return Ok(v),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => last_err = Some(format!("{e:#}")),
+                    Err(_) => last_err = Some("a probe was still running at the deadline".into()),
                 }
                 if Instant::now() >= deadline {
                     let mut msg = format!("timed out after {limit:?} waiting for {what}");
@@ -590,7 +594,8 @@ impl Ctx {
                         .at(format!("{}:{}", loc.file(), loc.line()))
                         .into());
                 }
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(delay.min(deadline.saturating_duration_since(Instant::now())))
+                    .await;
                 delay = (delay * 2).min(Duration::from_millis(200));
             }
         }
@@ -715,7 +720,11 @@ impl FakeClock {
     pub fn set(&self, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
         let offset = at - chrono::Utc::now();
         let secs = offset.num_milliseconds() as f64 / 1000.0;
-        std::fs::write(&self.file, format!("{secs:+.3}s\n"))?;
+        // The engine reads the file on every clock call: it must never see
+        // it empty, so the new offset replaces it whole.
+        let tmp = self.file.with_extension("rc.tmp");
+        std::fs::write(&tmp, format!("{secs:+.3}s\n"))?;
+        std::fs::rename(&tmp, &self.file)?;
         Ok(())
     }
 

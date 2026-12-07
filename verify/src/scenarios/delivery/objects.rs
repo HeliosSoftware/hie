@@ -444,7 +444,10 @@ pub(super) fn register(r: &mut Registry) {
                 let local = files_under(&hie, "data/bulk");
                 cx.check(
                     "delivery.bulk.objects.store_staged.engine_keeps_nothing",
-                    entry_ids.len() == 2 && served.iter().all(|s| *s == 404) && local.is_empty(),
+                    entry_ids.len() == 2
+                        && served.len() == 2
+                        && served.iter().all(|s| *s == 404)
+                        && local.is_empty(),
                     format!("file route {served:?}; data/bulk holds {local:?}"),
                 )?;
 
@@ -679,7 +682,7 @@ pub(super) fn register(r: &mut Registry) {
                     "delivery.bulk.objects.unshareable.never_served",
                     hfs.manifest_kickoffs().len() == 2
                         && !all_urls.iter().any(|u| u.ends_with(&format!("/files/{id}")))
-                        && engine_file_statuses(&hie, &hfs, &[id]).await?.iter().all(|s| *s == 404),
+                        && engine_file_statuses(&hie, &hfs, &[id]).await? == [404],
                     format!("manifest URLs {all_urls:?}"),
                 )?;
                 cx.check_eq(

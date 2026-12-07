@@ -288,9 +288,19 @@ async fn real_main() -> Result<i32> {
         Some(Cmd::Diff(d)) => diff_cmd(&repo, cli.sel, d).await,
         Some(Cmd::Upgrade(u)) => upgrade_cmd(&repo, cli.sel, u).await,
         Some(Cmd::Coverage(c)) => {
-            let profiles = c
-                .profiles
-                .map(|p| p.split(',').map(str::to_string).collect::<Vec<_>>());
+            let profiles = match c.profiles {
+                None => None,
+                Some(list) => {
+                    let mut names = Vec::new();
+                    for n in list.split(',').map(str::trim) {
+                        if Profile::parse(n).is_none() {
+                            anyhow::bail!("unknown profile {n:?} in --profiles");
+                        }
+                        names.push(n.to_string());
+                    }
+                    Some(names)
+                }
+            };
             coverage::run(
                 &repo,
                 coverage::Check {
@@ -352,10 +362,14 @@ fn profiles_of(sel: &Selection, tier: Tier) -> Result<Vec<Profile>> {
     if names.is_empty() {
         return Ok(tier.profiles().to_vec());
     }
-    names
-        .iter()
-        .map(|n| Profile::parse(n).with_context(|| format!("unknown profile {n}")))
-        .collect()
+    let mut out: Vec<Profile> = Vec::new();
+    for n in &names {
+        let p = Profile::parse(n).with_context(|| format!("unknown profile {n}"))?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(out)
 }
 
 fn matches_id(patterns: &[String], id: &str) -> bool {
@@ -392,10 +406,16 @@ pub fn select(
             let chosen = if explicit {
                 s.profiles.contains(p)
             } else if !sel.profiles.is_empty() || sel.backend.is_some() {
-                s.profiles.contains(p)
-                    && (tier == Tier::Full
-                        || s.selected(tier, Profile::Sqlite)
-                        || s.selected(Tier::Full, *p))
+                // A profile of the tier narrows it; any other profile runs
+                // its whole `full` set (or, outside `full`, every scenario
+                // that runs on it).
+                if tier.profiles().contains(p) {
+                    s.selected(tier, *p)
+                } else if Tier::Full.profiles().contains(p) {
+                    s.selected(Tier::Full, *p)
+                } else {
+                    s.profiles.contains(p)
+                }
             } else {
                 s.selected(tier, *p)
             };

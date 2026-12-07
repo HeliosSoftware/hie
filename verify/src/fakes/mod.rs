@@ -33,6 +33,18 @@ use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde_json::Value;
 
+/// Milliseconds of `CLOCK_MONOTONIC`: shared by every process on the host,
+/// never stepped.
+pub fn monotonic_ms() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for clock_gettime to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
+}
+
 /// One request a stand-in received, as received.
 #[derive(Clone, Debug, Serialize)]
 pub struct Req {
@@ -53,6 +65,10 @@ pub struct Req {
     /// would stretch or shrink them.
     #[serde(skip)]
     pub received: Instant,
+    /// The same instant as milliseconds of Linux's `CLOCK_MONOTONIC`, which
+    /// other processes read too (Python's `time.monotonic_ns()`).
+    #[serde(skip)]
+    pub mono_ms: i64,
     #[serde(skip)]
     pub fd: i32,
 }
@@ -547,6 +563,7 @@ async fn serve_one(
         body,
         at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         received: Instant::now(),
+        mono_ms: monotonic_ms(),
         fd,
     };
     journal.push(r.clone());

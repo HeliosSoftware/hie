@@ -505,8 +505,18 @@ pub fn evaluate(
     let mut by_lane: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
     for rep in reports {
         let lane = rep.tier.clone().unwrap_or_default();
+        // A retry or a soak keeps every attempt: a pair that failed once in
+        // a report proves nothing there, whatever its other attempts did.
+        let failed: BTreeSet<(&str, &str)> = rep
+            .results
+            .iter()
+            .filter(|r| r.status != Status::Pass)
+            .map(|r| (r.scenario.as_str(), r.profile.as_str()))
+            .collect();
         for r in &rep.results {
-            if r.status != Status::Pass {
+            if r.status != Status::Pass
+                || failed.contains(&(r.scenario.as_str(), r.profile.as_str()))
+            {
                 continue;
             }
             for cap in &r.capabilities {
