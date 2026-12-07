@@ -392,3 +392,225 @@ fn incomplete_settings_are_refused_and_absent_ones_mean_anonymous() {
         unsafe { std::env::remove_var(v) };
     }
 }
+
+/// What the stand-ins of a bulk poll saw: which host, which path, with which bearer.
+#[derive(Default)]
+struct Polled {
+    /// `name` to base URL of each stand-in.
+    urls: std::collections::HashMap<&'static str, String>,
+    /// `(name, path and query, bearer)` of every request, in order.
+    seen: Vec<(&'static str, String, Option<String>)>,
+}
+
+/// One stand-in of a bulk poll, `name` among `fhir` (the FHIR base), `status`
+/// (where the status URL is) and `store` (a pre-signed object store).
+async fn polled(
+    State((name, p)): State<(&'static str, Arc<Mutex<Polled>>)>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut p = p.lock().unwrap();
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    let target = uri
+        .path_and_query()
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    p.seen.push((name, target, bearer.clone()));
+    let (fhir, status, store) = (&p.urls["fhir"], &p.urls["status"], &p.urls["store"]);
+    let redirect =
+        |to: String| (StatusCode::TEMPORARY_REDIRECT, [("location", to)]).into_response();
+    match (name, uri.path()) {
+        ("status", "/status") => Json(json!({
+            "output": [
+                {"type": "Patient", "url": format!("{fhir}/receipts/1")},
+                {"type": "Patient", "url": format!("{status}/receipts/2")},
+                {"type": "Patient", "url": format!("{store}/signed/3?X-Amz-Signature=abc")},
+                {"type": "Patient", "url": format!("{status}/moved/4")},
+                {"type": "Patient", "url": format!("{status}/moved/6")},
+            ],
+            "outcome": [{"type": "OperationOutcome", "url": format!("{store}/signed/errors?X-Amz-Signature=def")}],
+            "link": [{"relation": "next", "url": format!("{store}/pages/2?X-Amz-Signature=ghi")}],
+        }))
+        .into_response(),
+        ("store", "/pages/2") => Json(json!({
+            "output": [{"type": "Patient", "url": format!("{status}/receipts/5")}],
+        }))
+        .into_response(),
+        ("status", "/expired") => Json(json!({
+            "output": [],
+            "link": [{"relation": "next", "url": format!("{store}/pages/expired?X-Amz-Signature=jkl")}],
+        }))
+        .into_response(),
+        ("store", "/pages/expired") => StatusCode::FORBIDDEN.into_response(),
+        ("status", "/moved/4") => redirect(format!("{store}/signed/4?X-Amz-Signature=mno")),
+        ("status", "/moved/6") => redirect(format!("{fhir}/receipts/6")),
+        // The FHIR server names its status URL, or sends the status request
+        // on to the store, which sends it on within itself and names one of
+        // its own.
+        ("fhir", "/direct/$bulk-submit-status") => (
+            StatusCode::ACCEPTED,
+            [("content-location", format!("{status}/status"))],
+        )
+            .into_response(),
+        ("fhir", "/fhir/$bulk-submit-status") => redirect(format!("{store}/status-request")),
+        ("store", "/status-request") => redirect(format!("{store}/status-request/2")),
+        ("store", "/status-request/2") => (
+            StatusCode::ACCEPTED,
+            [("content-location", format!("{store}/pages/stolen"))],
+        )
+            .into_response(),
+        // The FHIR server's own receipts need the token.
+        ("fhir", _) if bearer.is_none() => StatusCode::UNAUTHORIZED.into_response(),
+        ("store", "/signed/errors") => {
+            "{\"resourceType\": \"OperationOutcome\", \"issue\": [{\"severity\": \"error\", \"code\": \"invalid\", \"diagnostics\": \"bad line\"}]}\n".into_response()
+        }
+        (_, path) => format!(
+            "{{\"reference\": \"Patient/{}\"}}\n",
+            path.rsplit('/').next().unwrap()
+        )
+        .into_response(),
+    }
+}
+
+/// The outbound `$bulk-submit` path reads its status pages and receipt files with
+/// the engine's token only on the FHIR server's origin and the status URL's,
+/// each redirect hop judged on its own: a page or receipt on any other origin
+/// (a pre-signed store URL) is read without it, and a refusal from such a
+/// page, which had no token to refuse, keeps the token. A request to the FHIR
+/// server follows no redirect to another origin, so a status URL is only ever
+/// one the FHIR server named.
+#[tokio::test]
+async fn a_bulk_poll_sends_the_token_only_to_the_fhir_server_and_status_origins() {
+    let world: Shared = Arc::new(Mutex::new(World {
+        expires_in: 3600,
+        ..World::default()
+    }));
+    let idp = serve(
+        Router::new()
+            .route("/token", post(token))
+            .with_state(world.clone()),
+    )
+    .await;
+    let p = Arc::new(Mutex::new(Polled::default()));
+    for name in ["fhir", "status", "store"] {
+        let url = serve(Router::new().fallback(polled).with_state((name, p.clone()))).await;
+        p.lock().unwrap().urls.insert(name, url);
+    }
+    let (fhir, status) = {
+        let p = p.lock().unwrap();
+        (p.urls["fhir"].clone(), p.urls["status"].clone())
+    };
+    let source = Arc::new(TokenSource::new(CredentialSettings {
+        token_url: format!("{idp}/token"),
+        client_id: "hie".into(),
+        client_secret: "s3cret".into(),
+        scope: None,
+    }));
+    let bulk = hie::bulk::BulkSubmitter::new(&format!("{fhir}/fhir"), "http://engine.test")
+        .with_credentials(Some(source.clone()));
+
+    // The status URL the FHIR server names is the one polled below; a status
+    // request it redirects to another origin is not sent there.
+    let direct = hie::bulk::BulkSubmitter::new(&format!("{fhir}/direct"), "http://engine.test")
+        .with_credentials(Some(source.clone()));
+    assert_eq!(
+        direct.status_url("lab", "sub").await.unwrap(),
+        format!("{status}/status")
+    );
+    let redirected = bulk.status_url("lab", "sub").await;
+    assert_eq!(
+        std::mem::take(&mut p.lock().unwrap().seen),
+        [
+            (
+                "fhir",
+                "/direct/$bulk-submit-status".to_string(),
+                Some("t1".to_string())
+            ),
+            (
+                "fhir",
+                "/fhir/$bulk-submit-status".to_string(),
+                Some("t1".to_string())
+            ),
+        ]
+    );
+    match redirected {
+        Err(hie::fhir::SendError::Transient(m)) => {
+            assert!(
+                m.contains("redirect to another origin is not followed"),
+                "{m}"
+            );
+        }
+        other => panic!("expected a transient failure, got {other:?}"),
+    }
+
+    let answer = bulk.poll(&format!("{status}/status")).await;
+    let token = || Some("t1".to_string());
+    let seen = std::mem::take(&mut p.lock().unwrap().seen);
+    assert_eq!(
+        seen,
+        [
+            ("status", "/status".to_string(), token()),
+            ("fhir", "/receipts/1".to_string(), token()),
+            ("status", "/receipts/2".to_string(), token()),
+            ("store", "/signed/3?X-Amz-Signature=abc".to_string(), None),
+            ("status", "/moved/4".to_string(), token()),
+            ("store", "/signed/4?X-Amz-Signature=mno".to_string(), None),
+            ("status", "/moved/6".to_string(), token()),
+            ("fhir", "/receipts/6".to_string(), token()),
+            (
+                "store",
+                "/signed/errors?X-Amz-Signature=def".to_string(),
+                None
+            ),
+            ("store", "/pages/2?X-Amz-Signature=ghi".to_string(), None),
+            ("status", "/receipts/5".to_string(), token()),
+        ]
+    );
+
+    match answer.unwrap() {
+        hie::bulk::Poll::Done { references, errors } => {
+            let mut references: Vec<String> = references.into_iter().collect();
+            references.sort();
+            assert_eq!(
+                references,
+                [
+                    "Patient/1",
+                    "Patient/2",
+                    "Patient/3",
+                    "Patient/4",
+                    "Patient/5",
+                    "Patient/6"
+                ]
+            );
+            assert_eq!(errors.len(), 1, "{errors:?}");
+        }
+        other => panic!("expected the poll to finish, got {other:?}"),
+    }
+
+    // A next page on the store whose signature expired answers 403 to a request
+    // that carried no token: the poll is tried again later, with the same token.
+    match bulk.poll(&format!("{status}/expired")).await {
+        Err(hie::fhir::SendError::Transient(m)) => {
+            assert!(!m.contains("did not accept the engine's token"), "{m}");
+        }
+        other => panic!("expected a transient failure, got {other:?}"),
+    }
+    assert_eq!(
+        std::mem::take(&mut p.lock().unwrap().seen),
+        [
+            ("status", "/expired".to_string(), token()),
+            (
+                "store",
+                "/pages/expired?X-Amz-Signature=jkl".to_string(),
+                None
+            ),
+        ]
+    );
+    assert_eq!(source.bearer().await.unwrap(), "t1");
+    assert_eq!(world.lock().unwrap().issued, ["t1"]);
+}

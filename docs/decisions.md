@@ -274,6 +274,8 @@ A reprocess with corrected data keeps the original (`original_raw`).
 
 **Not yet:** private-key JWT instead of a shared secret; a token per tenant when one engine serves several; scopes narrowed per source.
 
+*Amended 2026-12-07 (#72):* the outbound `$bulk-submit` path sent the token with every status page and receipt file, so a receipt on another origin (a pre-signed URL) got it too, and left redirects to the HTTP client, which drops the token only on a hop to another host than the one before (a request redirected to another origin, then within it, carried it there). It now judges each status page, receipt file and each of their redirects by origin, as the manifest path does: the token goes only to the FHIR server's origin and to the status URL's. The kick-off and the status request follow a redirect only within the FHIR server's origin, so a status URL is only ever one the FHIR server named, and a page on another origin that refuses (`401`/`403`) leaves the token in place.
+
 ## 24. Three scopes on the API: read, manage, transforms
 
 **Chosen:** With auth on, a request needs a scope decided by its method and path: `hie/read` for every `GET`; `hie/transforms` for `PUT /api/transforms/{name}`; `hie/manage` for every other write. The write scopes also read; `hie/*` grants everything. Scopes are read from the `scope`, `scp` or `roles` claim through `helios-auth`, so Keycloak client scopes, Okta scopes and Entra ID app roles all work. A token without the needed scope answers `403` naming it.
