@@ -201,6 +201,10 @@ struct Answer {
 
 pub struct BulkSubmitter {
     http: reqwest::Client,
+    /// Reads the status pages and receipt files. It follows no redirect: `get`
+    /// follows them by hand, so that each hop decides on its own whether it
+    /// gets the token.
+    pages: reqwest::Client,
     fhir_base: String,
     public_url: String,
     credentials: Credentials,
@@ -221,8 +225,14 @@ impl BulkSubmitter {
             .timeout(crate::fhir::HTTP_TIMEOUT)
             .build()
             .expect("HTTP client");
+        let pages = reqwest::Client::builder()
+            .timeout(crate::fhir::HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client");
         Self {
             http,
+            pages,
             fhir_base: fhir_base.trim_end_matches('/').to_string(),
             public_url: public_url.trim_end_matches('/').to_string(),
             credentials: None,
@@ -351,15 +361,49 @@ impl BulkSubmitter {
         }
     }
 
-    async fn get(&self, url: &str, accept: &str) -> Result<reqwest::Response, SendError> {
-        let request = self.http.get(url).header("Accept", accept);
-        fhir::authorize(request, &self.credentials)
-            .await?
-            .send()
-            .await
-            .map_err(|e| {
-                SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
-            })
+    /// GET `url`, following redirects by hand: each hop gets the engine's token
+    /// only when it is on the FHIR server's origin or the status URL's
+    /// (`manifest::token_goes_to`), so a status page or receipt file on any
+    /// other host (a pre-signed URL) is read without it. Also says whether the
+    /// answering hop was sent the token.
+    async fn get(
+        &self,
+        url: &str,
+        status_url: &str,
+        accept: &str,
+    ) -> Result<(reqwest::Response, bool), SendError> {
+        let mut target = url.to_string();
+        for _ in 0..=crate::manifest::REDIRECTS {
+            let mut request = self.pages.get(&target).header("Accept", accept);
+            let authorized = self.credentials.is_some()
+                && crate::manifest::token_goes_to(&target, &self.fhir_base, status_url);
+            if authorized {
+                request = fhir::authorize(request, &self.credentials).await?;
+            }
+            let response = request.send().await.map_err(|e| {
+                SendError::Transient(format!("fetching {}: {}", shown(&target), e.without_url()))
+            })?;
+            if response.status().is_redirection() {
+                match crate::manifest::redirected_to(&response, &target) {
+                    Some(next) => {
+                        target = next;
+                        continue;
+                    }
+                    None => {
+                        return Err(SendError::Transient(format!(
+                            "a redirect without a Location from {}",
+                            shown(&target)
+                        )));
+                    }
+                }
+            }
+            return Ok((response, authorized));
+        }
+        Err(SendError::Transient(format!(
+            "more than {} redirects from {}",
+            crate::manifest::REDIRECTS,
+            shown(url)
+        )))
     }
 
     async fn classify(&self, answer: Answer) -> Result<Answer, SendError> {
@@ -423,12 +467,20 @@ impl BulkSubmitter {
         let mut errors = Vec::new();
         let mut next = Some(status_url.to_string());
         while let Some(url) = next.take() {
-            let response = self.get(&url, "application/json").await?;
+            let (response, authorized) = self.get(&url, status_url, "application/json").await?;
             match response.status().as_u16() {
                 202 | 429 => return Ok(Poll::InProgress),
                 200 => {}
-                status @ (401 | 403) if self.credentials.is_some() => {
+                status @ (401 | 403) if authorized => {
                     return Err(fhir::refused_token(status, &self.credentials).await);
+                }
+                // A page on another host was sent no token (an expired signed
+                // URL): the token is kept, and the poll is tried again.
+                status @ (401 | 403) if self.credentials.is_some() => {
+                    return Err(SendError::Transient(format!(
+                        "HTTP {status} polling {}",
+                        shown(&url)
+                    )));
                 }
                 status @ (500..=599) => {
                     return Err(SendError::Transient(format!(
@@ -450,7 +502,7 @@ impl BulkSubmitter {
             })?;
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    for line in self.lines(file_url).await? {
+                    for line in self.lines(file_url, status_url).await? {
                         if let Some(reference) = line.get("reference").and_then(Value::as_str) {
                             references.insert(reference.to_string());
                         }
@@ -459,7 +511,7 @@ impl BulkSubmitter {
             }
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    for line in self.lines(file_url).await? {
+                    for line in self.lines(file_url, status_url).await? {
                         errors.push(fhir::outcome_text(&line));
                     }
                 }
@@ -475,10 +527,15 @@ impl BulkSubmitter {
         Ok(Poll::Done { references, errors })
     }
 
-    async fn lines(&self, url: &str) -> Result<Vec<Value>, SendError> {
+    async fn lines(&self, url: &str, status_url: &str) -> Result<Vec<Value>, SendError> {
         let text = self
-            .get(url, "application/fhir+ndjson, application/x-ndjson, */*")
+            .get(
+                url,
+                status_url,
+                "application/fhir+ndjson, application/x-ndjson, */*",
+            )
             .await?
+            .0
             .error_for_status()
             .map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
