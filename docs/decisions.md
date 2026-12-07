@@ -274,7 +274,7 @@ A reprocess with corrected data keeps the original (`original_raw`).
 
 **Not yet:** private-key JWT instead of a shared secret; a token per tenant when one engine serves several; scopes narrowed per source.
 
-*Amended 2026-12-07 (#72):* the outbound `$bulk-submit` path sent the token with every status page and receipt file, so a receipt on another origin (a pre-signed URL) got it too, and the HTTP client's own redirects decided by host and port alone. It now judges each status page, receipt file and each of their redirects by origin, as the manifest path does: the token goes only to the FHIR server's origin and to the status URL's, the status URL counts only when the FHIR server itself names it, and a page on another origin that refuses (`401`/`403`) leaves the token in place.
+*Amended 2026-12-07 (#72):* the outbound `$bulk-submit` path sent the token with every status page and receipt file, so a receipt on another origin (a pre-signed URL) got it too, and left redirects to the HTTP client, which drops the token only on a hop to another host than the one before (a request redirected to another origin, then within it, carried it there). It now judges each status page, receipt file and each of their redirects by origin, as the manifest path does: the token goes only to the FHIR server's origin and to the status URL's. The kick-off and the status request follow a redirect only within the FHIR server's origin, so a status URL is only ever one the FHIR server named, and a page on another origin that refuses (`401`/`403`) leaves the token in place.
 
 ## 24. Three scopes on the API: read, manage, transforms
 

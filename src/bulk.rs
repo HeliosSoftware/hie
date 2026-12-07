@@ -164,8 +164,9 @@ fn origin_of(url: &str) -> String {
     }
 }
 
-/// Redirects followed when a status page or a receipt file is read: the HTTP
-/// client's own limit, which these reads had before they followed them by hand.
+/// Redirects followed by a request to HFS, a status page or a receipt file:
+/// the HTTP client's own limit, which they had before they were judged hop
+/// by hop.
 const REDIRECTS: usize = 10;
 
 /// Whether the engine's token may go with a request to `url`: only when it is
@@ -221,8 +222,6 @@ async fn read_whole(mut response: reqwest::Response, keep: bool) -> reqwest::Res
 
 /// An answer of HFS to a post, read whole (its body kept only for a refusal).
 struct Answer {
-    /// Where the answer came from, after any redirect.
-    url: String,
     status: u16,
     headers: reqwest::header::HeaderMap,
     body: Vec<u8>,
@@ -250,8 +249,24 @@ pub const SUBMITTER_SYSTEM: &str = "urn:helios:hie:source";
 
 impl BulkSubmitter {
     pub fn new(fhir_base: &str, public_url: &str) -> Self {
+        // The HTTP client sends a request's own headers, the token included,
+        // again on every hop it follows, and drops them only on a hop to
+        // another host than the one before: a kick-off or status request
+        // redirected to another origin, then within it, would carry the token
+        // there. So the posts follow a redirect only within the origin they
+        // were sent to; another one is the answer (`classify`).
         let http = reqwest::Client::builder()
             .timeout(crate::fhir::HTTP_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let start = attempt.previous().first().map(|u| u.as_str());
+                if attempt.previous().len() > REDIRECTS {
+                    attempt.error("too many redirects")
+                } else if start.and_then(origin) == origin(attempt.url().as_str()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .build()
             .expect("HTTP client");
         let pages = reqwest::Client::builder()
@@ -353,7 +368,6 @@ impl BulkSubmitter {
                 e.without_url()
             ))
         })?;
-        let url = response.url().to_string();
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         // Only a refusal's body is read by the engine (`classify`).
@@ -367,7 +381,6 @@ impl BulkSubmitter {
                     );
                 }
                 Ok(Answer {
-                    url,
                     status,
                     headers,
                     body,
@@ -420,9 +433,9 @@ impl BulkSubmitter {
             let response = request.send().await.map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(&target), e.without_url()))
             })?;
-            // A `3xx` without a `Location` is an answer, as the HTTP client
-            // took it.
-            if response.status().is_redirection()
+            // The redirects the HTTP client followed; another `3xx`, or one
+            // without a `Location`, is the answer, as the client took it.
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
                 && let Some(next) = redirected_to(&response, &target)
             {
                 target = next;
@@ -440,6 +453,11 @@ impl BulkSubmitter {
         match answer.status {
             200..=299 => Ok(answer),
             status @ (429 | 500..=599) => Err(SendError::Transient(format!("HTTP {status}"))),
+            // A redirect to another origin is not followed: the FHIR server's
+            // address is wrong or moved, which may be set right.
+            status @ 300..=399 => Err(SendError::Transient(format!(
+                "HTTP {status}: the FHIR server redirected the request, and a redirect to another origin is not followed"
+            ))),
             status @ (401 | 403) if self.credentials.is_some() => {
                 Err(fhir::refused_token(status, &self.credentials).await)
             }
@@ -480,14 +498,6 @@ impl BulkSubmitter {
         let body = Self::parameters(source_id, submission_id, vec![]);
         let answer = self.post("$bulk-submit-status", &body).await?;
         let answer = self.classify(answer).await?;
-        // The status URL's origin gets the engine's token, so only the FHIR
-        // server itself may name it, not a host it redirected the request to.
-        if self.credentials.is_some() && origin(&answer.url) != origin(&self.fhir_base) {
-            return Err(SendError::Transient(format!(
-                "the status request was answered by {}, not by the FHIR server",
-                shown(&answer.url)
-            )));
-        }
         answer
             .headers
             .get("content-location")

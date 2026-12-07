@@ -450,14 +450,16 @@ async fn polled(
         ("status", "/moved/4") => redirect(format!("{store}/signed/4?X-Amz-Signature=mno")),
         ("status", "/moved/6") => redirect(format!("{fhir}/receipts/6")),
         // The FHIR server names its status URL, or sends the status request
-        // on to the store, which names one of its own.
+        // on to the store, which sends it on within itself and names one of
+        // its own.
         ("fhir", "/direct/$bulk-submit-status") => (
             StatusCode::ACCEPTED,
             [("content-location", format!("{status}/status"))],
         )
             .into_response(),
         ("fhir", "/fhir/$bulk-submit-status") => redirect(format!("{store}/status-request")),
-        ("store", "/status-request") => (
+        ("store", "/status-request") => redirect(format!("{store}/status-request/2")),
+        ("store", "/status-request/2") => (
             StatusCode::ACCEPTED,
             [("content-location", format!("{store}/pages/stolen"))],
         )
@@ -479,8 +481,9 @@ async fn polled(
 /// the engine's token only on the FHIR server's origin and the status URL's,
 /// each redirect hop judged on its own: a page or receipt on any other origin
 /// (a pre-signed store URL) is read without it, and a refusal from such a
-/// page, which had no token to refuse, keeps the token. A status URL is
-/// trusted only when the FHIR server itself named it.
+/// page, which had no token to refuse, keeps the token. A request to the FHIR
+/// server follows no redirect to another origin, so a status URL is only ever
+/// one the FHIR server named.
 #[tokio::test]
 async fn a_bulk_poll_sends_the_token_only_to_the_fhir_server_and_status_origins() {
     let world: Shared = Arc::new(Mutex::new(World {
@@ -511,20 +514,15 @@ async fn a_bulk_poll_sends_the_token_only_to_the_fhir_server_and_status_origins(
     let bulk = hie::bulk::BulkSubmitter::new(&format!("{fhir}/fhir"), "http://engine.test")
         .with_credentials(Some(source.clone()));
 
-    // The status URL the FHIR server names is the one polled below; one named
-    // by the host it redirected the status request to is not taken.
+    // The status URL the FHIR server names is the one polled below; a status
+    // request it redirects to another origin is not sent there.
     let direct = hie::bulk::BulkSubmitter::new(&format!("{fhir}/direct"), "http://engine.test")
         .with_credentials(Some(source.clone()));
     assert_eq!(
         direct.status_url("lab", "sub").await.unwrap(),
         format!("{status}/status")
     );
-    match bulk.status_url("lab", "sub").await {
-        Err(hie::fhir::SendError::Transient(m)) => {
-            assert!(m.contains("not by the FHIR server"), "{m}");
-        }
-        other => panic!("expected a transient failure, got {other:?}"),
-    }
+    let redirected = bulk.status_url("lab", "sub").await;
     assert_eq!(
         std::mem::take(&mut p.lock().unwrap().seen),
         [
@@ -538,9 +536,17 @@ async fn a_bulk_poll_sends_the_token_only_to_the_fhir_server_and_status_origins(
                 "/fhir/$bulk-submit-status".to_string(),
                 Some("t1".to_string())
             ),
-            ("store", "/status-request".to_string(), None),
         ]
     );
+    match redirected {
+        Err(hie::fhir::SendError::Transient(m)) => {
+            assert!(
+                m.contains("redirect to another origin is not followed"),
+                "{m}"
+            );
+        }
+        other => panic!("expected a transient failure, got {other:?}"),
+    }
 
     let answer = bulk.poll(&format!("{status}/status")).await;
     let token = || Some("t1".to_string());
