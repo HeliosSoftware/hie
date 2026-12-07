@@ -188,7 +188,7 @@ impl Source {
     /// closes and the connections it accepted end at once, while the runner may
     /// still finish what it was doing. The source never listens again. `stop`
     /// waits for it. Other sources have nothing to stop.
-    pub fn stop_listening(&self) {
+    pub(crate) fn stop_listening(&self) {
         if let Source::Mllp(m) = self {
             let mut slot = m.listener.lock().expect("mllp mutex");
             slot.halted = true;
@@ -222,8 +222,9 @@ impl Source {
     /// folder, this source takes over its listener: the port goes on accepting
     /// while the runner of `previous` finishes, and `previous` never listens
     /// again. Otherwise this source listens only once the listener of
-    /// `previous` has ended, and its `stop` waits for that listener too.
-    pub fn follow(&self, previous: &Source) {
+    /// `previous` has ended, and its `stop` waits for that listener too. Either
+    /// way `previous` is told to stop and never listens again.
+    pub(crate) fn follow(&self, previous: &Source) {
         let (Source::Mllp(to), Source::Mllp(from)) = (self, previous) else {
             return;
         };
@@ -238,10 +239,13 @@ impl Source {
             && to.folder.dir == from.folder.dir;
         if same && !theirs.halted && ours.idle() {
             ours.running = theirs.running.take();
-            theirs.halted = true;
-        } else if let Some(listener) = theirs.running.as_ref() {
+        } else if let Some(listener) = theirs.running.as_mut() {
+            // Told to stop here, under its lock, so it cannot start a
+            // listener this one would not wait for.
+            listener.stop.take();
             ours.earlier.push(listener.ended.clone());
         }
+        theirs.halted = true;
     }
 
     /// Gives a pulling source the store its cursors live in. Sources that take
