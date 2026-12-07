@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -131,6 +131,14 @@ impl Drop for SourceLock<'_> {
     }
 }
 
+/// Returns once every task in `tasks` has ended.
+async fn all_ended(tasks: &mut [RunnerTask]) {
+    for task in tasks {
+        // Nothing is ever sent: `changed` returns only once the task has ended.
+        while task.done.changed().await.is_ok() {}
+    }
+}
+
 /// Waits until every runner in `predecessors` has ended. After each `grace`, the
 /// ones still running are aborted and waited for again: an aborted task ends at
 /// its next await, so only one blocked inside a synchronous call stays, and the
@@ -139,12 +147,6 @@ async fn hand_over(id: &str, mut predecessors: Vec<RunnerTask>, grace: Duration)
     predecessors.retain(|p| !p.finished());
     if predecessors.is_empty() {
         return;
-    }
-    async fn all_ended(tasks: &mut [RunnerTask]) {
-        for task in tasks {
-            // Nothing is ever sent: `changed` returns only once the task has ended.
-            while task.done.changed().await.is_ok() {}
-        }
     }
     tracing::info!(feed = %id, "waiting for the previous runner to stop");
     while tokio::time::timeout(grace, all_ended(&mut predecessors))
@@ -182,6 +184,8 @@ pub struct SourceManager {
     /// still run, deleted sources included. Locked only inside `sources`.
     runners: Mutex<HashMap<String, Vec<RunnerTask>>>,
     handover_grace_ms: AtomicU64,
+    /// Set by `stop`, under `sources`: no runner starts after it.
+    stopping: AtomicBool,
     /// The alert webhook's sender task, stopped when the manager is dropped.
     webhook_sender: Mutex<Option<crate::alerts::SenderGuard>>,
     /// Per source id, held across a change of the source: checking its
@@ -264,6 +268,7 @@ impl SourceManager {
                     + HANDOVER_SLACK)
                     .as_millis() as u64,
             ),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -409,6 +414,9 @@ impl SourceManager {
         let id = feed.id.clone();
         let grace = Duration::from_millis(self.handover_grace_ms.load(Ordering::Relaxed));
         let mut sources = self.sources.lock().expect("manager mutex");
+        if self.stopping.load(Ordering::Acquire) {
+            anyhow::bail!("the engine is stopping");
+        }
         let previous = sources.insert(
             id.clone(),
             Managed {
@@ -443,6 +451,73 @@ impl SourceManager {
             done: ended,
             abort: task.abort_handle(),
         });
+        Ok(())
+    }
+
+    /// The engine's clean stop: every runner, of a live, replaced or deleted
+    /// source, is stopped as at the engine's exit (its call in flight is
+    /// cancelled, and its record stays received), and once it has ended, the
+    /// lease of its source is released, so another instance takes the source
+    /// at its next pass instead of waiting for the lease to lapse. No runner
+    /// starts afterwards. A runner that has not ended within `wait` (one
+    /// blocked inside a call to the store) keeps its source's lease, which
+    /// then lapses: released earlier, the lease could be taken again by that
+    /// runner. An error names what was not released.
+    pub async fn stop(&self, wait: Duration) -> Result<()> {
+        let by_source: BTreeMap<String, Vec<RunnerTask>> = {
+            let sources = self.sources.lock().expect("manager mutex");
+            self.stopping.store(true, Ordering::Release);
+            for managed in sources.values() {
+                Self::halt(managed);
+            }
+            let runners = self.runners.lock().expect("manager mutex");
+            let mut by_source: BTreeMap<String, Vec<RunnerTask>> =
+                sources.keys().map(|id| (id.clone(), Vec::new())).collect();
+            for (id, tasks) in runners.iter() {
+                by_source
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(tasks.iter().cloned());
+            }
+            by_source
+        };
+        for task in by_source.values().flatten() {
+            task.abort.abort();
+        }
+        // Each source is released as soon as its runners have ended, not
+        // after a source listed before it.
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut ending = tokio::task::JoinSet::new();
+        for (id, mut tasks) in by_source {
+            ending.spawn(async move {
+                let ended = tokio::time::timeout_at(deadline, all_ended(&mut tasks))
+                    .await
+                    .is_ok();
+                (id, ended)
+            });
+        }
+        let instance = crate::pipeline::instance_id();
+        let mut left = Vec::new();
+        while let Some(joined) = ending.join_next().await {
+            let (id, ended) = joined.context("waiting for a runner to stop")?;
+            if !ended {
+                tracing::warn!(feed = %id, "the runner did not stop within {}; the source's lease is left to lapse", crate::pipeline::human(wait));
+                left.push(id);
+                continue;
+            }
+            if let Err(e) = self.db.release_lease(&id, instance) {
+                tracing::error!(feed = %id, "releasing the source's lease: {e:#}");
+                left.push(id);
+            }
+        }
+        if !left.is_empty() {
+            left.sort();
+            anyhow::bail!(
+                "the lease of {} was not released: another instance takes the source once its lease lapses",
+                left.join(", ")
+            );
+        }
+        tracing::info!("every source stopped; their leases are released");
         Ok(())
     }
 
@@ -600,7 +675,11 @@ impl SourceManager {
             ));
         }
         self.start(feed.clone()).map_err(|e| {
-            tracing::error!(feed = %feed.id, "the definition was saved, but the source did not start: {e:#}");
+            if self.stopping.load(Ordering::Acquire) {
+                tracing::info!(feed = %feed.id, "the definition was saved; the source starts with it at the next start of the engine: {e:#}");
+            } else {
+                tracing::error!(feed = %feed.id, "the definition was saved, but the source did not start: {e:#}");
+            }
             ManagerError::NotStarted(format!(
                 "the definition was saved, but the source could not be started: {e:#}; it starts with this definition at the next start of the engine"
             ))
@@ -1009,8 +1088,9 @@ impl SourceManager {
         Ok(())
     }
 
-    /// Tests a connection before a source exists: the body is a full definition or
-    /// just `{"source": {...}}`. Nothing is taken from the source.
+    /// Tests a connection before a source exists, or for a source that runs: the
+    /// body is a full definition or just `{"source": {...}}`. Nothing is taken
+    /// from the source.
     pub async fn test(&self, body: &Value) -> Result<Probe, ManagerError> {
         let source_value = body.get("source").unwrap_or(body);
         if source_value.get("type").and_then(Value::as_str) == Some("manifest") {
@@ -1058,7 +1138,19 @@ impl SourceManager {
         };
         let source = Source::from_config_with(&feed, revealed.as_ref())
             .map_err(|e| ManagerError::InvalidDefinition(format!("{e:#}")))?;
-        match source.probe().await {
+        // A full definition names its source. When that source runs here, the
+        // MLLP port its listener holds is its own and is not tried again.
+        let running = body
+            .get("source")
+            .and(body.get("id"))
+            .and_then(Value::as_str)
+            .and_then(|id| self.runner(id))
+            .map(|runner| runner.source());
+        let probed = match &running {
+            Some(running) => source.probe_beside(running).await,
+            None => source.probe().await,
+        };
+        match probed {
             Ok(probe) => Ok(probe),
             Err(e) => Ok(Probe {
                 reachable: false,

@@ -495,6 +495,8 @@ pub struct Claim {
 pub struct SubmittableFile {
     pub file_id: i64,
     pub name: String,
+    /// The SHA-256 of the file's content, as it was taken.
+    pub sha256: String,
     pub source_key: Option<String>,
     /// Where the kept file lives: see `Db::insert_file`.
     pub origin: Option<String>,
@@ -2555,10 +2557,10 @@ impl Db {
     /// manifest needs them: counted in the store, never listed record by record.
     pub fn submittable_files(&self, feed: &str, limit: usize) -> Result<Vec<SubmittableFile>> {
         let rows = self.query(
-            "SELECT r.file_id, f.name, f.source_key, COUNT(*), f.origin
+            "SELECT r.file_id, f.name, f.source_key, COUNT(*), f.origin, f.sha256
              FROM records r JOIN files f ON f.id = r.file_id
              WHERE r.feed_id = $1 AND r.status = 'pending' AND r.submission IS NULL
-             GROUP BY r.file_id, f.name, f.source_key, f.origin
+             GROUP BY r.file_id, f.name, f.source_key, f.origin, f.sha256
              ORDER BY r.file_id LIMIT $2",
             &params![feed, limit],
         )?;
@@ -2582,6 +2584,7 @@ impl Db {
             files.push(SubmittableFile {
                 file_id,
                 name: r.string(1),
+                sha256: r.string(5),
                 source_key: r.opt_string(2),
                 origin: r.opt_string(4),
                 resource_type,
