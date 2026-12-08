@@ -10,8 +10,10 @@ COPY src/ src/
 COPY hie_runtime/limits.pin hie_runtime/
 RUN cargo build --release --locked --bin hie
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
+# The upgrade takes the security fixes the base image does not carry yet.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends python3 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 hie \

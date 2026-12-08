@@ -87,7 +87,11 @@ sudo chown -R 10001:10001 data inbox sources transforms   # the folders you moun
 docker run --rm --user 0 -v hie-data:/v --entrypoint chown ghcr.io/heliossoftware/hie:latest -R 10001:10001 /v
 ```
 
-`data/hie-secrets.key` must be owned by the user the engine runs as, so include it. As a temporary way out, `--user 0` runs the container as root as before.
+`data/hie-secrets.key` must be owned by the user the engine runs as, so include it.
+
+A key file kept outside the data volume (`HIE_SECRET_KEY_FILE`, or a Compose secret, which keeps the owner and mode of the host file) must be readable by that user too: one with mode `0600` that belongs to you gives `permission denied`. The engine then does not start if the store already holds credentials, and otherwise runs with `/api/secrets` answering `503`. Either give it to the container's user with `sudo chown 10001 hie_secret_key`, or run as the file's owner: `--user "$(id -u):10001"` with `docker run`, or `user: "1000:10001"` on the Compose service, with your own UID in place of `1000`.
+
+As a temporary way out, `--user 0` runs the container as root as before.
 
 The image's health check asks `http://127.0.0.1:8090/health` inside the container. With a `hie.yaml` that listens on another port, the container is reported `unhealthy` (it keeps running); override the check with `--health-cmd` or disable it with `--no-healthcheck`.
 

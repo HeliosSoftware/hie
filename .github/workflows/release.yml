@@ -95,6 +95,10 @@ jobs:
           file: Dockerfile
           platforms: linux/amd64
           push: true
+          # Each release takes the current base image and Debian fixes: a
+          # cached runtime stage would keep the packages of an earlier build.
+          pull: true
+          no-cache-filters: runtime
           tags: |
             ghcr.io/heliossoftware/hie:${{ steps.version.outputs.version }}
             ghcr.io/heliossoftware/hie:${{ steps.version.outputs.major_minor }}
