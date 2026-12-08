@@ -1222,7 +1222,13 @@ async fn get_record(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult
         .query_json(
             &format!(
                 "SELECT r.id, r.feed_id AS source_id, r.file_id, f.name AS file, f.sha256 AS file_sha256, r.line, r.status,
-                        r.raw, r.original_raw, r.resources, r.response, r.error_kind, r.error, r.attempts,
+                        r.raw, r.original_raw,
+                        CASE WHEN r.resources IS NOT NULL THEN r.resources
+                             WHEN r.status IN ('pending', 'submitted', 'sent')
+                                  OR (r.status = 'rejected' AND r.resource_ref IS NOT NULL)
+                             THEN '[' || r.raw || ']'
+                        END AS resources,
+                        r.response, r.error_kind, r.error, r.attempts,
                         {} AS transform_sha256, {} AS received_at, {} AS updated_at
                  FROM records r JOIN files f ON f.id = r.file_id WHERE r.id = $1",
                 crate::db::transform_sha256_of("r"),

@@ -238,6 +238,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("files", "listed_at", "INTEGER"),
     // The instant a check's answer counted the loads listed up to.
     ("checks", "cutoff_at", "INTEGER"),
+    // `Type/id` (or conditional URL) of the record's first resource, kept so
+    // bulk submission and receipt settling never re-read or re-parse payloads.
+    ("records", "resource_ref", "TEXT"),
 ];
 
 /// The SQL for a record's `transform_sha256` as the API answers it, for the
@@ -549,6 +552,24 @@ pub struct WorkItem {
     pub revision: i64,
 }
 
+/// A submitted record's receipt-matching reference (`resource_ref`), falling
+/// back to JSON `resources`/`raw` only for rows written before `resource_ref`.
+#[derive(Debug, Clone)]
+pub struct SubmittedRecordRef {
+    pub id: i64,
+    pub resource_ref: Option<String>,
+    pub fallback_resources: Option<String>,
+}
+
+/// An unarchived source file belonging to a submission.
+#[derive(Debug, Clone)]
+pub struct ArchivableFile {
+    pub file_id: i64,
+    pub source_key: String,
+    pub name: String,
+    pub origin: Option<String>,
+}
+
 /// A row as read from a file: its line, its data, and why it could not be
 /// parsed, if it could not.
 pub type ReadRow = (i64, Value, Option<String>);
@@ -747,6 +768,52 @@ const WEBHOOK_UNBLOCKED: &str = "NOT (alert_webhooks.event = 'cleared' AND EXIST
 
 /// Rows per multi-row statement: well under both engines' parameter limits.
 const INSERT_ROWS_PER_STATEMENT: usize = 200;
+
+/// Primary-key updates for SQLite bulk batches: SQLite flips `UPDATE ... FROM
+/// (VALUES ...)` to a table or submission-index scan once `VALUES` reaches 200
+/// rows, making preflight, submission claim, and settlement quadratic. On
+/// SQLite (in-process, no network round trip) a prepared PK lookup per row
+/// inside one transaction always seeks `INTEGER PRIMARY KEY`.
+const SQLITE_MARK_PASSTHROUGH: &str =
+    "UPDATE records SET status = 'pending', resources = NULL, resource_ref = ?1,
+            error_kind = NULL, error = NULL, attempts = 0, next_attempt_at = 0,
+            transform_sha256 = NULL, transform_revision = NULL, updated_at = ?2
+     WHERE id = ?3 AND revision = ?4 AND status = 'received'";
+
+const SQLITE_INSERT_RECORD: &str =
+    "INSERT INTO records (file_id, feed_id, line, raw, status, error_kind, error, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+
+const SQLITE_INSERT_PASSTHROUGH_RECORD: &str =
+    "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, error_kind, error, transform_revision, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+
+const SQLITE_INSERT_EVENT: &str =
+    "INSERT INTO events (at, source_id, kind, load_id, record_id, attempt, error_kind, reason, detail)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+
+const SQLITE_RECEIVED_FOR_PREFLIGHT: &str = "SELECT id, revision, raw FROM records
+     WHERE feed_id = ?1 AND status = 'received' ORDER BY id LIMIT ?2";
+
+const SQLITE_SUBMITTED_REFS_AFTER: &str = "SELECT id, resource_ref,
+            CASE WHEN resource_ref IS NULL THEN COALESCE(resources, '[' || raw || ']') END
+     FROM records
+     WHERE submission = ?1 AND status = 'submitted' AND id > ?2 ORDER BY id LIMIT ?3";
+
+const SQLITE_CREATE_SUBMISSION_CLAIM: &str =
+    "UPDATE records SET status = 'submitted', submission = ?1, updated_at = ?2
+     WHERE id = ?3 AND revision = ?4 AND status = 'pending' AND submission IS NULL
+     RETURNING file_id";
+
+const SQLITE_SETTLE_SENT: &str =
+    "UPDATE records SET status = 'sent', response = ?1, error_kind = NULL, error = NULL, updated_at = ?2
+     WHERE id = ?3 AND status = 'submitted' AND submission = ?4
+     RETURNING id, file_id";
+
+const SQLITE_SETTLE_MISSING: &str =
+    "UPDATE records SET status = 'rejected', error_kind = 'server', error = ?1, updated_at = ?2
+     WHERE id = ?3 AND status = 'submitted' AND submission = ?4
+     RETURNING id, file_id";
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -1219,10 +1286,7 @@ impl Tx<'_> {
     /// that sees an id knows every lower id is committed or gone. Callers make
     /// every other change of the transaction before the first call, so a holder
     /// of the lock never waits for a row lock.
-    fn insert_events(&mut self, events: &[Event]) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
+    fn lock_events(&mut self) -> Result<()> {
         if self.postgres && !self.events_locked {
             // Keyed by schema: stores in other schemas of one database do not
             // wait on each other.
@@ -1232,35 +1296,165 @@ impl Tx<'_> {
             )?;
             self.events_locked = true;
         }
+        Ok(())
+    }
+
+    fn insert_events(&mut self, events: &[Event]) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.lock_events()?;
         let at = now_ms();
-        for chunk in events.chunks(INSERT_ROWS_PER_STATEMENT) {
-            let mut sql = String::from(
-                "INSERT INTO events (at, source_id, kind, load_id, record_id, attempt, error_kind, reason, detail) VALUES ",
-            );
-            let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 9);
-            for (i, e) in chunk.iter().enumerate() {
-                if i > 0 {
-                    sql.push_str(", ");
+        match &mut *self.conn {
+            Conn::Sqlite(c) => {
+                let mut stmt = c.prepare_cached(SQLITE_INSERT_EVENT)?;
+                for e in events {
+                    #[cfg(test)]
+                    STATEMENTS.with(|n| n.set(n.get() + 1));
+                    let detail = e.detail.as_ref().map(Value::to_string);
+                    stmt.execute(rusqlite::params![
+                        at,
+                        e.source_id.as_deref(),
+                        e.kind,
+                        e.load_id,
+                        e.record_id,
+                        e.attempt,
+                        e.error_kind.as_deref(),
+                        e.reason.as_deref(),
+                        detail.as_deref(),
+                    ])?;
                 }
-                let b = i * 9;
-                sql.push_str(&format!(
-                    "(CAST(${} AS BIGINT), CAST(${} AS TEXT), CAST(${} AS TEXT), CAST(${} AS BIGINT), CAST(${} AS BIGINT), \
-                     CAST(${} AS BIGINT), CAST(${} AS TEXT), CAST(${} AS TEXT), CAST(${} AS TEXT))",
-                    b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9
-                ));
-                values.extend(params![
-                    at,
-                    e.source_id,
-                    e.kind,
-                    e.load_id,
-                    e.record_id,
-                    e.attempt,
-                    e.error_kind,
-                    e.reason,
-                    e.detail.as_ref().map(Value::to_string)
-                ]);
             }
-            self.conn.execute(&sql, &values)?;
+            Conn::Postgres(_) => {
+                for chunk in events.chunks(INSERT_ROWS_PER_STATEMENT) {
+                    let mut sql = String::from(
+                        "INSERT INTO events (at, source_id, kind, load_id, record_id, attempt, error_kind, reason, detail) VALUES ",
+                    );
+                    let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 9);
+                    for (i, e) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            sql.push_str(", ");
+                        }
+                        let b = i * 9;
+                        sql.push_str(&format!(
+                            "(CAST(${} AS BIGINT), CAST(${} AS TEXT), CAST(${} AS TEXT), CAST(${} AS BIGINT), CAST(${} AS BIGINT), \
+                             CAST(${} AS BIGINT), CAST(${} AS TEXT), CAST(${} AS TEXT), CAST(${} AS TEXT))",
+                            b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9
+                        ));
+                        values.extend(params![
+                            at,
+                            e.source_id,
+                            e.kind,
+                            e.load_id,
+                            e.record_id,
+                            e.attempt,
+                            e.error_kind,
+                            e.reason,
+                            e.detail.as_ref().map(Value::to_string)
+                        ]);
+                    }
+                    self.conn.execute(&sql, &values)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends settled bulk events in `record_id` order, sharing pre-serialized
+    /// JSON `detail` strings across the page instead of allocating one `Value`
+    /// map per row.
+    #[allow(clippy::too_many_arguments)]
+    fn insert_settled_events(
+        &mut self,
+        feed: &str,
+        delivered: &[(i64, i64)],
+        rejected: &[(i64, i64)],
+        delivered_kind: &'static str,
+        delivered_detail: &str,
+        rejected_detail: &str,
+        rejected_reason: &str,
+    ) -> Result<()> {
+        if delivered.is_empty() && rejected.is_empty() {
+            return Ok(());
+        }
+        let mut entries: Vec<(i64, i64, bool)> =
+            Vec::with_capacity(delivered.len() + rejected.len());
+        entries.extend(delivered.iter().map(|&(id, file_id)| (id, file_id, true)));
+        entries.extend(rejected.iter().map(|&(id, file_id)| (id, file_id, false)));
+        entries.sort_unstable_by_key(|&(id, _, _)| id);
+
+        self.lock_events()?;
+        let at = now_ms();
+        match &mut *self.conn {
+            Conn::Sqlite(c) => {
+                let mut stmt = c.prepare_cached(SQLITE_INSERT_EVENT)?;
+                for &(record_id, file_id, ok) in &entries {
+                    #[cfg(test)]
+                    STATEMENTS.with(|n| n.set(n.get() + 1));
+                    let (kind, err_kind, reason, detail) = if ok {
+                        (delivered_kind, None, None, delivered_detail)
+                    } else {
+                        (
+                            "record.rejected",
+                            Some("server"),
+                            Some(rejected_reason),
+                            rejected_detail,
+                        )
+                    };
+                    stmt.execute(rusqlite::params![
+                        at,
+                        feed,
+                        kind,
+                        file_id,
+                        record_id,
+                        Option::<i64>::None,
+                        err_kind,
+                        reason,
+                        detail,
+                    ])?;
+                }
+            }
+            Conn::Postgres(_) => {
+                for chunk in entries.chunks(INSERT_ROWS_PER_STATEMENT) {
+                    let mut sql = String::from(
+                        "INSERT INTO events (at, source_id, kind, load_id, record_id, attempt, error_kind, reason, detail) VALUES ",
+                    );
+                    let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 9);
+                    for (i, &(record_id, file_id, ok)) in chunk.iter().enumerate() {
+                        if i > 0 {
+                            sql.push_str(", ");
+                        }
+                        let b = i * 9;
+                        sql.push_str(&format!(
+                            "(CAST(${} AS BIGINT), CAST(${} AS TEXT), CAST(${} AS TEXT), CAST(${} AS BIGINT), CAST(${} AS BIGINT), \
+                             CAST(${} AS BIGINT), CAST(${} AS TEXT), CAST(${} AS TEXT), CAST(${} AS TEXT))",
+                            b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7, b + 8, b + 9
+                        ));
+                        let (kind, err_kind, reason, detail) = if ok {
+                            (delivered_kind, None, None, delivered_detail)
+                        } else {
+                            (
+                                "record.rejected",
+                                Some("server"),
+                                Some(rejected_reason),
+                                rejected_detail,
+                            )
+                        };
+                        values.extend(params![
+                            at,
+                            feed,
+                            kind,
+                            file_id,
+                            record_id,
+                            Option::<i64>::None,
+                            err_kind,
+                            reason,
+                            detail,
+                        ]);
+                    }
+                    self.conn.execute(&sql, &values)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1289,48 +1483,77 @@ fn insert_record_rows(
 ) -> Result<Vec<(i64, usize)>> {
     let now = now_ms();
     let mut rejected = Vec::new();
-    for (n, chunk) in rows.chunks(INSERT_ROWS_PER_STATEMENT).enumerate() {
-        let first = n * INSERT_ROWS_PER_STATEMENT;
-        let mut sql = String::from(
-            "INSERT INTO records (file_id, feed_id, line, raw, status, error_kind, error, updated_at) VALUES ",
-        );
-        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 8);
-        for (i, (line, raw, parse_error)) in chunk.iter().enumerate() {
-            let (status, kind) = match parse_error {
-                Some(_) => ("rejected", Some("parse")),
-                None => ("received", None),
-            };
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&format!("({})", marks(i * 8 + 1, 8)));
-            values.extend(params![
-                file_id,
-                feed,
-                line,
-                raw.to_string(),
-                status,
-                kind,
-                parse_error,
-                now
-            ]);
-        }
-        // The line tells the rows of one statement apart; the id is the store's.
-        sql.push_str(" RETURNING id, line, status");
-        let mut by_line: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (i, (line, _, parse_error)) in chunk.iter().enumerate() {
-            if parse_error.is_some() {
-                by_line.entry(*line).or_default().push(first + i);
+    match &mut *tx.conn {
+        Conn::Sqlite(c) => {
+            let mut stmt = c.prepare_cached(SQLITE_INSERT_RECORD)?;
+            for (idx, (line, raw, parse_error)) in rows.iter().enumerate() {
+                #[cfg(test)]
+                STATEMENTS.with(|n| n.set(n.get() + 1));
+                let (status, kind) = match parse_error {
+                    Some(_) => ("rejected", Some("parse")),
+                    None => ("received", None),
+                };
+                let raw_json = raw.to_string();
+                stmt.execute(rusqlite::params![
+                    file_id,
+                    feed,
+                    line,
+                    raw_json,
+                    status,
+                    kind,
+                    parse_error.as_deref(),
+                    now,
+                ])?;
+                if parse_error.is_some() {
+                    rejected.push((c.last_insert_rowid(), idx));
+                }
             }
         }
-        let mut stored = tx.query(&sql, &values)?;
-        stored.sort_by_key(|r| r.i64(0));
-        for r in stored {
-            if r.string(2) == "rejected"
-                && let Some(indexes) = by_line.get_mut(&r.i64(1))
-                && !indexes.is_empty()
-            {
-                rejected.push((r.i64(0), indexes.remove(0)));
+        Conn::Postgres(_) => {
+            for (n, chunk) in rows.chunks(INSERT_ROWS_PER_STATEMENT).enumerate() {
+                let first = n * INSERT_ROWS_PER_STATEMENT;
+                let mut sql = String::from(
+                    "INSERT INTO records (file_id, feed_id, line, raw, status, error_kind, error, updated_at) VALUES ",
+                );
+                let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 8);
+                for (i, (line, raw, parse_error)) in chunk.iter().enumerate() {
+                    let (status, kind) = match parse_error {
+                        Some(_) => ("rejected", Some("parse")),
+                        None => ("received", None),
+                    };
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str(&format!("({})", marks(i * 8 + 1, 8)));
+                    values.extend(params![
+                        file_id,
+                        feed,
+                        line,
+                        raw.to_string(),
+                        status,
+                        kind,
+                        parse_error,
+                        now
+                    ]);
+                }
+                // The line tells the rows of one statement apart; the id is the store's.
+                sql.push_str(" RETURNING id, line, status");
+                let mut by_line: HashMap<i64, Vec<usize>> = HashMap::new();
+                for (i, (line, _, parse_error)) in chunk.iter().enumerate() {
+                    if parse_error.is_some() {
+                        by_line.entry(*line).or_default().push(first + i);
+                    }
+                }
+                let mut stored = tx.query(&sql, &values)?;
+                stored.sort_by_key(|r| r.i64(0));
+                for r in stored {
+                    if r.string(2) == "rejected"
+                        && let Some(indexes) = by_line.get_mut(&r.i64(1))
+                        && !indexes.is_empty()
+                    {
+                        rejected.push((r.i64(0), indexes.remove(0)));
+                    }
+                }
             }
         }
     }
@@ -1517,6 +1740,12 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // 64 MiB page cache, in-memory temp tables, and 16 MiB WAL checkpoint
+        // interval; synchronous stays at SQLite's durable default.
+        conn.pragma_update(None, "cache_size", -65536)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "wal_autocheckpoint", 4000)?;
+        conn.set_prepared_statement_cache_capacity(64);
         // One opener at a time brings the schema up to date: two at once would
         // otherwise both find a column missing and add it twice.
         conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -1988,6 +2217,233 @@ impl Db {
         })
     }
 
+    /// Streams a passthrough NDJSON file directly into `files` and `records`
+    /// with inline `$bulk-submit` preflight in one transaction: valid rows go
+    /// straight to `pending` with `resource_ref` set (`resources = NULL`), and
+    /// rejected rows go straight to `rejected` with the exact same `parse` and
+    /// `validation` errors and `record.rejected` events as `admit_file` +
+    /// `preflight_received`.
+    pub fn admit_file_passthrough_stream<F>(
+        &self,
+        file: &NewFile,
+        same: Option<&dyn Fn(&str) -> bool>,
+        stream_rows: F,
+    ) -> Result<(Admission, usize)>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(i64, crate::reader::PassthroughLine) -> Result<()>,
+        ) -> Result<usize>,
+    {
+        use crate::reader::PassthroughLine;
+
+        self.transaction(|tx| {
+            if tx.postgres {
+                tx.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('hie.admit'), hashtext(current_schema() || ':' || $1))",
+                    &params![file.feed],
+                )?;
+            }
+            let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
+            if let Some(original) = first_taken(rows, same) {
+                tx.rollback = true;
+                return Ok((Admission::AlreadyTaken(original), 0));
+            }
+            let now = now_ms();
+            let file_id = tx
+                .query_one(
+                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at, finished_at, error, source_key, origin, source_name)
+                     VALUES ($1, $2, $3, $4, 'processing', $5, NULL, NULL, $6, $7, $8) RETURNING id",
+                    &params![
+                        file.feed,
+                        file.name,
+                        file.sha,
+                        file.size,
+                        now,
+                        file.source_key,
+                        file.origin,
+                        storable_name(file.source_name)
+                    ],
+                )?
+                .map(|r| r.i64(0))
+                .context("INSERT returned no id")?;
+
+            let mut parse_rejected: Vec<(i64, String)> = Vec::new();
+            let mut validation_rejected: Vec<(i64, String)> = Vec::new();
+            let total = match &mut *tx.conn {
+                Conn::Sqlite(c) => {
+                    let mut stmt = c.prepare_cached(SQLITE_INSERT_PASSTHROUGH_RECORD)?;
+                    stream_rows(&mut |line, row| {
+                        #[cfg(test)]
+                        STATEMENTS.with(|n| n.set(n.get() + 1));
+                        match row {
+                            PassthroughLine::Ready { raw, resource_ref } => {
+                                stmt.execute(rusqlite::params![
+                                    file_id,
+                                    file.feed,
+                                    line,
+                                    raw,
+                                    "pending",
+                                    resource_ref,
+                                    None::<&str>,
+                                    None::<&str>,
+                                    None::<i64>,
+                                    now,
+                                ])?;
+                            }
+                            PassthroughLine::ParseRejected { raw, error } => {
+                                stmt.execute(rusqlite::params![
+                                    file_id,
+                                    file.feed,
+                                    line,
+                                    raw,
+                                    "rejected",
+                                    None::<&str>,
+                                    "parse",
+                                    &error,
+                                    None::<i64>,
+                                    now,
+                                ])?;
+                                parse_rejected.push((c.last_insert_rowid(), error));
+                            }
+                            PassthroughLine::ValidationRejected { raw, error } => {
+                                stmt.execute(rusqlite::params![
+                                    file_id,
+                                    file.feed,
+                                    line,
+                                    raw,
+                                    "rejected",
+                                    None::<&str>,
+                                    "validation",
+                                    &error,
+                                    Some(0_i64),
+                                    now,
+                                ])?;
+                                validation_rejected.push((c.last_insert_rowid(), error));
+                            }
+                        }
+                        Ok(())
+                    })?
+                }
+                Conn::Postgres(_) => {
+                    let flush = |tx: &mut Tx<'_>,
+                                 chunk: &mut Vec<(i64, PassthroughLine)>,
+                                 parse_rej: &mut Vec<(i64, String)>,
+                                 val_rej: &mut Vec<(i64, String)>|
+                     -> Result<()> {
+                        if chunk.is_empty() {
+                            return Ok(());
+                        }
+                        let mut sql = String::from(
+                            "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, error_kind, error, transform_revision, updated_at) VALUES ",
+                        );
+                        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 10);
+                        let mut by_line: HashMap<i64, Vec<(bool, String)>> = HashMap::new();
+                        for (i, (line, row)) in chunk.drain(..).enumerate() {
+                            if i > 0 {
+                                sql.push_str(", ");
+                            }
+                            sql.push_str(&format!("({})", marks(i * 10 + 1, 10)));
+                            match row {
+                                PassthroughLine::Ready { raw, resource_ref } => {
+                                    values.extend(params![
+                                        file_id,
+                                        file.feed,
+                                        line,
+                                        raw,
+                                        "pending",
+                                        resource_ref,
+                                        None::<&str>,
+                                        None::<&str>,
+                                        None::<i64>,
+                                        now
+                                    ]);
+                                }
+                                PassthroughLine::ParseRejected { raw, error } => {
+                                    values.extend(params![
+                                        file_id,
+                                        file.feed,
+                                        line,
+                                        raw,
+                                        "rejected",
+                                        None::<&str>,
+                                        "parse",
+                                        error.as_str(),
+                                        None::<i64>,
+                                        now
+                                    ]);
+                                    by_line.entry(line).or_default().push((true, error));
+                                }
+                                PassthroughLine::ValidationRejected { raw, error } => {
+                                    values.extend(params![
+                                        file_id,
+                                        file.feed,
+                                        line,
+                                        raw,
+                                        "rejected",
+                                        None::<&str>,
+                                        "validation",
+                                        error.as_str(),
+                                        Some(0_i64),
+                                        now
+                                    ]);
+                                    by_line.entry(line).or_default().push((false, error));
+                                }
+                            }
+                        }
+                        sql.push_str(" RETURNING id, line, status");
+                        let mut stored = tx.query(&sql, &values)?;
+                        stored.sort_by_key(|r| r.i64(0));
+                        for r in stored {
+                            if r.string(2) == "rejected"
+                                && let Some(entries) = by_line.get_mut(&r.i64(1))
+                                && !entries.is_empty()
+                            {
+                                let (is_parse, err) = entries.remove(0);
+                                if is_parse {
+                                    parse_rej.push((r.i64(0), err));
+                                } else {
+                                    val_rej.push((r.i64(0), err));
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mut chunk = Vec::with_capacity(INSERT_ROWS_PER_STATEMENT);
+                    let total = stream_rows(&mut |line, row| {
+                        chunk.push((line, row));
+                        if chunk.len() >= INSERT_ROWS_PER_STATEMENT {
+                            flush(tx, &mut chunk, &mut parse_rejected, &mut validation_rejected)?;
+                        }
+                        Ok(())
+                    })?;
+                    flush(tx, &mut chunk, &mut parse_rejected, &mut validation_rejected)?;
+                    total
+                }
+            };
+
+            parse_rejected.sort_unstable_by_key(|(id, _)| *id);
+            validation_rejected.sort_unstable_by_key(|(id, _)| *id);
+            tx.insert_events(&[Event::new("load.received", file.feed)
+                .load(file_id)
+                .detail(json!({"name": file.name, "size": file.size, "records": total}))])?;
+            tx.insert_each(&parse_rejected, |(id, reason)| {
+                Event::new("record.rejected", file.feed)
+                    .load(file_id)
+                    .record(*id)
+                    .error_kind("parse")
+                    .reason(reason)
+            })?;
+            tx.insert_each(&validation_rejected, |(id, reason)| {
+                Event::new("record.rejected", file.feed)
+                    .load(file_id)
+                    .record(*id)
+                    .error_kind("validation")
+                    .reason(reason)
+            })?;
+            Ok((Admission::Admitted(file_id), total))
+        })
+    }
+
     /// Records a file whose content was already received, with `load.duplicate`.
     pub fn insert_duplicate(
         &self,
@@ -2059,7 +2515,7 @@ impl Db {
                 tx,
                 "file_id = $1 AND status = 'rejected' AND (CAST($2 AS TEXT) IS NULL OR error = CAST($2 AS TEXT))",
                 &params![file_id, reason],
-                "status = 'received', resources = NULL, error_kind = NULL, error = NULL,
+                "status = 'received', resources = NULL, resource_ref = NULL, error_kind = NULL, error = NULL,
                  response = NULL, attempts = 0, next_attempt_at = 0, submission = NULL,
                  transform_sha256 = NULL, transform_revision = NULL,
                  revision = revision + 1, updated_at = $3",
@@ -2151,51 +2607,59 @@ impl Db {
                 let Some(file) = tx.query_one(&lock, &params![candidate])? else {
                     return Ok(None);
                 };
-                // The marks are set by the statement that checks no row is in
-                // progress, so they count the rows as they are finished. The
-                // failing mark is this finish's count, lower too: once a Retry
-                // fixed rows, a later finish with more failing than this one
-                // alerts again. The rejected mark, kept for earlier versions,
-                // only goes up.
-                let moved = tx.query_one(
-                    &format!(
-                        "UPDATE files SET status = 'done', finished_at = $2,
-                                rejected_reported = CASE
-                                  WHEN rejected_reported > (SELECT COUNT(*) FROM records WHERE file_id = $1 AND status = 'rejected')
-                                  THEN rejected_reported
-                                  ELSE (SELECT COUNT(*) FROM records WHERE file_id = $1 AND status = 'rejected') END,
-                                failing_reported = (SELECT COUNT(*) FROM records WHERE file_id = $1 AND {FAILING})
-                         WHERE id = $1 AND status IN ('processing', 'unpacked')
-                           AND NOT EXISTS (SELECT 1 FROM records WHERE file_id = $1 AND status IN ('received', 'pending', 'submitted'))
-                         RETURNING id"
-                    ),
-                    &params![candidate, now_ms()],
-                )?;
-                if moved.is_none() {
-                    return Ok(None);
-                }
+                // The file's row is already locked above, so a Retry or
+                // reprocess waits for this transaction; one aggregate pass
+                // checks no row is in progress and computes every count.
                 let counts = tx
                     .query_one(
                         &format!(
                             "SELECT COUNT(id),
                                     CAST(COALESCE(SUM(CASE WHEN status = 'sent' THEN 1 ELSE 0 END), 0) AS BIGINT),
                                     CAST(COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) AS BIGINT),
-                                    CAST(COALESCE(SUM(CASE WHEN {FAILING} THEN 1 ELSE 0 END), 0) AS BIGINT)
+                                    CAST(COALESCE(SUM(CASE WHEN {FAILING} THEN 1 ELSE 0 END), 0) AS BIGINT),
+                                    CAST(COALESCE(SUM(CASE WHEN status IN ('received', 'pending', 'submitted') THEN 1 ELSE 0 END), 0) AS BIGINT)
                              FROM records WHERE file_id = $1"
                         ),
                         &params![candidate],
                     )?
                     .context("no counts")?;
-                let (total, sent, rejected, failing) =
-                    (counts.i64(0), counts.i64(1), counts.i64(2), counts.i64(3));
-                let first_failure = tx
-                    .query_one(
+                let (total, sent, rejected, failing, in_progress) = (
+                    counts.i64(0),
+                    counts.i64(1),
+                    counts.i64(2),
+                    counts.i64(3),
+                    counts.i64(4),
+                );
+                if in_progress > 0 {
+                    return Ok(None);
+                }
+                // The marks are updated from the counts read under the lock:
+                // the failing mark is this finish's count (lower too, once a
+                // Retry fixed rows); the rejected mark, kept for earlier
+                // versions, only goes up.
+                let moved = tx.query_one(
+                    "UPDATE files SET status = 'done', finished_at = $2,
+                            rejected_reported = CASE
+                              WHEN rejected_reported > $3 THEN rejected_reported ELSE $3 END,
+                            failing_reported = $4
+                     WHERE id = $1 AND status IN ('processing', 'unpacked')
+                     RETURNING id",
+                    &params![candidate, now_ms(), rejected, failing],
+                )?;
+                if moved.is_none() {
+                    return Ok(None);
+                }
+                let first_failure = if failing > 0 {
+                    tx.query_one(
                         &format!(
                             "SELECT line, error FROM records WHERE file_id = $1 AND {FAILING} ORDER BY line LIMIT 1"
                         ),
                         &params![candidate],
                     )?
-                    .map(|r| (r.i64(0), r.string(1)));
+                    .map(|r| (r.i64(0), r.string(1)))
+                } else {
+                    None
+                };
                 let mut detail = json!({"records": total, "sent": sent, "rejected": rejected, "failing": failing});
                 if file.string(1) == "unpacked" {
                     detail["container"] = json!(true);
@@ -2257,7 +2721,7 @@ impl Db {
 
     pub fn due_records(&self, feed: &str, limit: usize) -> Result<Vec<WorkItem>> {
         self.work_items(
-            "SELECT r.id, r.file_id, r.line, f.name, r.raw, r.resources, r.attempts, r.revision
+            "SELECT r.id, r.file_id, r.line, f.name, r.raw, COALESCE(r.resources, '[' || r.raw || ']'), r.attempts, r.revision
              FROM records r JOIN files f ON f.id = r.file_id
              WHERE r.feed_id = $1 AND r.status = 'pending' AND r.next_attempt_at <= $2
              ORDER BY r.id LIMIT $3",
@@ -2265,41 +2729,109 @@ impl Db {
         )
     }
 
-    /// Marks records whose source row is the resource to deliver as transformed,
-    /// in one statement per hundreds of records: the resource list is built from
-    /// the row in the store, so no payload travels. Each is given as (id,
+    /// Received records for bulk preflight: `(id, revision, raw_text)`, without
+    /// joining `files` or allocating `serde_json::Value` rows up front.
+    pub fn received_for_preflight(
+        &self,
+        feed: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, i64, String)>> {
+        self.with(|c| match c {
+            Conn::Sqlite(conn) => {
+                #[cfg(test)]
+                STATEMENTS.with(|n| n.set(n.get() + 1));
+                let mut stmt = conn.prepare_cached(SQLITE_RECEIVED_FOR_PREFLIGHT)?;
+                let mut rows = stmt.query(rusqlite::params![feed, limit as i64])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ));
+                }
+                Ok(out)
+            }
+            Conn::Postgres(_) => Ok(c
+                .query(
+                    "SELECT id, revision, raw FROM records
+                     WHERE feed_id = $1 AND status = 'received' ORDER BY id LIMIT $2",
+                    &params![feed, limit],
+                )?
+                .iter()
+                .map(|r| (r.i64(0), r.i64(1), r.string(2)))
+                .collect()),
+        })
+    }
+
+    /// Marks records whose source row is the resource to deliver as pending
+    /// without duplicating `raw` into `resources`. Each is given as (id,
     /// revision) and changes only while still `received` at that revision.
     pub fn mark_passthrough(&self, items: &[(i64, i64)]) -> Result<()> {
-        let now = now_ms();
-        for chunk in items.chunks(INSERT_ROWS_PER_STATEMENT) {
-            let rows: Vec<String> = (0..chunk.len())
-                .map(|i| {
-                    format!(
-                        "(CAST(${} AS BIGINT), CAST(${} AS BIGINT))",
-                        i * 2 + 2,
-                        i * 2 + 3
-                    )
-                })
-                .collect();
-            let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 2 + 1);
-            values.push(Param::Int(now));
-            for (id, revision) in chunk {
-                values.push(Param::Int(*id));
-                values.push(Param::Int(*revision));
-            }
-            self.execute(
-                &format!(
-                    "UPDATE records SET status = 'pending', resources = '[' || raw || ']', error_kind = NULL, error = NULL,
-                            attempts = 0, next_attempt_at = 0, transform_sha256 = NULL, transform_revision = NULL,
-                            updated_at = $1
-                     FROM (VALUES {}) AS v
-                     WHERE records.id = v.column1 AND records.revision = v.column2 AND records.status = 'received'",
-                    rows.join(", ")
-                ),
-                &values,
-            )?;
+        let rows: Vec<(i64, i64, Option<&str>)> =
+            items.iter().map(|&(id, rev)| (id, rev, None)).collect();
+        self.mark_passthrough_rows(&rows)
+    }
+
+    /// `mark_passthrough`, recording each record's `Type/id` reference in
+    /// `resource_ref` so submission and receipt settling never re-parse JSON.
+    pub fn mark_passthrough_with_refs(&self, items: &[(i64, i64, String)]) -> Result<()> {
+        let rows: Vec<(i64, i64, Option<&str>)> = items
+            .iter()
+            .map(|(id, rev, rref)| (*id, *rev, Some(rref.as_str())))
+            .collect();
+        self.mark_passthrough_rows(&rows)
+    }
+
+    fn mark_passthrough_rows(&self, items: &[(i64, i64, Option<&str>)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let now = now_ms();
+        self.transaction(|tx| match &mut *tx.conn {
+            Conn::Sqlite(c) => {
+                let mut stmt = c.prepare_cached(SQLITE_MARK_PASSTHROUGH)?;
+                for &(id, revision, rref) in items {
+                    #[cfg(test)]
+                    STATEMENTS.with(|n| n.set(n.get() + 1));
+                    stmt.execute(rusqlite::params![rref, now, id, revision])?;
+                }
+                Ok(())
+            }
+            Conn::Postgres(_) => {
+                for chunk in items.chunks(INSERT_ROWS_PER_STATEMENT) {
+                    let rows: Vec<String> = (0..chunk.len())
+                        .map(|i| {
+                            format!(
+                                "(CAST(${} AS BIGINT), CAST(${} AS BIGINT), CAST(${} AS TEXT))",
+                                i * 3 + 2,
+                                i * 3 + 3,
+                                i * 3 + 4
+                            )
+                        })
+                        .collect();
+                    let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 3 + 1);
+                    values.push(Param::Int(now));
+                    for &(id, revision, rref) in chunk {
+                        values.push(Param::Int(id));
+                        values.push(Param::Int(revision));
+                        values.push(rref.to_param());
+                    }
+                    tx.execute(
+                        &format!(
+                            "UPDATE records SET status = 'pending', resources = NULL, resource_ref = v.column3,
+                                    error_kind = NULL, error = NULL, attempts = 0, next_attempt_at = 0,
+                                    transform_sha256 = NULL, transform_revision = NULL, updated_at = $1
+                             FROM (VALUES {}) AS v
+                             WHERE records.id = v.column1 AND records.revision = v.column2 AND records.status = 'received'",
+                            rows.join(", ")
+                        ),
+                        &values,
+                    )?;
+                }
+                Ok(())
+            }
+        })
     }
 
     /// The transform's resources for a record still `received` at the item's
@@ -2311,8 +2843,12 @@ impl Db {
         resources: &Value,
         transform_sha256: Option<&str>,
     ) -> Result<bool> {
+        let resource_ref = resources
+            .get(0)
+            .and_then(|r| crate::transform::check_resource(r).ok())
+            .map(|key| crate::fhir::request_url(&key));
         Ok(self.execute(
-            "UPDATE records SET status = 'pending', resources = $2, error_kind = NULL, error = NULL,
+            "UPDATE records SET status = 'pending', resources = $2, resource_ref = $6, error_kind = NULL, error = NULL,
                     attempts = 0, next_attempt_at = 0, transform_sha256 = $5, transform_revision = revision,
                     updated_at = $3
              WHERE id = $1 AND status = 'received' AND revision = $4",
@@ -2321,7 +2857,8 @@ impl Db {
                 resources.to_string(),
                 now_ms(),
                 item.revision,
-                transform_sha256
+                transform_sha256,
+                resource_ref
             ],
         )? > 0)
     }
@@ -2339,20 +2876,33 @@ impl Db {
         error: &str,
         transform_sha256: Option<&str>,
     ) -> Result<bool> {
+        self.reject_record(item.id, item.revision, from, kind, error, transform_sha256)
+    }
+
+    /// `reject_item` by record id and revision directly.
+    pub fn reject_record(
+        &self,
+        id: i64,
+        revision: i64,
+        from: &str,
+        kind: &str,
+        error: &str,
+        transform_sha256: Option<&str>,
+    ) -> Result<bool> {
         self.transaction(|tx| {
             let Some(r) = tx.query_one(
                 "UPDATE records SET status = 'rejected', error_kind = $2, error = $3, transform_sha256 = $7,
                         transform_revision = revision, updated_at = $4
                  WHERE id = $1 AND status = $5 AND revision = $6
                  RETURNING feed_id, file_id",
-                &params![item.id, kind, error, now_ms(), from, item.revision, transform_sha256],
+                &params![id, kind, error, now_ms(), from, revision, transform_sha256],
             )?
             else {
                 return Ok(false);
             };
             tx.insert_events(&[Event::new("record.rejected", &r.string(0))
                 .load(r.i64(1))
-                .record(item.id)
+                .record(id)
                 .error_kind(kind)
                 .reason(error)])?;
             Ok(true)
@@ -2524,7 +3074,7 @@ impl Db {
             let now = now_ms();
             match raw {
                 Some(raw) => tx.execute(
-                    "UPDATE records SET status = 'received', original_raw = COALESCE(original_raw, raw), raw = $2, resources = NULL,
+                    "UPDATE records SET status = 'received', original_raw = COALESCE(original_raw, raw), raw = $2, resources = NULL, resource_ref = NULL,
                             error_kind = NULL, error = NULL, response = NULL, attempts = 0, next_attempt_at = 0,
                             transform_sha256 = NULL, transform_revision = NULL,
                             revision = revision + 1, updated_at = $3
@@ -2532,7 +3082,7 @@ impl Db {
                     &params![id, raw.to_string(), now],
                 )?,
                 None => tx.execute(
-                    "UPDATE records SET status = 'received', resources = NULL, error_kind = NULL, error = NULL,
+                    "UPDATE records SET status = 'received', resources = NULL, resource_ref = NULL, error_kind = NULL, error = NULL,
                             response = NULL, attempts = 0, next_attempt_at = 0, transform_sha256 = NULL,
                             transform_revision = NULL, revision = revision + 1, updated_at = $2
                      WHERE id = $1",
@@ -2554,41 +3104,70 @@ impl Db {
     // ---- submissions ($bulk-submit) ------------------------------------------
 
     /// Files of a feed with pending records that no submission holds yet, as the
-    /// manifest needs them: counted in the store, never listed record by record.
+    /// manifest needs them: driven from the feed's open files so SQLite never
+    /// builds a temp B-tree `GROUP BY` across millions of records.
     pub fn submittable_files(&self, feed: &str, limit: usize) -> Result<Vec<SubmittableFile>> {
-        let rows = self.query(
-            "SELECT r.file_id, f.name, f.source_key, COUNT(*), f.origin, f.sha256
-             FROM records r JOIN files f ON f.id = r.file_id
-             WHERE r.feed_id = $1 AND r.status = 'pending' AND r.submission IS NULL
-             GROUP BY r.file_id, f.name, f.source_key, f.origin, f.sha256
-             ORDER BY r.file_id LIMIT $2",
-            &params![feed, limit],
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let candidates = self.query(
+            "SELECT id, name, source_key, origin, sha256
+             FROM files
+             WHERE feed_id = $1 AND status IN ('processing', 'unpacked') AND manifest IS NULL
+             ORDER BY id",
+            &params![feed],
         )?;
-        let mut files = Vec::with_capacity(rows.len());
-        for r in &rows {
+        let mut files = Vec::with_capacity(candidates.len().min(limit));
+        for r in &candidates {
+            if files.len() >= limit {
+                break;
+            }
             let file_id = r.i64(0);
+            let Some(summary) = self.query_one(
+                "SELECT COUNT(*), MIN(id) FROM records
+                 WHERE file_id = $1 AND status = 'pending' AND submission IS NULL",
+                &params![file_id],
+            )?
+            else {
+                continue;
+            };
+            let count = summary.i64(0) as usize;
+            let Some(first_id) = summary.opt_i64(1) else {
+                continue;
+            };
+            if count == 0 {
+                continue;
+            }
             let resource_type = self
                 .query_one(
-                    "SELECT resources FROM records
-                     WHERE file_id = $1 AND status = 'pending' AND submission IS NULL ORDER BY id LIMIT 1",
-                    &params![file_id],
+                    "SELECT resource_ref, CASE WHEN resource_ref IS NULL THEN COALESCE(resources, '[' || raw || ']') END
+                     FROM records WHERE id = $1",
+                    &params![first_id],
                 )?
-                .and_then(|row| row.json(0))
-                .and_then(|v| {
-                    v.get(0)
-                        .and_then(|res| res.get("resourceType"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
+                .and_then(|row| {
+                    if let Some(rref) = row.opt_string(0) {
+                        rref.split(['/', '?'])
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        row.json(1).and_then(|v| {
+                            v.get(0)
+                                .and_then(|res| res.get("resourceType"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                    }
                 })
                 .unwrap_or_else(|| "Resource".to_string());
             files.push(SubmittableFile {
                 file_id,
                 name: r.string(1),
-                sha256: r.string(5),
+                sha256: r.string(4),
                 source_key: r.opt_string(2),
-                origin: r.opt_string(4),
+                origin: r.opt_string(3),
                 resource_type,
-                count: r.i64(3) as usize,
+                count,
             });
         }
         Ok(files)
@@ -2600,7 +3179,7 @@ impl Db {
     pub fn submittable_records(&self, feed: &str, limit: usize) -> Result<Vec<(i64, i64, Value)>> {
         Ok(self
             .query(
-                "SELECT id, revision, resources FROM records
+                "SELECT id, revision, COALESCE(resources, '[' || raw || ']') FROM records
                  WHERE feed_id = $1 AND status = 'pending' AND submission IS NULL
                  ORDER BY id LIMIT $2",
                 &params![feed, limit],
@@ -2631,7 +3210,7 @@ impl Db {
             for (file_id, expected) in files {
                 let claimed = tx.execute(
                     "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-                     WHERE file_id = $3 AND feed_id = $4 AND status = 'pending' AND submission IS NULL",
+                     WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
                     &params![token, now, file_id, feed],
                 )? as usize;
                 if claimed != *expected {
@@ -2665,36 +3244,52 @@ impl Db {
             insert_submission(tx, token, feed, submission_id, manifest, now, stamped)?;
             let mut claimed = 0;
             let mut files = std::collections::BTreeSet::new();
-            for chunk in records.chunks(INSERT_ROWS_PER_STATEMENT) {
-                let rows: Vec<String> = (0..chunk.len())
-                    .map(|i| {
-                        format!(
-                            "(CAST(${} AS BIGINT), CAST(${} AS BIGINT))",
-                            i * 2 + 3,
-                            i * 2 + 4
-                        )
-                    })
-                    .collect();
-                let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 2 + 2);
-                values.push(Param::Text(token.to_string()));
-                values.push(Param::Int(now));
-                for (id, revision) in chunk {
-                    values.push(Param::Int(*id));
-                    values.push(Param::Int(*revision));
+            match &mut *tx.conn {
+                Conn::Sqlite(c) => {
+                    let mut stmt = c.prepare_cached(SQLITE_CREATE_SUBMISSION_CLAIM)?;
+                    for &(id, revision) in records {
+                        #[cfg(test)]
+                        STATEMENTS.with(|n| n.set(n.get() + 1));
+                        let mut rows = stmt.query(rusqlite::params![token, now, id, revision])?;
+                        while let Some(row) = rows.next()? {
+                            claimed += 1;
+                            files.insert(row.get::<_, i64>(0)?);
+                        }
+                    }
                 }
-                let taken = tx.query(
-                    &format!(
-                        "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-                         FROM (VALUES {}) AS v
-                         WHERE records.id = v.column1 AND records.revision = v.column2
-                           AND records.status = 'pending' AND records.submission IS NULL
-                         RETURNING file_id",
-                        rows.join(", ")
-                    ),
-                    &values,
-                )?;
-                claimed += taken.len();
-                files.extend(taken.iter().map(|r| r.i64(0)));
+                Conn::Postgres(_) => {
+                    for chunk in records.chunks(INSERT_ROWS_PER_STATEMENT) {
+                        let rows: Vec<String> = (0..chunk.len())
+                            .map(|i| {
+                                format!(
+                                    "(CAST(${} AS BIGINT), CAST(${} AS BIGINT))",
+                                    i * 2 + 3,
+                                    i * 2 + 4
+                                )
+                            })
+                            .collect();
+                        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 2 + 2);
+                        values.push(Param::Text(token.to_string()));
+                        values.push(Param::Int(now));
+                        for (id, revision) in chunk {
+                            values.push(Param::Int(*id));
+                            values.push(Param::Int(*revision));
+                        }
+                        let taken = tx.query(
+                            &format!(
+                                "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
+                                 FROM (VALUES {}) AS v
+                                 WHERE records.id = v.column1 AND records.revision = v.column2
+                                   AND records.status = 'pending' AND records.submission IS NULL
+                                 RETURNING file_id",
+                                rows.join(", ")
+                            ),
+                            &values,
+                        )?;
+                        claimed += taken.len();
+                        files.extend(taken.iter().map(|r| r.i64(0)));
+                    }
+                }
             }
             if claimed < records.len() {
                 tx.rollback = true;
@@ -3002,6 +3597,23 @@ impl Db {
         missing: &[i64],
         error: &str,
     ) -> Result<bool> {
+        let sent_json: Vec<(i64, String)> = sent
+            .iter()
+            .map(|(id, response)| (*id, response.to_string()))
+            .collect();
+        self.settle_page_json(token, claim, &sent_json, missing, error)
+    }
+
+    /// `settle_page` taking pre-serialized JSON response strings so the bulk
+    /// settlement loop avoids allocating a `serde_json::Value` per record.
+    pub fn settle_page_json(
+        &self,
+        token: &str,
+        claim: Claim,
+        sent: &[(i64, String)],
+        missing: &[i64],
+        error: &str,
+    ) -> Result<bool> {
         self.transaction(|tx| {
             // The submission's row first, still under the poll's claim, as a
             // refusal takes it: then its records. Pages leave the epoch as it
@@ -3016,80 +3628,116 @@ impl Db {
             };
             let (feed, submission_id, failures) = (sub.string(0), sub.string(1), sub.i64(2));
             let now = now_ms();
-            let mut delivered = Vec::new();
-            for chunk in sent.chunks(INSERT_ROWS_PER_STATEMENT) {
-                let rows: Vec<String> = (0..chunk.len())
-                    .map(|i| {
-                        format!(
-                            "(CAST(${} AS BIGINT), CAST(${} AS TEXT))",
-                            i * 2 + 3,
-                            i * 2 + 4
-                        )
-                    })
-                    .collect();
-                let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 2 + 2);
-                values.push(Param::Int(now));
-                values.push(Param::Text(token.to_string()));
-                for (id, response) in chunk {
-                    values.push(Param::Int(*id));
-                    values.push(Param::Text(response.to_string()));
+            let mut delivered: Vec<(i64, i64)> = Vec::with_capacity(sent.len());
+            let mut rejected: Vec<(i64, i64)> = Vec::with_capacity(missing.len());
+            match &mut *tx.conn {
+                Conn::Sqlite(c) => {
+                    {
+                        let mut stmt = c.prepare_cached(SQLITE_SETTLE_SENT)?;
+                        for (id, body) in sent {
+                            #[cfg(test)]
+                            STATEMENTS.with(|n| n.set(n.get() + 1));
+                            let mut rows =
+                                stmt.query(rusqlite::params![body.as_str(), now, *id, token])?;
+                            while let Some(row) = rows.next()? {
+                                delivered.push((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
+                            }
+                        }
+                    }
+                    {
+                        let mut stmt = c.prepare_cached(SQLITE_SETTLE_MISSING)?;
+                        for &id in missing {
+                            #[cfg(test)]
+                            STATEMENTS.with(|n| n.set(n.get() + 1));
+                            let mut rows =
+                                stmt.query(rusqlite::params![error, now, id, token])?;
+                            while let Some(row) = rows.next()? {
+                                rejected.push((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
+                            }
+                        }
+                    }
                 }
-                delivered.extend(tx.query(
-                    &format!(
-                        "UPDATE records SET status = 'sent', response = v.column2, error_kind = NULL, error = NULL, updated_at = $1
-                         FROM (VALUES {}) AS v
-                         WHERE records.id = v.column1 AND records.status = 'submitted' AND records.submission = $2
-                         RETURNING id, file_id",
-                        rows.join(", ")
-                    ),
-                    &values,
-                )?);
-            }
-            let mut rejected = Vec::new();
-            for chunk in missing.chunks(INSERT_ROWS_PER_STATEMENT) {
-                let mut values = params![now, token, error].to_vec();
-                values.extend(chunk.iter().map(|id| Param::Int(*id)));
-                rejected.extend(tx.query(
-                    &format!(
-                        "UPDATE records SET status = 'rejected', error_kind = 'server', error = $3, updated_at = $1
-                         WHERE status = 'submitted' AND submission = $2 AND id IN ({})
-                         RETURNING id, file_id",
-                        marks(4, chunk.len())
-                    ),
-                    &values,
-                )?);
+                Conn::Postgres(_) => {
+                    for chunk in sent.chunks(INSERT_ROWS_PER_STATEMENT) {
+                        let rows: Vec<String> = (0..chunk.len())
+                            .map(|i| {
+                                format!(
+                                    "(CAST(${} AS BIGINT), CAST(${} AS TEXT))",
+                                    i * 2 + 3,
+                                    i * 2 + 4
+                                )
+                            })
+                            .collect();
+                        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 2 + 2);
+                        values.push(Param::Int(now));
+                        values.push(Param::Text(token.to_string()));
+                        for (id, body) in chunk {
+                            values.push(Param::Int(*id));
+                            values.push(Param::Text(body.clone()));
+                        }
+                        delivered.extend(
+                            tx.query(
+                                &format!(
+                                    "UPDATE records SET status = 'sent', response = v.column2, error_kind = NULL, error = NULL, updated_at = $1
+                                     FROM (VALUES {}) AS v
+                                     WHERE records.id = v.column1 AND records.status = 'submitted' AND records.submission = $2
+                                     RETURNING id, file_id",
+                                    rows.join(", ")
+                                ),
+                                &values,
+                            )?
+                            .iter()
+                            .map(|r| (r.i64(0), r.i64(1))),
+                        );
+                    }
+                    for chunk in missing.chunks(INSERT_ROWS_PER_STATEMENT) {
+                        let mut values = params![now, token, error].to_vec();
+                        values.extend(chunk.iter().map(|id| Param::Int(*id)));
+                        rejected.extend(
+                            tx.query(
+                                &format!(
+                                    "UPDATE records SET status = 'rejected', error_kind = 'server', error = $3, updated_at = $1
+                                     WHERE status = 'submitted' AND submission = $2 AND id IN ({})
+                                     RETURNING id, file_id",
+                                    marks(4, chunk.len())
+                                ),
+                                &values,
+                            )?
+                            .iter()
+                            .map(|r| (r.i64(0), r.i64(1))),
+                        );
+                    }
+                }
             }
             tx.execute(
                 "UPDATE submissions SET sent = sent + $2, rejected = rejected + $3 WHERE token = $1",
                 &params![token, delivered.len(), rejected.len()],
             )?;
             let run = crate::bulk::run_key(token);
-            let mut events: Vec<(i64, Event)> = Vec::with_capacity(delivered.len() + rejected.len());
-            for r in &delivered {
-                let event = if failures > 0 {
-                    Event::new("record.recovered", &feed).detail(
-                        json!({"submission": submission_id, "run": run, "failures": failures}),
-                    )
-                } else {
-                    Event::new("record.delivered", &feed)
-                        .detail(json!({"submission": submission_id, "run": run}))
-                };
-                events.push((r.i64(0), event.load(r.i64(1)).record(r.i64(0))));
-            }
-            for r in &rejected {
-                events.push((
-                    r.i64(0),
-                    Event::new("record.rejected", &feed)
-                        .load(r.i64(1))
-                        .record(r.i64(0))
-                        .error_kind("server")
-                        .reason(error)
-                        .detail(json!({"submission": submission_id, "run": run})),
-                ));
-            }
-            events.sort_by_key(|(id, _)| *id);
-            let events: Vec<Event> = events.into_iter().map(|(_, e)| e).collect();
-            tx.insert_events(&events)?;
+            let (delivered_kind, delivered_detail) = if failures > 0 {
+                (
+                    "record.recovered",
+                    json!({"submission": submission_id, "run": run, "failures": failures})
+                        .to_string(),
+                )
+            } else {
+                (
+                    "record.delivered",
+                    json!({"submission": submission_id, "run": run}).to_string(),
+                )
+            };
+            let rejected_detail =
+                json!({"submission": submission_id, "run": run}).to_string();
+            let rejected_reason = crate::events::reason_text(error);
+            tx.insert_settled_events(
+                &feed,
+                &delivered,
+                &rejected,
+                delivered_kind,
+                &delivered_detail,
+                &rejected_detail,
+                &rejected_reason,
+            )?;
             Ok(true)
         })
     }
@@ -3201,12 +3849,83 @@ impl Db {
     ) -> Result<Vec<(i64, i64, Value)>> {
         Ok(self
             .query(
-                "SELECT id, file_id, resources FROM records
+                "SELECT id, file_id, COALESCE(resources, '[' || raw || ']') FROM records
                  WHERE submission = $1 AND status = 'submitted' AND id > $2 ORDER BY id LIMIT $3",
                 &params![token, after_id, limit.min(i64::MAX as usize) as i64],
             )?
             .iter()
             .map(|r| (r.i64(0), r.i64(1), r.json(2).unwrap_or(Value::Null)))
+            .collect())
+    }
+
+    /// A page of a submission's records past `after_id` for receipt settling.
+    /// When `resource_ref` is populated, `fallback_resources` is `None` so no
+    /// payload is read.
+    pub fn submitted_record_refs_after(
+        &self,
+        token: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<SubmittedRecordRef>> {
+        let cap = limit.min(i64::MAX as usize) as i64;
+        self.with(|c| match c {
+            Conn::Sqlite(conn) => {
+                #[cfg(test)]
+                STATEMENTS.with(|n| n.set(n.get() + 1));
+                let mut stmt = conn.prepare_cached(SQLITE_SUBMITTED_REFS_AFTER)?;
+                let mut rows = stmt.query(rusqlite::params![token, after_id, cap])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    out.push(SubmittedRecordRef {
+                        id: row.get::<_, i64>(0)?,
+                        resource_ref: row.get::<_, Option<String>>(1)?,
+                        fallback_resources: row.get::<_, Option<String>>(2)?,
+                    });
+                }
+                Ok(out)
+            }
+            Conn::Postgres(_) => Ok(c
+                .query(
+                    "SELECT id, resource_ref,
+                            CASE WHEN resource_ref IS NULL THEN COALESCE(resources, '[' || raw || ']') END
+                     FROM records
+                     WHERE submission = $1 AND status = 'submitted' AND id > $2 ORDER BY id LIMIT $3",
+                    &params![token, after_id, cap],
+                )?
+                .iter()
+                .map(|r| SubmittedRecordRef {
+                    id: r.i64(0),
+                    resource_ref: r.opt_string(1),
+                    fallback_resources: r.opt_string(2),
+                })
+                .collect()),
+        })
+    }
+
+    /// Unarchived source files of `feed` that belong to `token`, driven from
+    /// `files` with a single `EXISTS` probe per file rather than scanning every
+    /// record of the submission.
+    pub fn submission_files_to_archive(
+        &self,
+        feed: &str,
+        token: &str,
+    ) -> Result<Vec<ArchivableFile>> {
+        Ok(self
+            .query(
+                "SELECT f.id, f.source_key, f.name, f.origin
+                 FROM files f
+                 WHERE f.feed_id = $1 AND f.source_key IS NOT NULL AND f.archived = 0
+                   AND EXISTS (SELECT 1 FROM records r WHERE r.file_id = f.id AND (r.submission || '') = $2)
+                 ORDER BY f.id",
+                &params![feed, token],
+            )?
+            .iter()
+            .map(|r| ArchivableFile {
+                file_id: r.i64(0),
+                source_key: r.string(1),
+                name: r.string(2),
+                origin: r.opt_string(3),
+            })
             .collect())
     }
 
@@ -6245,6 +6964,217 @@ mod tests {
         // Purging the newest does not hand its id to the next check.
         assert_eq!(db.purge_checks(i64::MAX, 10).unwrap(), 1);
         assert!(db.insert_check("lab").unwrap() > newest);
+    }
+
+    #[test]
+    fn sqlite_bulk_record_updates_seek_primary_key() {
+        let db = Db::in_memory().unwrap();
+        if db.is_postgres() {
+            return;
+        }
+        // Populate multiple files (> INSERT_ROWS_PER_STATEMENT rows total) so
+        // the planner sees realistic file selectivity both before and after ANALYZE.
+        let mut first_file = 0;
+        for f in 1..=10_i64 {
+            let file = db
+                .insert_file(
+                    "feed",
+                    "Feed",
+                    &format!("batch-{f}.ndjson"),
+                    &format!("sha-plan-{f}"),
+                    1000,
+                    "processing",
+                    None,
+                    Some(&format!("s3/batch-{f}.ndjson")),
+                    Some("store"),
+                )
+                .unwrap();
+            if f == 1 {
+                first_file = file;
+            }
+            let rows: Vec<ReadRow> = (1..=50)
+                .map(|i| {
+                    (
+                        i,
+                        json!({"resourceType": "Patient", "id": format!("p-{f}-{i}")}),
+                        None,
+                    )
+                })
+                .collect();
+            db.insert_records(file, "feed", &rows).unwrap();
+        }
+        let file = first_file;
+
+        let assert_pk_seek = |label: &str, sql: &str, params: &[Param]| {
+            let plan: Vec<String> = db
+                .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+                .unwrap()
+                .iter()
+                .map(|r| r.string(3))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("SEARCH records USING INTEGER PRIMARY KEY")),
+                "{label} did not seek INTEGER PRIMARY KEY: {plan:#?}"
+            );
+            assert!(
+                !plan.iter().any(|line| {
+                    line.starts_with("SCAN records")
+                        || line.contains("records_submission_id")
+                        || line.contains("AUTOMATIC COVERING INDEX")
+                }),
+                "{label} scanned records or submission index: {plan:#?}"
+            );
+        };
+
+        for phase in ["before ANALYZE", "after ANALYZE"] {
+            if phase == "after ANALYZE" {
+                db.with(|c| c.batch("ANALYZE")).unwrap();
+            }
+            assert_pk_seek(
+                &format!("mark_passthrough ({phase})"),
+                &SQLITE_MARK_PASSTHROUGH.replace('?', "$"),
+                &params!["Patient/p-1", 1000_i64, 1_i64, 0_i64],
+            );
+            assert_pk_seek(
+                &format!("create_submission ({phase})"),
+                &SQLITE_CREATE_SUBMISSION_CLAIM.replace('?', "$"),
+                &params!["tok", 1000_i64, 1_i64, 0_i64],
+            );
+            assert_pk_seek(
+                &format!("settle_sent ({phase})"),
+                &SQLITE_SETTLE_SENT.replace('?', "$"),
+                &params!["[]", 1000_i64, 1_i64, "tok"],
+            );
+            assert_pk_seek(
+                &format!("settle_missing ({phase})"),
+                &SQLITE_SETTLE_MISSING.replace('?', "$"),
+                &params!["missing", 1000_i64, 1_i64, "tok"],
+            );
+            // archive_submission probes files + EXISTS via records_file instead
+            // of scanning every record of the submission.
+            let assert_uses_records_file = |label: &str, sql: &str, params: &[Param]| {
+                let plan: Vec<String> = db
+                    .query(&format!("EXPLAIN QUERY PLAN {sql}"), params)
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.string(3))
+                    .collect();
+                assert!(
+                    plan.iter().any(|line| line.contains("records_file")),
+                    "{label} did not use records_file: {plan:#?}"
+                );
+                assert!(
+                    !plan.iter().any(|line| {
+                        line.starts_with("SCAN records")
+                            || line.contains("records_submission_id")
+                            || line.contains("records_feed_status")
+                    }),
+                    "{label} scanned records, feed_status, or submission index: {plan:#?}"
+                );
+            };
+            assert_uses_records_file(
+                &format!("submission_files_to_archive ({phase})"),
+                "SELECT f.id, f.source_key, f.name, f.origin
+                 FROM files f
+                 WHERE f.feed_id = $1 AND f.source_key IS NOT NULL AND f.archived = 0
+                   AND EXISTS (SELECT 1 FROM records r WHERE r.file_id = f.id AND (r.submission || '') = $2)
+                 ORDER BY f.id",
+                &params!["feed", "tok"],
+            );
+            assert_uses_records_file(
+                &format!("submittable_files count ({phase})"),
+                "SELECT COUNT(*), MIN(id) FROM records
+                 WHERE file_id = $1 AND status = 'pending' AND submission IS NULL",
+                &params![file],
+            );
+            assert_uses_records_file(
+                &format!("create_submission_for_files ({phase})"),
+                "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
+                 WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
+                &params!["tok", 1000_i64, file, "feed"],
+            );
+        }
+    }
+
+    #[test]
+    fn bulk_updates_handle_batches_larger_than_statement_chunk_and_respect_guards() {
+        let db = Db::in_memory().unwrap();
+        let file = db
+            .insert_file(
+                "feed",
+                "Feed",
+                "many.ndjson",
+                "sha-many",
+                1000,
+                "processing",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let n = 450i64;
+        let rows: Vec<ReadRow> = (1..=n)
+            .map(|i| {
+                (
+                    i,
+                    json!({"resourceType": "Patient", "id": format!("p-{i}")}),
+                    None,
+                )
+            })
+            .collect();
+        db.insert_records(file, "feed", &rows).unwrap();
+        let ids: Vec<i64> = db
+            .query(
+                "SELECT id FROM records WHERE file_id = $1 ORDER BY id",
+                &params![file],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.i64(0))
+            .collect();
+        assert_eq!(ids.len(), n as usize);
+
+        // Revision guard on mark_passthrough: last row given stale revision stays received.
+        let mut passthrough: Vec<(i64, i64)> = ids.iter().map(|&id| (id, 0)).collect();
+        passthrough.last_mut().unwrap().1 = 99;
+        db.mark_passthrough(&passthrough).unwrap();
+        let counts = db.feed_counts("feed").unwrap();
+        assert_eq!(counts["pending"], n - 1);
+        assert_eq!(counts["received"], 1);
+        db.mark_passthrough(&[(*ids.last().unwrap(), 0)]).unwrap();
+        assert_eq!(db.feed_counts("feed").unwrap()["pending"], n);
+
+        // create_submission claims all 450 rows in one go.
+        let claims: Vec<(i64, i64)> = ids.iter().map(|&id| (id, 0)).collect();
+        assert!(
+            db.create_submission("tok-many", "feed", "sub-many", &json!({}), &claims, false)
+                .unwrap()
+        );
+        assert_eq!(db.feed_counts("feed").unwrap()["submitted"], n);
+
+        // settle_page settles 440 as sent and 10 as missing.
+        let sub = db.submission("tok-many").unwrap().unwrap();
+        let claim = db.claim_submission(&sub, "inst-1", false).unwrap().unwrap();
+        let sent: Vec<(i64, Value)> = ids[..440]
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                (
+                    id,
+                    json!([{"reference": format!("Patient/p-{}", i + 1), "via": "$bulk-submit"}]),
+                )
+            })
+            .collect();
+        let missing = &ids[440..];
+        assert!(
+            db.settle_page("tok-many", claim, &sent, missing, "no receipt")
+                .unwrap()
+        );
+        let counts = db.feed_counts("feed").unwrap();
+        assert_eq!(counts["sent"], 440);
+        assert_eq!(counts["rejected"], 10);
+        assert_eq!(counts["submitted"], 0);
     }
 
     #[test]
