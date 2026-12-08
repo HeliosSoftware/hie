@@ -173,7 +173,7 @@ fn receiving_runner_with(
         store,
         "in",
         "in/processed",
-        "*.ndjson",
+        "*",
         Duration::ZERO,
     ));
     let nowhere = "http://127.0.0.1:1";
@@ -373,4 +373,36 @@ async fn a_spool_that_cannot_be_written_raises_an_alert_until_it_can() {
     let _ = runner.tick().await;
     assert_eq!(rows(&db, "SELECT id FROM files").len(), 1);
     assert_eq!(rows(&db, open).len(), 0);
+}
+
+/// The files of a zip are held together, so the limit is on what they unpack to,
+/// not on any one of them or on the zip itself.
+#[tokio::test]
+async fn a_zip_that_unpacks_over_the_limit_is_refused() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for name in ["a.ndjson", "b.ndjson"] {
+        zip.start_file(name, options).unwrap();
+        // 600 KiB each, of blank lines: under 1 MiB alone, over it together.
+        std::io::Write::write_all(&mut zip, &vec![b'\n'; 600 << 10]).unwrap();
+    }
+    let zip = zip.finish().unwrap().into_inner();
+    assert!(zip.len() < 1 << 20);
+    let store = Arc::new(InMemory::new());
+    put(&store, "in/drop.zip", zip).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+
+    let limited = "  max_whole_object_mib: 1\n";
+    let runner = receiving_runner_with(store, db.clone(), bulk.path(), limited, SOURCE_OBJECTS);
+    let _ = runner.tick().await;
+
+    let files = rows(&db, "SELECT name, status, error FROM files");
+    assert_eq!(files.len(), 1, "no entry becomes a load: {files:?}");
+    assert_eq!(files[0]["status"], "unreadable");
+    let error = files[0]["error"].as_str().unwrap();
+    assert!(error.contains("max_whole_object_mib"), "{error}");
+    assert_eq!(rows(&db, "SELECT id FROM records").len(), 0);
+    let alerts = rows(&db, "SELECT kind FROM alerts");
+    assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
 }

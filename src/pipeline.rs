@@ -1488,8 +1488,15 @@ impl FeedRunner {
                     None => Ok(Some(("kickoff", None))),
                     Some(url) => match bulk.poll(url).await {
                         Ok(Poll::InProgress) => Ok(None),
-                        Ok(Poll::Done { references, errors }) => {
-                            if self.settle(&sub.token, claim, &references, &errors).await? {
+                        Ok(Poll::Done {
+                            references,
+                            errors,
+                            first_error,
+                        }) => {
+                            if self
+                                .settle(&sub.token, claim, &references, errors, first_error)
+                                .await?
+                            {
                                 Ok(Some(("done", None)))
                             } else {
                                 Ok(Some(("stale", None)))
@@ -1587,11 +1594,12 @@ impl FeedRunner {
         token: &str,
         claim: crate::db::Claim,
         references: &std::collections::HashSet<String>,
-        errors: &[String],
+        errors: usize,
+        first_error: Option<String>,
     ) -> Result<bool> {
-        let hint = match errors.len() {
-            0 => String::new(),
-            n => format!(" HFS reported {n} error(s); the first: {}", errors[0]),
+        let hint = match first_error {
+            None => String::new(),
+            Some(first) => format!(" HFS reported {errors} error(s); the first: {first}"),
         };
         let missing_reason = bulk::scrub(
             &format!("no receipt from HFS for this resource.{hint}"),

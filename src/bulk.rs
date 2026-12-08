@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::credentials::Credentials;
 use crate::destination::Destination;
 use crate::fhir::{self, SendError};
-use crate::manifest::origin;
+use crate::manifest::{LINE_MAX, origin};
 
 /// Whether `path` lies inside `dir`, as the filesystem resolves both (symbolic
 /// links and `..` included). A path that cannot be resolved, because it is missing
@@ -198,8 +198,10 @@ pub enum Poll {
     Done {
         /// `Type/id` of every resource HFS stored.
         references: HashSet<String>,
-        /// What HFS said about the lines it could not store.
-        errors: Vec<String>,
+        /// How many outcomes HFS gave about lines it could not store.
+        errors: usize,
+        /// The first of them.
+        first_error: Option<String>,
     },
 }
 
@@ -512,7 +514,8 @@ impl BulkSubmitter {
     /// every receipt file were read.
     pub async fn poll(&self, status_url: &str) -> Result<Poll, SendError> {
         let mut references = HashSet::new();
-        let mut errors = Vec::new();
+        let mut errors = 0;
+        let mut first_error = None;
         let mut next = Some(status_url.to_string());
         while let Some(url) = next.take() {
             let (response, authorized) = self.get(&url, status_url, "application/json").await?;
@@ -550,18 +553,21 @@ impl BulkSubmitter {
             })?;
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    for line in self.lines(file_url, status_url).await? {
+                    self.lines(file_url, status_url, |line| {
                         if let Some(reference) = line.get("reference").and_then(Value::as_str) {
                             references.insert(reference.to_string());
                         }
-                    }
+                    })
+                    .await?;
                 }
             }
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    for line in self.lines(file_url, status_url).await? {
-                        errors.push(fhir::outcome_text(&line));
-                    }
+                    self.lines(file_url, status_url, |line| {
+                        errors += 1;
+                        first_error.get_or_insert_with(|| fhir::outcome_text(&line));
+                    })
+                    .await?;
                 }
             }
             next = manifest["link"]
@@ -572,11 +578,23 @@ impl BulkSubmitter {
                 .and_then(|l| l["url"].as_str())
                 .map(str::to_string);
         }
-        Ok(Poll::Done { references, errors })
+        Ok(Poll::Done {
+            references,
+            errors,
+            first_error,
+        })
     }
 
-    async fn lines(&self, url: &str, status_url: &str) -> Result<Vec<Value>, SendError> {
-        let text = self
+    /// Reads a receipt file as it arrives, giving each line that is JSON to
+    /// `each`: a submission's receipts name every resource, so the file is
+    /// never held whole.
+    async fn lines(
+        &self,
+        url: &str,
+        status_url: &str,
+        mut each: impl FnMut(Value),
+    ) -> Result<(), SendError> {
+        let mut response = self
             .get(
                 url,
                 status_url,
@@ -587,17 +605,64 @@ impl BulkSubmitter {
             .error_for_status()
             .map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
-            })?
-            .text()
-            .await
-            .map_err(|e| {
-                SendError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
             })?;
-        Ok(text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect())
+        let mut lines = Lines::new(LINE_MAX);
+        let mut json = |line: &[u8]| {
+            let line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
+            if let Ok(value) = serde_json::from_slice(line) {
+                each(value);
+            }
+        };
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            SendError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
+        })? {
+            if !lines.push(&chunk, &mut json) {
+                return Err(SendError::Transient(format!(
+                    "a receipt line at {} is longer than {LINE_MAX} bytes",
+                    shown(url)
+                )));
+            }
+        }
+        lines.end(&mut json);
+        Ok(())
+    }
+}
+
+/// Cuts a stream of bytes into lines, holding only the unfinished one.
+struct Lines {
+    line: Vec<u8>,
+    max: usize,
+}
+
+impl Lines {
+    fn new(max: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            max,
+        }
+    }
+
+    /// Gives `each` every line `chunk` finishes. `false` when a line is longer
+    /// than the maximum.
+    fn push(&mut self, mut chunk: &[u8], each: &mut impl FnMut(&[u8])) -> bool {
+        while let Some(end) = chunk.iter().position(|b| *b == b'\n') {
+            self.line.extend_from_slice(&chunk[..end]);
+            if self.line.len() > self.max {
+                return false;
+            }
+            each(&self.line);
+            self.line.clear();
+            chunk = &chunk[end + 1..];
+        }
+        self.line.extend_from_slice(chunk);
+        self.line.len() <= self.max
+    }
+
+    /// The last line, when no line feed ended it.
+    fn end(self, each: &mut impl FnMut(&[u8])) {
+        if !self.line.is_empty() {
+            each(&self.line);
+        }
     }
 }
 
@@ -677,6 +742,23 @@ mod tests {
             status
         ));
         assert!(!token_goes_to("/receipts/1", base, status));
+    }
+
+    #[test]
+    fn receipt_lines_are_the_same_however_the_bytes_arrive() {
+        let file = b"{\"a\":1}\r\n\n{\"b\":2}\nlast";
+        for size in 1..=file.len() {
+            let mut got = Vec::new();
+            let mut each = |line: &[u8]| got.push(line.to_vec());
+            let mut lines = Lines::new(8);
+            assert!(file.chunks(size).all(|c| lines.push(c, &mut each)));
+            lines.end(&mut each);
+            let want: [&[u8]; 4] = [b"{\"a\":1}\r", b"", b"{\"b\":2}", b"last"];
+            assert_eq!(got, want, "in pieces of {size}");
+        }
+        for long in [&b"123456789"[..], b"123456789\n"] {
+            assert!(!Lines::new(8).push(long, &mut |_| {}));
+        }
     }
 
     /// A server that answers every request with `answer`, then closes.
