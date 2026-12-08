@@ -1,4 +1,6 @@
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,16 +16,71 @@ use crate::db::{Admission, CheckFailure, Db, Delivery, NewFile, Rule, WorkItem, 
 use crate::fhir::{self, DeliveryKey, EntryResult, FhirClient, SendError};
 use crate::reader;
 use crate::secrets::Secrets;
-use crate::source::{Incoming, Source, Unshareable};
+use crate::source::{Fetched, Incoming, Source, SpoolError, Unshareable};
 use crate::transform::{self, Outcome, Transformer};
 use crate::worker::WorkerLimits;
+use tempfile::NamedTempFile;
 use tokio::sync::Notify;
 
 mod manifest;
 
 const TRANSFORM_CHUNK: usize = 200;
+/// Records of a spooled NDJSON object held in memory at a time while it is admitted.
+const ADMIT_CHUNK: usize = 1_000;
 /// Records settled per page when a submission's receipts come back.
 const SETTLE_PAGE: usize = 5_000;
+
+/// Where the content of a fetched object is.
+enum Body {
+    Memory(Vec<u8>),
+    /// On disk; the file goes when this is dropped.
+    Spooled(NamedTempFile),
+}
+
+/// A handle on a spooled body, at its start. Cloned from the open file rather
+/// than opened by path, so it reads on even if the name is gone.
+fn rewound(spooled: &NamedTempFile) -> Result<File> {
+    let mut file = spooled
+        .as_file()
+        .try_clone()
+        .context("opening the spooled object")?;
+    file.rewind().context("rewinding the spooled object")?;
+    Ok(file)
+}
+
+/// Removes what a killed process left in a source's spool directory. The
+/// directory itself stays, so a download starting in it cannot lose it.
+fn clear_spool(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Err(e) = std::fs::remove_file(entry.path()) {
+            tracing::warn!("cannot remove {}: {e}", entry.path().display());
+        }
+    }
+}
+
+/// The files of a zip, each read whole, without folders and macOS metadata.
+fn zip_entries(reader: impl Read + Seek) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut archive = zip::ZipArchive::new(reader)?;
+    let mut out = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let path = entry.name().to_string();
+        let base = path.rsplit('/').next().unwrap_or(&path).to_string();
+        if base.starts_with('.') || path.starts_with("__MACOSX") {
+            continue;
+        }
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut data)?;
+        out.push((path, data));
+    }
+    Ok(out)
+}
 
 /// A scan that failed: at which step, for the check it answers, and why, for the log.
 struct ScanError(CheckFailure, anyhow::Error);
@@ -591,6 +648,9 @@ impl FeedRunner {
         let mut done = HashSet::new();
         // The first object this pass could not fetch.
         let mut unfetched = None;
+        // Object bodies wait on disk, not in memory, while they are taken.
+        let spool = self.bulk_dir.join("spool").join(&self.feed.id);
+        clear_spool(&spool);
         for (key, name, size) in listed {
             // Someone else's bucket keeps what we took: known by name and size,
             // it is not downloaded again just to recognise its hash.
@@ -604,8 +664,12 @@ impl FeedRunner {
                 done.insert(key);
                 continue;
             }
-            let incoming = match source.fetch(&key).await {
-                Ok(incoming) => incoming,
+            let fetched = match source.fetch_to(&key, &spool).await {
+                Ok(fetched) => fetched,
+                // The local disk, not the store: the object could not be taken.
+                Err(e) if e.downcast_ref::<SpoolError>().is_some() => {
+                    return Err(ScanError(Taking, e));
+                }
                 // Announced, then gone before this pass reached it: nothing to take.
                 Err(e) if is_not_found(&e) => {
                     tracing::warn!(feed = %self.feed.id, key, "object no longer there, skipped");
@@ -626,7 +690,7 @@ impl FeedRunner {
                     break;
                 }
             };
-            self.ingest(incoming)
+            self.ingest(fetched)
                 .await
                 .map_err(|e| ScanError(Taking, e))?;
             done.insert(key);
@@ -669,21 +733,25 @@ impl FeedRunner {
         delivered
     }
 
-    async fn ingest(&self, incoming: Incoming) -> Result<()> {
+    async fn ingest(&self, fetched: Fetched) -> Result<()> {
         let feed = &self.feed.id;
-        let Incoming { key, name, bytes } = incoming;
-        let sha = reader::sha256_hex(&bytes);
+        let (key, name, sha, size, body) = match fetched {
+            Fetched::Memory(Incoming { key, name, bytes }) => {
+                let sha = reader::sha256_hex(&bytes);
+                let size = bytes.len() as u64;
+                (key, name, sha, size, Body::Memory(bytes))
+            }
+            Fetched::Spooled(o) => (o.key, o.name, o.sha, o.size, Body::Spooled(o.file)),
+        };
         let found = self
             .db
             .find_file_by_hash(feed, &sha, self.same_reader(&name).as_deref())?;
         if let Some(original) = found {
-            return self
-                .duplicate(&key, &name, &sha, bytes.len() as u64, original)
-                .await;
+            return self.duplicate(&key, &name, &sha, size, original).await;
         }
 
         if name.to_ascii_lowercase().ends_with(".zip") {
-            return self.unpack(&key, &name, &sha, bytes).await;
+            return self.unpack(&key, &name, &sha, size, body).await;
         }
 
         // On the bulk path the object stays at its source until HFS has read it.
@@ -693,25 +761,35 @@ impl FeedRunner {
         } else {
             "local"
         };
-        let (admission, readable) = self.admit(
-            &NewFile {
-                feed,
-                source_name: &self.feed.name,
-                name: &name,
-                sha: &sha,
-                size: bytes.len() as u64,
-                source_key: keep.then_some(key.as_str()),
-                origin: keep.then_some(origin),
-            },
-            self.read(&name, &bytes),
-        )?;
+        let file = NewFile {
+            feed,
+            source_name: &self.feed.name,
+            name: &name,
+            sha: &sha,
+            size,
+            source_key: keep.then_some(key.as_str()),
+            origin: keep.then_some(origin),
+        };
+        let (admission, readable) = match body {
+            Body::Memory(bytes) => self.admit(&file, self.read(&name, &bytes))?,
+            Body::Spooled(spooled) => {
+                if self.feed.format.reader_for(&name) == Some(Format::Ndjson) {
+                    self.admit_ndjson(&file, BufReader::new(rewound(&spooled)?))?
+                } else {
+                    // The other formats are parsed as a whole.
+                    let mut bytes = Vec::with_capacity(size as usize);
+                    rewound(&spooled)?
+                        .read_to_end(&mut bytes)
+                        .context("reading the spooled object")?;
+                    self.admit(&file, self.read(&name, &bytes))?
+                }
+            }
+        };
         let file_id = match admission {
             Admission::Admitted(id) => id,
             // Taken meanwhile, by an instance that held the source before.
             Admission::AlreadyTaken(original) => {
-                return self
-                    .duplicate(&key, &name, &sha, bytes.len() as u64, original)
-                    .await;
+                return self.duplicate(&key, &name, &sha, size, original).await;
             }
         };
         if keep && readable {
@@ -814,26 +892,73 @@ impl FeedRunner {
                     self.db
                         .admit_file(file, Err(&format!("{e:#}")), same.as_deref())?;
                 if let Admission::Admitted(_) = admission {
-                    self.alerts.raise(
-                        Some(feed),
-                        "unreadable_file",
-                        &format!("{}: cannot read {name}: {e:#}", self.feed.name),
-                    )?;
+                    self.alert_unreadable(name, &format!("{e:#}"))?;
                 }
                 Ok((admission, false))
             }
         }
     }
 
+    /// Like `admit`, for NDJSON read from a stream: the records go into the
+    /// store a chunk at a time, so memory does not grow with the file.
+    fn admit_ndjson(
+        &self,
+        file: &NewFile,
+        body: impl std::io::BufRead,
+    ) -> Result<(Admission, bool)> {
+        let feed = &self.feed.id;
+        let name = file.name;
+        let same = self.same_reader(name);
+        let mut chunks = reader::NdjsonChunks::new(body);
+        let mut records = 0usize;
+        let (admission, unreadable) = self.db.admit_file_chunked(
+            file,
+            &mut || {
+                let chunk = chunks
+                    .next_chunk(ADMIT_CHUNK)
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(chunk.map(|chunk| {
+                    records += chunk.len();
+                    chunk
+                        .into_iter()
+                        .map(|r| (r.line, r.raw, r.parse_error))
+                        .collect()
+                }))
+            },
+            same.as_deref(),
+        )?;
+        if let Admission::Admitted(_) = admission {
+            match &unreadable {
+                None => tracing::info!(feed, file = %name, records, "received"),
+                Some(why) => self.alert_unreadable(name, why)?,
+            }
+        }
+        Ok((admission, unreadable.is_none()))
+    }
+
+    fn alert_unreadable(&self, name: &str, why: &str) -> Result<()> {
+        self.alerts.raise(
+            Some(&self.feed.id),
+            "unreadable_file",
+            &format!("{}: cannot read {name}: {why}", self.feed.name),
+        )?;
+        Ok(())
+    }
+
     /// A zip is a drop of several files: every entry whose extension fits the
     /// source's format becomes a load of its own, named `drop.zip!/entry`; the
     /// zip is recorded as `unpacked` (so it is not read twice) and archived. In
     /// a `fhir` source a bulk export manifest is skipped like any other entry.
-    async fn unpack(&self, key: &str, name: &str, sha: &str, bytes: Vec<u8>) -> Result<()> {
+    async fn unpack(&self, key: &str, name: &str, sha: &str, size: u64, body: Body) -> Result<()> {
         let feed = &self.feed.id;
-        let container =
-            self.db
-                .insert_container(feed, &self.feed.name, name, sha, bytes.len() as u64)?;
+        // Opened first: a spool that cannot be read leaves no container behind.
+        let (spooled, bytes) = match body {
+            Body::Memory(bytes) => (None, bytes),
+            Body::Spooled(file) => (Some((rewound(&file)?, file)), Vec::new()),
+        };
+        let container = self
+            .db
+            .insert_container(feed, &self.feed.name, name, sha, size)?;
         let wanted = match self.feed.format {
             Format::Csv => &["csv"][..],
             Format::Ndjson => &["ndjson", "jsonl"][..],
@@ -842,43 +967,28 @@ impl FeedRunner {
             // By its reader, below.
             Format::Fhir => &[][..],
         };
-        let entries =
-            match tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<u8>)>> {
-                let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-                let mut out = Vec::new();
-                for i in 0..archive.len() {
-                    let mut entry = archive.by_index(i)?;
-                    if entry.is_dir() {
-                        continue;
-                    }
-                    let path = entry.name().to_string();
-                    let base = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    if base.starts_with('.') || path.starts_with("__MACOSX") {
-                        continue;
-                    }
-                    let mut data = Vec::with_capacity(entry.size() as usize);
-                    std::io::Read::read_to_end(&mut entry, &mut data)?;
-                    out.push((path, data));
-                }
-                Ok(out)
-            })
-            .await?
-            {
-                Ok(entries) => entries,
-                Err(e) => {
-                    self.db.fail_file(container, &format!("{e:#}"))?;
-                    self.alerts.raise(
-                        Some(feed),
-                        "unreadable_file",
-                        &format!("{}: cannot open {name}: {e:#}", self.feed.name),
-                    )?;
-                    let archived = self
-                        .source()
-                        .acknowledge(key, &format!("{container}-{name}"))
-                        .await?;
-                    return self.db.mark_file_archived(container, &archived);
-                }
-            };
+        let entries = match tokio::task::spawn_blocking(move || match spooled {
+            // `_file` is held so the spooled zip stays until it is read.
+            Some((reader, _file)) => zip_entries(BufReader::new(reader)),
+            None => zip_entries(std::io::Cursor::new(bytes)),
+        })
+        .await?
+        {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.db.fail_file(container, &format!("{e:#}"))?;
+                self.alerts.raise(
+                    Some(feed),
+                    "unreadable_file",
+                    &format!("{}: cannot open {name}: {e:#}", self.feed.name),
+                )?;
+                let archived = self
+                    .source()
+                    .acknowledge(key, &format!("{container}-{name}"))
+                    .await?;
+                return self.db.mark_file_archived(container, &archived);
+            }
+        };
         let mut taken = 0;
         let mut stage_count = 0usize;
         for (path, data) in entries {

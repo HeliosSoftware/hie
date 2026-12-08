@@ -140,3 +140,171 @@ async fn an_ndjson_object_is_delivered_by_id_and_archived() {
             .is_ok()
     );
 }
+
+/// A source over `store` whose records are only received: with `source_objects`
+/// the objects stay in the bucket for the FHIR server, otherwise nothing is
+/// listening and delivery stays pending. What is checked is the intake, so the
+/// outcome of the rest of a tick is not looked at.
+fn receiving_runner(
+    store: Arc<InMemory>,
+    db: Arc<Db>,
+    bulk_dir: &std::path::Path,
+    delivery: &str,
+) -> FeedRunner {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let transform = repo.join("transforms/fhir_passthrough.py");
+    let feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
+        "id: chunked\nname: Chunked\nsource:\n  type: s3\n  bucket: unused\nformat: ndjson\ntransform: {}\n{delivery}",
+        transform.display().to_string().replace('\\', "/")
+    ))
+    .unwrap();
+    let source = Source::Object(ObjectSource::new(
+        store,
+        "in",
+        "in/processed",
+        "*.ndjson",
+        Duration::ZERO,
+    ));
+    let nowhere = "http://127.0.0.1:1";
+    FeedRunner::with_source(
+        feed,
+        source,
+        db.clone(),
+        Arc::new(FhirClient::new(nowhere)),
+        Arc::new(Alerter::new(db, None)),
+        "python3",
+        &repo.join("hie_runtime"),
+        nowhere,
+        nowhere,
+    )
+    .with_bulk_dir(bulk_dir)
+}
+
+const SOURCE_OBJECTS: &str = "delivery:\n  method: bulk_submit\n  bulk_from: source_objects\n";
+
+/// More lines than one admission chunk holds, with a bad one past the first chunk.
+fn many_patients() -> Vec<u8> {
+    (1..=5_000)
+        .map(|i| match i {
+            4_321 => "not json\n".to_string(),
+            _ => format!("{{\"resourceType\":\"Patient\",\"id\":\"p{i}\"}}\n"),
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+async fn put(store: &InMemory, key: &str, body: Vec<u8>) {
+    store
+        .put(&ObjectPath::from(key), body.into())
+        .await
+        .unwrap();
+}
+
+fn rows(db: &Db, sql: &str) -> Vec<Value> {
+    db.query_json(sql, []).unwrap()
+}
+
+fn spooled_files(bulk_dir: &std::path::Path) -> usize {
+    std::fs::read_dir(bulk_dir.join("spool/chunked"))
+        .expect("the object went through the spool")
+        .count()
+}
+
+#[tokio::test]
+async fn an_object_larger_than_a_chunk_is_one_load_with_every_record() {
+    let store = Arc::new(InMemory::new());
+    put(&store, "in/many.ndjson", many_patients()).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    // Left behind by a process that was killed during a download.
+    std::fs::create_dir_all(bulk.path().join("spool/chunked")).unwrap();
+    std::fs::write(bulk.path().join("spool/chunked/leftover"), "partial").unwrap();
+
+    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
+    let _ = runner.tick().await;
+
+    let files = rows(&db, "SELECT size, sha256 FROM files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["size"], many_patients().len());
+    assert_eq!(
+        files[0]["sha256"],
+        hie::reader::sha256_hex(&many_patients())
+    );
+    let records = rows(
+        &db,
+        "SELECT COUNT(*) AS n, COUNT(DISTINCT line) AS lines, MAX(line) AS last FROM records",
+    );
+    assert_eq!(
+        (&records[0]["n"], &records[0]["lines"], &records[0]["last"]),
+        (&json!(5_000), &json!(5_000), &json!(5_000))
+    );
+    let rejected = rows(&db, "SELECT line FROM records WHERE error_kind = 'parse'");
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0]["line"], 4_321);
+    assert_eq!(spooled_files(bulk.path()), 0);
+    // The FHIR server fetches it from the bucket, so it stays there.
+    assert!(
+        store
+            .head(&ObjectPath::from("in/many.ndjson"))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_spooled_object_taken_before_is_a_duplicate_by_hash() {
+    let store = Arc::new(InMemory::new());
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), "");
+
+    put(&store, "in/first.ndjson", many_patients()).await;
+    let _ = runner.tick().await;
+    put(&store, "in/again.ndjson", many_patients()).await;
+    let _ = runner.tick().await;
+
+    let files = rows(&db, "SELECT name, status FROM files ORDER BY id");
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[1]["name"], "again.ndjson");
+    assert_eq!(files[1]["status"], "duplicate");
+    assert_eq!(
+        rows(&db, "SELECT COUNT(*) AS n FROM records")[0]["n"],
+        5_000
+    );
+    assert_eq!(spooled_files(bulk.path()), 0);
+    assert!(
+        store
+            .head(&ObjectPath::from("in/processed/2-again.ndjson"))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn text_that_stops_being_utf8_part_way_leaves_no_records() {
+    let store = Arc::new(InMemory::new());
+    let mut body = many_patients();
+    body.extend_from_slice(b"\xff\xfe broken\n");
+    put(&store, "in/broken.ndjson", body).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+
+    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
+    let _ = runner.tick().await;
+
+    let files = rows(&db, "SELECT status, error FROM files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["status"], "unreadable");
+    assert!(files[0]["error"].as_str().unwrap().contains("not UTF-8"));
+    assert_eq!(rows(&db, "SELECT COUNT(*) AS n FROM records")[0]["n"], 0);
+    let alerts = rows(&db, "SELECT kind FROM alerts");
+    assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+    assert_eq!(spooled_files(bulk.path()), 0);
+    // Unreadable, so it is moved out of the way even on the bulk path.
+    assert!(
+        store
+            .head(&ObjectPath::from("in/processed/1-broken.ndjson"))
+            .await
+            .is_ok()
+    );
+}

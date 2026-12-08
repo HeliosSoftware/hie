@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,6 +14,8 @@ use object_store::{CredentialProvider, ObjectStore};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use secrecy::ExposeSecret;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
 
 use crate::config::{FeedConfig, RemoteAuth, SourceConfig, glob_match};
 use crate::credentials::{CredentialSettings, Credentials, TokenSource};
@@ -32,6 +35,38 @@ pub struct Incoming {
     pub name: String,
     pub bytes: Vec<u8>,
 }
+
+/// An object whose body is on disk instead of in memory.
+pub struct Spooled {
+    pub key: String,
+    pub name: String,
+    /// Removed when dropped. Read it through `reopen`, which starts at the beginning.
+    pub file: NamedTempFile,
+    /// SHA-256 of the body in hex, as `reader::sha256_hex` gives it.
+    pub sha: String,
+    pub size: u64,
+}
+
+/// What `Source::fetch_to` hands back.
+pub enum Fetched {
+    /// A source that holds the whole object in memory anyway.
+    Memory(Incoming),
+    Spooled(Spooled),
+}
+
+/// The body could not be written to the spool directory: a local failure, not
+/// the store's. It keeps no `source`, so that a local "permission denied" is
+/// not taken for the store refusing the object.
+#[derive(Debug)]
+pub struct SpoolError(String);
+
+impl std::fmt::Display for SpoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpoolError {}
 
 /// Where a feed's objects come from. `list` names what is waiting, `fetch` reads
 /// one object, and `acknowledge` moves it out of the way once its records are stored.
@@ -305,6 +340,15 @@ impl Source {
             Source::Database(d) => d.fetch(key),
             Source::Mllp(m) => m.folder.fetch(key),
             Source::Manifest => bail!("a manifest source has no object {key}"),
+        }
+    }
+
+    /// Like `fetch`, but an object store's body is streamed into a temporary
+    /// file under `spool_dir`, so it is never held in memory as a whole.
+    pub async fn fetch_to(&self, key: &str, spool_dir: &Path) -> Result<Fetched> {
+        match self {
+            Source::Object(o) => o.fetch_to(key, spool_dir).await.map(Fetched::Spooled),
+            _ => self.fetch(key).await.map(Fetched::Memory),
         }
     }
 
@@ -989,6 +1033,39 @@ impl ObjectSource {
             key: key.to_string(),
             name: path.filename().unwrap_or("object").to_string(),
             bytes,
+        })
+    }
+
+    async fn fetch_to(&self, key: &str, spool_dir: &Path) -> Result<Spooled> {
+        let path = object_path(key)?;
+        let got = self
+            .store
+            .get(&path)
+            .await
+            .with_context(|| format!("fetching {key}"))?;
+        // Logged before the body is read, so a process that dies during the
+        // download or the load can be tied to an object.
+        tracing::info!(key, size = got.meta.size, "downloading object");
+        let spooling = |e: std::io::Error| {
+            SpoolError(format!("spooling {key} to {}: {e}", spool_dir.display()))
+        };
+        std::fs::create_dir_all(spool_dir).map_err(spooling)?;
+        let mut file = NamedTempFile::new_in(spool_dir).map_err(spooling)?;
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut body = got.into_stream();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.with_context(|| format!("fetching {key}"))?;
+            file.write_all(&chunk).map_err(spooling)?;
+            hasher.update(&chunk);
+            size += chunk.len() as u64;
+        }
+        Ok(Spooled {
+            key: key.to_string(),
+            name: path.filename().unwrap_or("object").to_string(),
+            file,
+            sha: hex::encode(hasher.finalize()),
+            size,
         })
     }
 
@@ -1777,6 +1854,47 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn an_object_is_spooled_to_disk_with_its_hash_and_size() {
+        let store = Arc::new(InMemory::new());
+        let body: Vec<u8> = (0..100_000u32).flat_map(u32::to_le_bytes).collect();
+        store
+            .put(&ObjectPath::from("in/a.ndjson"), body.clone().into())
+            .await
+            .unwrap();
+        let source = Source::Object(ObjectSource::new(
+            store,
+            "in",
+            "in/processed",
+            "*",
+            Duration::ZERO,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+
+        let Fetched::Spooled(got) = source.fetch_to("in/a.ndjson", &spool).await.unwrap() else {
+            panic!("an object store spools");
+        };
+        assert_eq!(
+            (got.key.as_str(), got.name.as_str()),
+            ("in/a.ndjson", "a.ndjson")
+        );
+        assert_eq!(got.size, body.len() as u64);
+        assert_eq!(got.sha, crate::reader::sha256_hex(&body));
+        assert_eq!(std::fs::read(got.file.path()).unwrap(), body);
+
+        drop(got);
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
+
+        // A spool directory that cannot be created is told apart from the store failing.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "a file").unwrap();
+        let Err(error) = source.fetch_to("in/a.ndjson", &blocked).await else {
+            panic!("spooling under a file fails");
+        };
+        assert!(error.downcast_ref::<SpoolError>().is_some(), "{error:#}");
     }
 
     #[tokio::test]

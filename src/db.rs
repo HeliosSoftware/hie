@@ -1926,6 +1926,49 @@ impl Db {
         read: std::result::Result<&[ReadRow], &str>,
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<Admission> {
+        match read {
+            Ok(rows) => {
+                let mut whole = Some(rows);
+                let mut next = || Ok(whole.take());
+                Ok(self.admit_read(file, Ok(&mut next), same)?.0)
+            }
+            Err(reason) => Ok(self.admit_read::<&[ReadRow]>(file, Err(reason), same)?.0),
+        }
+    }
+
+    /// `admit_file` for a file read a chunk at a time, so that its rows are
+    /// never all held at once. `next` gives the following rows, `None` at the
+    /// end, and is not called when the content was already taken.
+    ///
+    /// The whole file still goes in one transaction. When `next` fails, that
+    /// transaction is rolled back and the file is recorded as unreadable, with
+    /// no records, in another; its reason comes back with the admission.
+    pub fn admit_file_chunked(
+        &self,
+        file: &NewFile,
+        next: &mut dyn FnMut() -> std::result::Result<Option<Vec<ReadRow>>, String>,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<(Admission, Option<String>)> {
+        match self.admit_read(file, Ok(next), same)? {
+            (admission, None) => Ok((admission, None)),
+            (_, Some(reason)) => {
+                let admission = self.admit_file(file, Err(&reason), same)?;
+                // Taken meanwhile: a duplicate, not an unreadable file.
+                let reason = matches!(admission, Admission::Admitted(_)).then_some(reason);
+                Ok((admission, reason))
+            }
+        }
+    }
+
+    /// One admission transaction, of a file's rows or of why it is unreadable.
+    /// A reason that comes back is `next` failing: nothing was written then,
+    /// and the admission returned with it does not stand.
+    fn admit_read<C: AsRef<[ReadRow]>>(
+        &self,
+        file: &NewFile,
+        read: std::result::Result<&mut dyn FnMut() -> std::result::Result<Option<C>, String>, &str>,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<(Admission, Option<String>)> {
         self.transaction(|tx| {
             if tx.postgres {
                 tx.execute(
@@ -1936,12 +1979,12 @@ impl Db {
             let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
             if let Some(original) = first_taken(rows, same) {
                 tx.rollback = true;
-                return Ok(Admission::AlreadyTaken(original));
+                return Ok((Admission::AlreadyTaken(original), None));
             }
             let now = now_ms();
-            let (status, finished_at, error) = match read {
+            let (status, finished_at, error) = match &read {
                 Ok(_) => ("processing", None, None),
-                Err(reason) => ("unreadable", Some(now), Some(reason)),
+                Err(reason) => ("unreadable", Some(now), Some(*reason)),
             };
             let file_id = tx
                 .query_one(
@@ -1964,19 +2007,39 @@ impl Db {
                 .map(|r| r.i64(0))
                 .context("INSERT returned no id")?;
             match read {
-                Ok(rows) => {
-                    let mut rejected = insert_record_rows(tx, file_id, file.feed, rows)?;
+                Ok(next) => {
+                    let mut records = 0;
+                    // Of the rows, only the rejected ones' ids and reasons
+                    // outlast their chunk.
+                    let mut rejected: Vec<(i64, String)> = Vec::new();
+                    loop {
+                        let chunk = match next() {
+                            Ok(Some(chunk)) => chunk,
+                            Ok(None) => break,
+                            Err(reason) => {
+                                tx.rollback = true;
+                                return Ok((Admission::Admitted(file_id), Some(reason)));
+                            }
+                        };
+                        let rows = chunk.as_ref();
+                        records += rows.len();
+                        rejected.extend(
+                            insert_record_rows(tx, file_id, file.feed, rows)?
+                                .into_iter()
+                                .map(|(id, row)| (id, rows[row].2.clone().unwrap_or_default())),
+                        );
+                    }
                     rejected.sort_unstable_by_key(|(id, _)| *id);
                     tx.insert_events(&[Event::new("load.received", file.feed)
                         .load(file_id)
-                        .detail(json!({"name": file.name, "size": file.size, "records": rows.len()}))])?;
+                        .detail(json!({"name": file.name, "size": file.size, "records": records}))])?;
                     // Each row's own reason; the events go in a chunk at a time.
-                    tx.insert_each(&rejected, |(id, row)| {
+                    tx.insert_each(&rejected, |(id, reason)| {
                         Event::new("record.rejected", file.feed)
                             .load(file_id)
                             .record(*id)
                             .error_kind("parse")
-                            .reason(rows[*row].2.as_deref().unwrap_or_default())
+                            .reason(reason)
                     })?;
                 }
                 Err(reason) => tx.insert_events(&[Event::new("load.unreadable", file.feed)
@@ -1984,7 +2047,7 @@ impl Db {
                     .reason(reason)
                     .detail(json!({"name": file.name, "size": file.size}))])?,
             }
-            Ok(Admission::Admitted(file_id))
+            Ok((Admission::Admitted(file_id), None))
         })
     }
 
@@ -4883,6 +4946,134 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- admission by chunks ----------------------------------------------
+
+    fn new_file<'a>(name: &'a str, sha: &'a str) -> NewFile<'a> {
+        NewFile {
+            feed: "src",
+            source_name: "Source",
+            name,
+            sha,
+            size: 10,
+            source_key: None,
+            origin: None,
+        }
+    }
+
+    /// A good row, or a rejected one when `error` says why.
+    fn row(line: i64, error: Option<&str>) -> ReadRow {
+        (line, json!({ "line": line }), error.map(String::from))
+    }
+
+    /// Admits a file whose reader gives `reads` in turn, then the end.
+    fn admit_chunks(
+        db: &Db,
+        file: &NewFile,
+        reads: Vec<std::result::Result<Vec<ReadRow>, String>>,
+    ) -> (Admission, Option<String>) {
+        let mut reads = reads.into_iter();
+        db.admit_file_chunked(file, &mut || reads.next().transpose(), None)
+            .unwrap()
+    }
+
+    fn count(db: &Db, table: &str) -> i64 {
+        db.query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .unwrap()
+            .unwrap()
+            .i64(0)
+    }
+
+    /// (kind, line of its record, reason, detail).
+    type Logged = (String, Option<i64>, Option<String>, Option<String>);
+
+    /// Every event, oldest first.
+    fn admission_events(db: &Db) -> Vec<Logged> {
+        db.query(
+            "SELECT e.kind, r.line, e.reason, e.detail FROM events e
+             LEFT JOIN records r ON r.id = e.record_id ORDER BY e.id",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.string(0), r.opt_i64(1), r.opt_string(2), r.opt_string(3)))
+        .collect()
+    }
+
+    #[test]
+    fn chunks_are_admitted_as_one_file() {
+        let db = Db::in_memory().unwrap();
+        let (admission, unreadable) = admit_chunks(
+            &db,
+            &new_file("a.ndjson", "sha"),
+            vec![
+                Ok(vec![row(1, None), row(2, Some("first"))]),
+                Ok(vec![]),
+                Ok(vec![row(3, None), row(4, Some("second"))]),
+                Ok(vec![row(5, None)]),
+            ],
+        );
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_eq!(unreadable, None);
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 5);
+        let events = admission_events(&db);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].0, "load.received");
+        let detail: Value = serde_json::from_str(events[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["records"], 5);
+        for (event, line, reason) in [(&events[1], 2, "first"), (&events[2], 4, "second")] {
+            assert_eq!(event.0, "record.rejected");
+            assert_eq!(event.1, Some(line));
+            assert_eq!(event.2.as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_midway_leaves_an_unreadable_file_without_records() {
+        let db = Db::in_memory().unwrap();
+        let (admission, unreadable) = admit_chunks(
+            &db,
+            &new_file("a.ndjson", "sha"),
+            vec![
+                Ok(vec![row(1, None), row(2, Some("bad line"))]),
+                Err("not UTF-8".into()),
+            ],
+        );
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_eq!(unreadable.as_deref(), Some("not UTF-8"));
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 0);
+        let file = db
+            .query_one("SELECT status, error FROM files", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.string(0), "unreadable");
+        assert_eq!(file.opt_string(1).as_deref(), Some("not UTF-8"));
+        let events = admission_events(&db);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "load.unreadable");
+    }
+
+    #[test]
+    fn content_already_taken_is_not_read_again() {
+        let db = Db::in_memory().unwrap();
+        let (first, _) = admit_chunks(&db, &new_file("a", "sha"), vec![Ok(vec![row(1, None)])]);
+        let Admission::Admitted(id) = first else {
+            panic!("{first:?}");
+        };
+        let second = db
+            .admit_file_chunked(
+                &new_file("b", "sha"),
+                &mut || panic!("a taken file is not read"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(second, (Admission::AlreadyTaken(id), None));
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 1);
+        assert_eq!(count(&db, "events"), 1);
+    }
 
     // ---- alert webhook events: the store's side, with time passed in -------
 

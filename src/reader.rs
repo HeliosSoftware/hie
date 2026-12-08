@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::BufRead;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -19,6 +20,8 @@ pub struct SourceRecord {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+
+const NOT_TEXT: &str = "file is not UTF-8 or UTF-16 with a byte-order mark";
 
 /// Decodes UTF-8 (with or without a byte-order mark) and UTF-16 with a byte-order mark.
 pub fn decode_text(bytes: &[u8]) -> Result<String> {
@@ -51,7 +54,7 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
     }
     match String::from_utf8(bytes.to_vec()) {
         Ok(s) => Ok(s),
-        Err(_) => bail!("file is not UTF-8 or UTF-16 with a byte-order mark"),
+        Err(_) => bail!(NOT_TEXT),
     }
 }
 
@@ -178,32 +181,105 @@ pub fn read_csv(text: &str) -> Result<Vec<SourceRecord>> {
 /// Reads NDJSON: one JSON object per line. A line that is not a JSON object is
 /// kept as a record with a parse error, and the rest of the file proceeds.
 pub fn read_ndjson(text: &str) -> Vec<SourceRecord> {
-    let mut out = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let line_no = i as i64 + 1;
-        let rec = match serde_json::from_str::<Value>(line) {
-            Ok(v @ Value::Object(_)) => SourceRecord {
-                line: line_no,
-                raw: v,
-                parse_error: None,
-            },
-            Ok(_) => SourceRecord {
-                line: line_no,
-                raw: json!({ "_text": line }),
-                parse_error: Some("line is not a JSON object".into()),
-            },
-            Err(e) => SourceRecord {
-                line: line_no,
-                raw: json!({ "_text": line }),
-                parse_error: Some(format!("invalid JSON: {e}")),
-            },
-        };
-        out.push(rec);
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, line)| ndjson_record(i as i64 + 1, line))
+        .collect()
+}
+
+/// The record of one NDJSON line, without its terminator. A blank line has none.
+fn ndjson_record(line_no: i64, line: &str) -> Option<SourceRecord> {
+    if line.trim().is_empty() {
+        return None;
     }
-    out
+    let (raw, parse_error) = match serde_json::from_str::<Value>(line) {
+        Ok(v @ Value::Object(_)) => (v, None),
+        Ok(_) => (
+            json!({ "_text": line }),
+            Some("line is not a JSON object".into()),
+        ),
+        Err(e) => (json!({ "_text": line }), Some(format!("invalid JSON: {e}"))),
+    };
+    Some(SourceRecord {
+        line: line_no,
+        raw,
+        parse_error,
+    })
+}
+
+/// Reads NDJSON from a stream a bounded number of records at a time, giving the
+/// same records as `read_ndjson` over the decoded file while holding only one
+/// chunk of them. UTF-16 text is the exception: it is decoded whole.
+pub struct NdjsonChunks<R> {
+    input: R,
+    line: Vec<u8>,
+    line_no: i64,
+    /// The records of a UTF-16 file that are still to be handed out.
+    decoded: Option<std::vec::IntoIter<SourceRecord>>,
+    done: bool,
+}
+
+impl<R: BufRead> NdjsonChunks<R> {
+    pub fn new(input: R) -> Self {
+        Self {
+            input,
+            line: Vec::new(),
+            line_no: 0,
+            decoded: None,
+            done: false,
+        }
+    }
+
+    /// The next records, at most `max` (and at least one), or `None` at the end.
+    /// An error means the whole file is unreadable, including the records of
+    /// earlier chunks.
+    pub fn next_chunk(&mut self, max: usize) -> Result<Option<Vec<SourceRecord>>> {
+        let max = max.max(1);
+        let mut chunk = Vec::new();
+        while chunk.len() < max {
+            if let Some(decoded) = &mut self.decoded {
+                chunk.extend(decoded.take(max - chunk.len()));
+                break;
+            }
+            if self.done {
+                break;
+            }
+            self.read_line(&mut chunk)?;
+        }
+        Ok((!chunk.is_empty()).then_some(chunk))
+    }
+
+    fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<()> {
+        self.line.clear();
+        let read = self.input.read_until(b'\n', &mut self.line);
+        if read.context("reading NDJSON")? == 0 {
+            self.done = true;
+            return Ok(());
+        }
+        self.line_no += 1;
+        let mut line = self.line.as_slice();
+        if self.line_no == 1 {
+            if line.starts_with(&[0xFF, 0xFE]) || line.starts_with(&[0xFE, 0xFF]) {
+                let mut whole = std::mem::take(&mut self.line);
+                self.input
+                    .read_to_end(&mut whole)
+                    .context("reading NDJSON")?;
+                self.decoded = Some(read_ndjson(&decode_text(&whole)?).into_iter());
+                return Ok(());
+            }
+            line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
+        }
+        // As `str::lines`: a carriage return belongs to the terminator only
+        // before a line feed.
+        if let Some(rest) = line.strip_suffix(b"\n") {
+            line = rest.strip_suffix(b"\r").unwrap_or(rest);
+        }
+        // A line feed is never part of a longer UTF-8 sequence, so checking
+        // line by line accepts exactly what checking the whole file does.
+        let text = std::str::from_utf8(line).map_err(|_| anyhow::anyhow!(NOT_TEXT))?;
+        chunk.extend(ndjson_record(self.line_no, text));
+        Ok(())
+    }
 }
 
 /// Reads a FHIR Bundle as one record per entry resource. A file holding a single
@@ -373,5 +449,54 @@ mod tests {
         let recs = read_fhir_bundle(r#"{"resourceType":"Patient","id":"x"}"#).unwrap();
         assert_eq!(recs.len(), 1);
         assert!(read_fhir_bundle(r#"{"a":1}"#).is_err());
+    }
+
+    fn chunks_of(bytes: &[u8], max: usize) -> Result<Vec<Vec<SourceRecord>>> {
+        // A tiny buffer, so lines span several reads.
+        let mut reader = NdjsonChunks::new(std::io::BufReader::with_capacity(3, bytes));
+        let mut chunks = Vec::new();
+        while let Some(chunk) = reader.next_chunk(max)? {
+            chunks.push(chunk);
+        }
+        assert!(reader.next_chunk(max)?.is_none());
+        Ok(chunks)
+    }
+
+    #[test]
+    fn chunked_ndjson_reads_what_the_whole_reader_reads() {
+        let mixed = "{\"a\":1}\r\n\r\n   \nnot json\r\n[1,2]\n{\"b\":\"\u{e9}\"}\n\n{\"c\":3}";
+        let utf16 = |bom: [u8; 2], to_bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+            bom.into_iter()
+                .chain(mixed.encode_utf16().flat_map(to_bytes))
+                .collect()
+        };
+        let files = [
+            Vec::new(),
+            b"\n\n".to_vec(),
+            b"\xEF\xBB\xBF".to_vec(),
+            mixed.as_bytes().to_vec(),
+            format!("\u{feff}{mixed}\n").into_bytes(),
+            b"{\"a\":1}\nbare return at the end\r".to_vec(),
+            utf16([0xFF, 0xFE], u16::to_le_bytes),
+            utf16([0xFE, 0xFF], u16::to_be_bytes),
+        ];
+        for file in files {
+            let whole = read(Format::Ndjson, &file).unwrap();
+            for max in [1, 2, 1000] {
+                let chunks = chunks_of(&file, max).unwrap();
+                assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
+                assert_eq!(chunks.concat(), whole, "{file:?} in chunks of {max}");
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_ndjson_fails_the_file_on_text_that_is_not_utf8() {
+        let mut reader = NdjsonChunks::new(&b"{}\n{}\n\xC3\x28\n{}\n"[..]);
+        assert_eq!(reader.next_chunk(2).unwrap().unwrap().len(), 2);
+        let error = reader.next_chunk(2).unwrap_err();
+        assert_eq!(error.to_string(), NOT_TEXT);
+        assert!(chunks_of(b"\xEF\xBB\xBF\xC3\x28", 2).is_err());
+        assert!(chunks_of(&[0xFF, 0xFE, 0x41], 2).is_err());
     }
 }
