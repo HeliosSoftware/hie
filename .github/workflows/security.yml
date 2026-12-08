@@ -1,0 +1,99 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # New advisories appear without any change to this repository.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+# GitHub-hosted runners, unlike ci.yml: these jobs need a local Docker and no
+# secrets, so they also run on pull requests from forks.
+jobs:
+  trivy-config:
+    name: Dockerfile check (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned by commit: this action's tags were hijacked in March 2026.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: Dockerfile
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          output: trivy.txt
+      - name: Report
+        if: always()
+        run: |
+          touch trivy.txt
+          cat trivy.txt
+          { echo '### Trivy: Dockerfile (HIGH, CRITICAL)'; echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  trivy-fs:
+    name: Rust dependencies (Trivy, report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: Cargo.lock
+          scanners: vuln
+          exit-code: "0"
+          output: trivy.txt
+      - name: Report
+        run: |
+          cat trivy.txt
+          { echo '### Trivy: Cargo.lock'; echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  trivy-image:
+    name: Container image (Trivy, report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          # A fresh base and fresh apt packages: a cached layer would report
+          # findings that a new build no longer has.
+          pull: true
+          tags: hie:scan
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: hie:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+          output: trivy.txt
+      - name: Report
+        run: |
+          cat trivy.txt
+          # A step summary is limited to 1 MiB; the full report is in the log.
+          { echo '### Trivy: container image (HIGH, CRITICAL)'; echo '```'; head -c 900000 trivy.txt; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  hadolint:
+    name: Hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+          config: .hadolint.yaml
+          failure-threshold: warning
+          output-file: hadolint.txt
+      - name: Report
+        if: always()
+        run: |
+          touch hadolint.txt
+          { echo '### Hadolint'; echo '```'; cat hadolint.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

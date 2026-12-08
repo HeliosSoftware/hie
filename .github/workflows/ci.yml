@@ -46,6 +46,7 @@ jobs:
     env:
       # The Docker server is shared, so the tag is per run.
       IMAGE: hie:ci-${{ github.run_id }}
+      VOLUME: hie-ci-${{ github.run_id }}
     steps:
       - name: Verify DOCKER_HOST is set
         if: env.DOCKER_HOST == ''
@@ -59,6 +60,13 @@ jobs:
         run: |
           docker run --rm "$IMAGE" check
           docker run --rm --entrypoint python3 "$IMAGE" --version
-      - name: Remove image
+          test "$(docker run --rm --entrypoint id "$IMAGE" -u)" = 10001
+          docker run --rm -v "$VOLUME:/hie/data" "$IMAGE" check
+          # A new volume and the unmounted directories are writable.
+          docker run --rm -v "$VOLUME:/hie/data" --entrypoint touch "$IMAGE" \
+            /hie/data/probe /hie/inbox/probe /hie/sources/probe /hie/transforms/probe
+      - name: Remove image and volume
         if: always()
-        run: docker rmi -f "$IMAGE" || true
+        run: |
+          docker volume rm -f "$VOLUME" || true
+          docker rmi -f "$IMAGE" || true

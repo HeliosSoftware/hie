@@ -26,11 +26,14 @@ A public sandbox runs the latest release at `https://hie.heliossoftware.com` (`/
 With Docker, against a FHIR server on your machine:
 
 ```bash
-docker run --rm -p 8090:8090 \
+mkdir -p sources transforms
+docker run --rm -p 8090:8090 --user "$(id -u):10001" \
   -v $PWD/hie.yaml:/hie/hie.yaml:ro \
   -v $PWD/sources:/hie/sources -v $PWD/transforms:/hie/transforms \
   ghcr.io/heliossoftware/hie:latest
 ```
+
+The image runs as an unprivileged user; see [Container user](docs/running.md#container-user) for what that means for mounted folders.
 
 From source, with Rust 1.90+ and Python 3.9+:
 

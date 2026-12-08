@@ -1,0 +1,5 @@
+ignored:
+  # DL3008 (pin apt package versions): Debian drops superseded versions from the
+  # bookworm archive, so a pinned build breaks without any change here, and
+  # Dependabot does not update apt pins. Rebuilding picks up the fixes instead.
+  - DL3008
