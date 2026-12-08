@@ -95,5 +95,5 @@ jobs:
       - name: Report
         if: always()
         run: |
-          touch hadolint.txt
-          { echo '### Hadolint'; echo '```'; cat hadolint.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # The action runs in a container and leaves the file owned by root: read it only.
+          { echo '### Hadolint'; echo '```'; cat hadolint.txt 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
