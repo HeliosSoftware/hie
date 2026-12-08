@@ -773,6 +773,7 @@ impl FeedRunner {
             size,
             encoding,
             mut file,
+            verify_hash_on_read,
         } = streamed;
         let found = self
             .db
@@ -796,14 +797,35 @@ impl FeedRunner {
         };
         let (admission, readable) = match encoding {
             Ok(reader::StreamedEncoding::Utf8 { skip_bom }) => {
-                if skip_bom {
-                    file.seek(SeekFrom::Start(3))?;
-                }
-                let mut buffered = BufReader::with_capacity(64 * 1024, file);
                 let (admission, count) = self.db.admit_file_passthrough_stream(
                     &new_file,
                     self.same_reader(&name).as_deref(),
-                    |emit| reader::stream_passthrough_ndjson(&mut buffered, emit),
+                    |emit| {
+                        if verify_hash_on_read {
+                            let mut hashing = reader::HashingReader::new(file);
+                            if skip_bom {
+                                let mut bom = [0u8; 3];
+                                if hashing.read_exact(&mut bom).is_err()
+                                    || bom != [0xEF, 0xBB, 0xBF]
+                                {
+                                    anyhow::bail!("file changed while reading: {name}");
+                                }
+                            }
+                            let mut buffered = BufReader::with_capacity(64 * 1024, hashing);
+                            let count = reader::stream_passthrough_ndjson(&mut buffered, emit)?;
+                            let (pass2_sha, pass2_size) = buffered.into_inner().finish();
+                            if pass2_size != size || pass2_sha != sha {
+                                anyhow::bail!("file changed while reading: {name}");
+                            }
+                            Ok(count)
+                        } else {
+                            if skip_bom {
+                                file.seek(SeekFrom::Start(3))?;
+                            }
+                            let mut buffered = BufReader::with_capacity(64 * 1024, file);
+                            reader::stream_passthrough_ndjson(&mut buffered, emit)
+                        }
+                    },
                 )?;
                 if let Admission::Admitted(_) = admission {
                     tracing::info!(feed, file = %name, records = count, "received");
@@ -813,6 +835,11 @@ impl FeedRunner {
             Ok(reader::StreamedEncoding::Utf16Le | reader::StreamedEncoding::Utf16Be) => {
                 let mut bytes = Vec::with_capacity(size as usize);
                 file.read_to_end(&mut bytes)?;
+                if verify_hash_on_read
+                    && (bytes.len() as u64 != size || reader::sha256_hex(&bytes) != sha)
+                {
+                    anyhow::bail!("file changed while reading: {name}");
+                }
                 match reader::decode_text(&bytes) {
                     Ok(text) => {
                         let (admission, count) = self.db.admit_file_passthrough_stream(
@@ -2486,5 +2513,20 @@ mod share_tests {
         // Closer than six decimals: shown in full, still above.
         let shown = above(100.0 / 3.0, 33.333_333_3);
         assert!(shown.parse::<f64>().unwrap() > 33.333_333_3, "{shown}");
+    }
+
+    #[test]
+    fn spool_errors_are_not_misclassified_as_not_found_or_refused() {
+        let not_found_like = anyhow::Error::new(crate::source::SpoolError(
+            "creating spool directory: No such file or directory (os error 2)".into(),
+        ));
+        assert!(!super::is_not_found(&not_found_like));
+        assert!(!super::is_refused(&not_found_like));
+
+        let refused_like = anyhow::Error::new(crate::source::SpoolError(
+            "creating spool file: Permission denied (os error 13)".into(),
+        ));
+        assert!(!super::is_not_found(&refused_like));
+        assert!(!super::is_refused(&refused_like));
     }
 }

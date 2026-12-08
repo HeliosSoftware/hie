@@ -2385,6 +2385,20 @@ async fn upgrades_0_3_2_database_in_place_and_handles_old_and_new_passthrough_re
     let after_reprocess = get_record(3).await;
     assert_eq!(after_reprocess["status"], "received");
     assert_eq!(after_reprocess["resources"], Value::Null);
+
+    // If an older engine bumped `revision` and rejected without clearing
+    // `resource_ref`, GET /api/records/{id} must still return `resources: null`.
+    db.query_json(
+        "UPDATE records SET status = 'rejected', error_kind = 'validation',
+                resources = NULL, resource_ref = 'Encounter/stale',
+                resource_ref_revision = revision, revision = revision + 1
+         WHERE id = 3",
+        [],
+    )
+    .unwrap();
+    let after_stale = get_record(3).await;
+    assert_eq!(after_stale["status"], "rejected");
+    assert_eq!(after_stale["resources"], Value::Null);
 }
 
 /// Proves that streaming NDJSON ingest with inline `$bulk-submit` preflight
@@ -2399,23 +2413,36 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
         return;
     };
 
-    let mixed_ndjson = concat!(
-        "{\"resourceType\":\"Patient\",\"id\":\"p1\",\"name\":[{\"family\":\"O'Brien\"}]}\r\n",
-        "\n",
-        "  {\"resourceType\":\"Observation\",\"id\":\"o/1\",\"id\":\"o/2\",\"nested\":{\"a\":[1,true,null]}}  \n",
-        "{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":null}\n",
-        "{\"resourceType\":\"Patient\",\"identifier\":[{\"system\":\"urn:s\",\"value\":\"v\"}]}\n",
-        "{\"resourceType\":\"Patient\",\"identifier\":[{\"system\":\"urn:s\"}]}\n",
-        "{\"resourceType\":\"Observation\"}\n",
-        "{\"id\":\"missing-type\"}\n",
-        "{\"resourceType\":\"\",\"id\":\"empty-type\"}\n",
-        "{\"resourceType\":123,\"id\":\"num-type\"}\n",
-        "[1,2,3]\n",
-        "\"scalar\"\n",
-        "   not json at all\n",
-        "{\"resourceType\":\"Patient\",\"id\":\"p2\"} trailing\n",
-        "{\"resourceType\":\"Patient\",\"id\":\"truncated\"",
+    let deep_array = format!(
+        "{{\"resourceType\":\"Patient\",\"id\":\"deep\",\"a\":{}{}}}\n",
+        "[".repeat(130),
+        "]".repeat(130)
     );
+    let mixed_ndjson = format!(
+        concat!(
+            "{{\"resourceType\":\"Patient\",\"id\":\"p1\",\"name\":[{{\"family\":\"O'Brien\"}}]}}\r\n",
+            "\n",
+            "  {{\"resourceType\":\"Observation\",\"id\":\"o/1\",\"id\":\"o/2\",\"nested\":{{\"a\":[1,true,null]}}}}  \n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":null}}\n",
+            "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\",\"value\":\"v\"}}]}}\n",
+            "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\"}}]}}\n",
+            "{{\"resourceType\":\"Observation\"}}\n",
+            "{{\"id\":\"missing-type\"}}\n",
+            "{{\"resourceType\":\"\",\"id\":\"empty-type\"}}\n",
+            "{{\"resourceType\":123,\"id\":\"num-type\"}}\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"overflow\",\"v\":1e400}}\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"surrogate\",\"s\":\"\\udc00x\"}}\n",
+            "{{\"resourceType\":\"Pat\\u0000ient\",\"id\":\"nul-type\"}}\n",
+            "{}",
+            "[1,2,3]\n",
+            "\"scalar\"\n",
+            "   not json at all\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"p2\"}} trailing\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"truncated\"",
+        ),
+        deep_array
+    );
+    let cr_at_eof: &[u8] = b"{\"resourceType\":\"Patient\",\"id\":\"cr-ok\"}\nnot json\r";
     let unreadable_no_bom: &[u8] = b"{\"resourceType\":\"Patient\"}\nhello \xC3\x28 world\n";
     let unreadable_utf8_bom: &[u8] = b"\xEF\xBB\xBFhello \xFF world\n";
     let unreadable_utf16_odd: &[u8] = b"\xFF\xFE\x61\x00\x62";
@@ -2429,7 +2456,8 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
             .unwrap();
         let records = db
             .query_json(
-                "SELECT file_id, line, status, error_kind, error, resource_ref, raw
+                "SELECT file_id, line, status, error_kind, error, resource_ref, raw,
+                        CASE WHEN status = 'rejected' THEN raw END AS rejected_raw_text
                  FROM records ORDER BY id",
                 [],
             )
@@ -2529,6 +2557,42 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
     admit_old("b_bad_utf8.ndjson", unreadable_no_bom);
     admit_old("c_bad_bom.ndjson", unreadable_utf8_bom);
     admit_old("d_bad_utf16.ndjson", unreadable_utf16_odd);
+    admit_old("e_cr_eof.ndjson", cr_at_eof);
+    loop {
+        let items = db_old.received_for_preflight("equiv", 100).unwrap();
+        if items.is_empty() {
+            break;
+        }
+        let mut good = Vec::new();
+        for (id, rev, raw_json) in items {
+            let raw: Value = serde_json::from_str(&raw_json).unwrap();
+            match hie::transform::check_resource(&raw) {
+                Ok(key @ hie::fhir::DeliveryKey::Id { .. }) => {
+                    good.push((id, rev, hie::fhir::request_url(&key)));
+                }
+                Ok(hie::fhir::DeliveryKey::Identifier { resource_type, .. }) => {
+                    db_old
+                        .reject_record(
+                            id,
+                            rev,
+                            "received",
+                            "validation",
+                            &format!(
+                                "{resource_type} has no id; $bulk-submit stores resources by id"
+                            ),
+                            None,
+                        )
+                        .unwrap();
+                }
+                Err(msg) => {
+                    db_old
+                        .reject_record(id, rev, "received", "validation", &msg, None)
+                        .unwrap();
+                }
+            }
+        }
+        db_old.mark_passthrough_with_refs(&good).unwrap();
+    }
     let _ = old_feed;
     let expected = snapshot(&db_old);
 
@@ -2563,6 +2627,7 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
         ("b_bad_utf8.ndjson", unreadable_no_bom),
         ("c_bad_bom.ndjson", unreadable_utf8_bom),
         ("d_bad_utf16.ndjson", unreadable_utf16_odd),
+        ("e_cr_eof.ndjson", cr_at_eof),
     ] {
         store
             .put(
@@ -2615,6 +2680,7 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
     std::fs::write(inbox.join("b_bad_utf8.ndjson"), unreadable_no_bom).unwrap();
     std::fs::write(inbox.join("c_bad_bom.ndjson"), unreadable_utf8_bom).unwrap();
     std::fs::write(inbox.join("d_bad_utf16.ndjson"), unreadable_utf16_odd).unwrap();
+    std::fs::write(inbox.join("e_cr_eof.ndjson"), cr_at_eof).unwrap();
     let local_feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
         "id: equiv\nname: Equiv\nsource:\n  type: folder\n  path: {}\n  pattern: \"*.ndjson\"\n  min_file_age_ms: 0\n\
          format: ndjson\ntransform: transforms/fhir_passthrough.py\ndelivery:\n  method: bulk_submit\n",
@@ -2714,4 +2780,67 @@ async fn streaming_receipt_poll_handles_fragmented_http_chunks() {
         }
         hie::bulk::Poll::InProgress => panic!("expected Done"),
     }
+}
+
+/// A local folder file mutated in-place between its pass-1 hash and pass-2
+/// streaming admission fails the hash check and rolls back the transaction
+/// cleanly instead of committing records under a stale SHA-256.
+#[test]
+fn folder_stream_rolls_back_when_file_changes_between_hash_and_admit() {
+    use std::io::{BufReader, Read as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drop.ndjson");
+    let v1 = b"\xEF\xBB\xBF{\"resourceType\":\"Patient\",\"id\":\"v1\"}\n";
+    let v2 = b"\xEF\xBB\xBF{\"resourceType\":\"Patient\",\"id\":\"v2\"}\n";
+    std::fs::write(&path, v1).unwrap();
+    let sha_v1 = hie::reader::sha256_hex(v1);
+    let size_v1 = v1.len() as u64;
+
+    // Open handle before mutation, then overwrite the file in place (same size,
+    // different content) so pass-2 sees different bytes than pass-1 hashed.
+    let f = std::fs::File::open(&path).unwrap();
+    std::fs::write(&path, v2).unwrap();
+
+    let db = hie::db::Db::in_memory().unwrap();
+    let nf = hie::db::NewFile {
+        feed: "local",
+        source_name: "Local",
+        name: "drop.ndjson",
+        sha: &sha_v1,
+        size: size_v1,
+        source_key: Some(&path.to_string_lossy()),
+        origin: Some("local"),
+    };
+    let err = db
+        .admit_file_passthrough_stream(&nf, None, |emit| {
+            let mut hashing = hie::reader::HashingReader::new(f);
+            let mut bom = [0u8; 3];
+            hashing.read_exact(&mut bom)?;
+            assert_eq!(bom, [0xEF, 0xBB, 0xBF]);
+            let mut buffered = BufReader::new(hashing);
+            let count = hie::reader::stream_passthrough_ndjson(&mut buffered, emit)?;
+            let (pass2_sha, pass2_size) = buffered.into_inner().finish();
+            if pass2_size != size_v1 || pass2_sha != sha_v1 {
+                anyhow::bail!("file changed while reading: drop.ndjson");
+            }
+            Ok(count)
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("file changed while reading"),
+        "{err:#}"
+    );
+    assert!(
+        db.query_json("SELECT id FROM files", [])
+            .unwrap()
+            .is_empty(),
+        "transaction must roll back files row on hash mismatch"
+    );
+    assert!(
+        db.query_json("SELECT id FROM records", [])
+            .unwrap()
+            .is_empty(),
+        "transaction must roll back records rows on hash mismatch"
+    );
 }

@@ -238,9 +238,15 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("files", "listed_at", "INTEGER"),
     // The instant a check's answer counted the loads listed up to.
     ("checks", "cutoff_at", "INTEGER"),
-    // `Type/id` (or conditional URL) of the record's first resource, kept so
-    // bulk submission and receipt settling never re-read or re-parse payloads.
+    // `Type/id` (or conditional URL) of the record's first resource, and the
+    // revision that produced it, kept so bulk submission and receipt settling
+    // never re-read or re-parse payloads and ignore stale values if an earlier
+    // version reprocessed the row.
     ("records", "resource_ref", "TEXT"),
+    ("records", "resource_ref_revision", "INTEGER"),
+    // JSON array of file ids held by a submission, so archive lookup never
+    // scans `records` across unrelated unarchived files.
+    ("submissions", "file_ids", "TEXT"),
 ];
 
 /// The SQL for a record's `transform_sha256` as the API answers it, for the
@@ -580,6 +586,13 @@ fn storable_name(name: &str) -> Option<&str> {
     Some(name).filter(|n| !n.contains('\0'))
 }
 
+/// A cached `resource_ref` as the store keeps it: PostgreSQL rejects NUL bytes
+/// in `TEXT`, so an unrepresentable reference stays `NULL` and falls back to
+/// `COALESCE(resources, '[' || raw || ']')` on read.
+fn storable_ref(reference: &str) -> Option<&str> {
+    Some(reference).filter(|r| !r.contains('\0'))
+}
+
 /// The files of a source (`$1`) that took this content (`$2`), oldest first:
 /// only the first, unless a predicate on their names is to pick one.
 fn taken_sql(same: Option<&dyn Fn(&str) -> bool>) -> String {
@@ -774,8 +787,9 @@ const INSERT_ROWS_PER_STATEMENT: usize = 200;
 /// rows, making preflight, submission claim, and settlement quadratic. On
 /// SQLite (in-process, no network round trip) a prepared PK lookup per row
 /// inside one transaction always seeks `INTEGER PRIMARY KEY`.
-const SQLITE_MARK_PASSTHROUGH: &str =
-    "UPDATE records SET status = 'pending', resources = NULL, resource_ref = ?1,
+const SQLITE_MARK_PASSTHROUGH: &str = "UPDATE records SET status = 'pending', resources = NULL,
+            resource_ref = ?1,
+            resource_ref_revision = revision,
             error_kind = NULL, error = NULL, attempts = 0, next_attempt_at = 0,
             transform_sha256 = NULL, transform_revision = NULL, updated_at = ?2
      WHERE id = ?3 AND revision = ?4 AND status = 'received'";
@@ -785,8 +799,8 @@ const SQLITE_INSERT_RECORD: &str =
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
 const SQLITE_INSERT_PASSTHROUGH_RECORD: &str =
-    "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, error_kind, error, transform_revision, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+    "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, resource_ref_revision, error_kind, error, transform_revision, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
 
 const SQLITE_INSERT_EVENT: &str =
     "INSERT INTO events (at, source_id, kind, load_id, record_id, attempt, error_kind, reason, detail)
@@ -795,8 +809,10 @@ const SQLITE_INSERT_EVENT: &str =
 const SQLITE_RECEIVED_FOR_PREFLIGHT: &str = "SELECT id, revision, raw FROM records
      WHERE feed_id = ?1 AND status = 'received' ORDER BY id LIMIT ?2";
 
-const SQLITE_SUBMITTED_REFS_AFTER: &str = "SELECT id, resource_ref,
-            CASE WHEN resource_ref IS NULL THEN COALESCE(resources, '[' || raw || ']') END
+const SQLITE_SUBMITTED_REFS_AFTER: &str = "SELECT id,
+            CASE WHEN resource_ref IS NOT NULL AND resource_ref_revision = revision THEN resource_ref END,
+            CASE WHEN resource_ref IS NULL OR resource_ref_revision IS NULL OR resource_ref_revision <> revision
+                 THEN COALESCE(resources, '[' || raw || ']') END
      FROM records
      WHERE submission = ?1 AND status = 'submitted' AND id > ?2 ORDER BY id LIMIT ?3";
 
@@ -1616,6 +1632,7 @@ fn update_records_paged(
 
 /// A new submission's row, waiting for its kick-off; `stamped` when its
 /// NDJSON carries the source tag.
+#[allow(clippy::too_many_arguments)]
 fn insert_submission(
     tx: &mut Tx,
     token: &str,
@@ -1624,11 +1641,25 @@ fn insert_submission(
     manifest: &Value,
     now: i64,
     stamped: bool,
+    file_ids: Option<&[i64]>,
 ) -> Result<()> {
+    let file_ids_json = file_ids
+        .map(serde_json::to_string)
+        .transpose()
+        .context("encoding submission file_ids")?;
     tx.execute(
-        "INSERT INTO submissions (token, feed_id, submission_id, status, manifest, created_at, updated_at, stamped)
-         VALUES ($1, $2, $3, 'kickoff', $4, $5, $6, $7)",
-        &params![token, feed, submission_id, manifest.to_string(), now, now, stamped],
+        "INSERT INTO submissions (token, feed_id, submission_id, status, manifest, created_at, updated_at, stamped, file_ids)
+         VALUES ($1, $2, $3, 'kickoff', $4, $5, $6, $7, $8)",
+        &params![
+            token,
+            feed,
+            submission_id,
+            manifest.to_string(),
+            now,
+            now,
+            stamped,
+            file_ids_json
+        ],
     )
     .map(drop)
 }
@@ -1740,10 +1771,9 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
-        // 64 MiB page cache, in-memory temp tables, and 16 MiB WAL checkpoint
-        // interval; synchronous stays at SQLite's durable default.
+        // 64 MiB page cache and 16 MiB WAL checkpoint interval; synchronous
+        // stays at SQLite's durable default.
         conn.pragma_update(None, "cache_size", -65536)?;
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "wal_autocheckpoint", 4000)?;
         conn.set_prepared_statement_cache_capacity(64);
         // One opener at a time brings the schema up to date: two at once would
@@ -1777,6 +1807,9 @@ impl Db {
         for index in ADDED_INDEXES.into_iter().chain(LOAD_INDEXES) {
             conn.execute(index, [])?;
         }
+        // Set after startup index builds so large one-time index sorts can still
+        // spill temp files to disk instead of RAM.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         never_reuse_rule_ids(&conn)?;
         conn.execute(
             &EVENTS_SINCE.replace('$', "?"),
@@ -2277,13 +2310,15 @@ impl Db {
                         STATEMENTS.with(|n| n.set(n.get() + 1));
                         match row {
                             PassthroughLine::Ready { raw, resource_ref } => {
+                                let stored_ref = storable_ref(&resource_ref);
                                 stmt.execute(rusqlite::params![
                                     file_id,
                                     file.feed,
                                     line,
                                     raw,
                                     "pending",
-                                    resource_ref,
+                                    stored_ref,
+                                    Some(0_i64),
                                     None::<&str>,
                                     None::<&str>,
                                     None::<i64>,
@@ -2298,6 +2333,7 @@ impl Db {
                                     raw,
                                     "rejected",
                                     None::<&str>,
+                                    None::<i64>,
                                     "parse",
                                     &error,
                                     None::<i64>,
@@ -2313,6 +2349,7 @@ impl Db {
                                     raw,
                                     "rejected",
                                     None::<&str>,
+                                    None::<i64>,
                                     "validation",
                                     &error,
                                     Some(0_i64),
@@ -2334,24 +2371,26 @@ impl Db {
                             return Ok(());
                         }
                         let mut sql = String::from(
-                            "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, error_kind, error, transform_revision, updated_at) VALUES ",
+                            "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, resource_ref_revision, error_kind, error, transform_revision, updated_at) VALUES ",
                         );
-                        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 10);
+                        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 11);
                         let mut by_line: HashMap<i64, Vec<(bool, String)>> = HashMap::new();
                         for (i, (line, row)) in chunk.drain(..).enumerate() {
                             if i > 0 {
                                 sql.push_str(", ");
                             }
-                            sql.push_str(&format!("({})", marks(i * 10 + 1, 10)));
+                            sql.push_str(&format!("({})", marks(i * 11 + 1, 11)));
                             match row {
                                 PassthroughLine::Ready { raw, resource_ref } => {
+                                    let stored_ref = storable_ref(&resource_ref);
                                     values.extend(params![
                                         file_id,
                                         file.feed,
                                         line,
                                         raw,
                                         "pending",
-                                        resource_ref,
+                                        stored_ref,
+                                        Some(0_i64),
                                         None::<&str>,
                                         None::<&str>,
                                         None::<i64>,
@@ -2366,6 +2405,7 @@ impl Db {
                                         raw,
                                         "rejected",
                                         None::<&str>,
+                                        None::<i64>,
                                         "parse",
                                         error.as_str(),
                                         None::<i64>,
@@ -2381,6 +2421,7 @@ impl Db {
                                         raw,
                                         "rejected",
                                         None::<&str>,
+                                        None::<i64>,
                                         "validation",
                                         error.as_str(),
                                         Some(0_i64),
@@ -2515,7 +2556,7 @@ impl Db {
                 tx,
                 "file_id = $1 AND status = 'rejected' AND (CAST($2 AS TEXT) IS NULL OR error = CAST($2 AS TEXT))",
                 &params![file_id, reason],
-                "status = 'received', resources = NULL, resource_ref = NULL, error_kind = NULL, error = NULL,
+                "status = 'received', resources = NULL, resource_ref = NULL, resource_ref_revision = NULL, error_kind = NULL, error = NULL,
                  response = NULL, attempts = 0, next_attempt_at = 0, submission = NULL,
                  transform_sha256 = NULL, transform_revision = NULL,
                  revision = revision + 1, updated_at = $3",
@@ -2778,7 +2819,7 @@ impl Db {
     pub fn mark_passthrough_with_refs(&self, items: &[(i64, i64, String)]) -> Result<()> {
         let rows: Vec<(i64, i64, Option<&str>)> = items
             .iter()
-            .map(|(id, rev, rref)| (*id, *rev, Some(rref.as_str())))
+            .map(|(id, rev, rref)| (*id, *rev, storable_ref(rref)))
             .collect();
         self.mark_passthrough_rows(&rows)
     }
@@ -2819,7 +2860,9 @@ impl Db {
                     }
                     tx.execute(
                         &format!(
-                            "UPDATE records SET status = 'pending', resources = NULL, resource_ref = v.column3,
+                            "UPDATE records SET status = 'pending', resources = NULL,
+                                    resource_ref = v.column3,
+                                    resource_ref_revision = records.revision,
                                     error_kind = NULL, error = NULL, attempts = 0, next_attempt_at = 0,
                                     transform_sha256 = NULL, transform_revision = NULL, updated_at = $1
                              FROM (VALUES {}) AS v
@@ -2847,8 +2890,12 @@ impl Db {
             .get(0)
             .and_then(|r| crate::transform::check_resource(r).ok())
             .map(|key| crate::fhir::request_url(&key));
+        let stored_ref = resource_ref.as_deref().and_then(storable_ref);
         Ok(self.execute(
-            "UPDATE records SET status = 'pending', resources = $2, resource_ref = $6, error_kind = NULL, error = NULL,
+            "UPDATE records SET status = 'pending', resources = $2,
+                    resource_ref = $6,
+                    resource_ref_revision = CASE WHEN CAST($6 AS TEXT) IS NOT NULL THEN revision END,
+                    error_kind = NULL, error = NULL,
                     attempts = 0, next_attempt_at = 0, transform_sha256 = $5, transform_revision = revision,
                     updated_at = $3
              WHERE id = $1 AND status = 'received' AND revision = $4",
@@ -2858,7 +2905,7 @@ impl Db {
                 now_ms(),
                 item.revision,
                 transform_sha256,
-                resource_ref
+                stored_ref
             ],
         )? > 0)
     }
@@ -3074,7 +3121,7 @@ impl Db {
             let now = now_ms();
             match raw {
                 Some(raw) => tx.execute(
-                    "UPDATE records SET status = 'received', original_raw = COALESCE(original_raw, raw), raw = $2, resources = NULL, resource_ref = NULL,
+                    "UPDATE records SET status = 'received', original_raw = COALESCE(original_raw, raw), raw = $2, resources = NULL, resource_ref = NULL, resource_ref_revision = NULL,
                             error_kind = NULL, error = NULL, response = NULL, attempts = 0, next_attempt_at = 0,
                             transform_sha256 = NULL, transform_revision = NULL,
                             revision = revision + 1, updated_at = $3
@@ -3082,7 +3129,7 @@ impl Db {
                     &params![id, raw.to_string(), now],
                 )?,
                 None => tx.execute(
-                    "UPDATE records SET status = 'received', resources = NULL, resource_ref = NULL, error_kind = NULL, error = NULL,
+                    "UPDATE records SET status = 'received', resources = NULL, resource_ref = NULL, resource_ref_revision = NULL, error_kind = NULL, error = NULL,
                             response = NULL, attempts = 0, next_attempt_at = 0, transform_sha256 = NULL,
                             transform_revision = NULL, revision = revision + 1, updated_at = $2
                      WHERE id = $1",
@@ -3108,6 +3155,19 @@ impl Db {
     /// builds a temp B-tree `GROUP BY` across millions of records.
     pub fn submittable_files(&self, feed: &str, limit: usize) -> Result<Vec<SubmittableFile>> {
         if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // O(1) index probe via `records_feed_status_id` so ticks while a
+        // submission is in flight never scan open files with zero pending rows.
+        if self
+            .query_one(
+                "SELECT 1 FROM records
+                 WHERE feed_id = $1 AND status = 'pending' AND submission IS NULL
+                 LIMIT 1",
+                &params![feed],
+            )?
+            .is_none()
+        {
             return Ok(Vec::new());
         }
         let candidates = self.query(
@@ -3140,7 +3200,9 @@ impl Db {
             }
             let resource_type = self
                 .query_one(
-                    "SELECT resource_ref, CASE WHEN resource_ref IS NULL THEN COALESCE(resources, '[' || raw || ']') END
+                    "SELECT CASE WHEN resource_ref IS NOT NULL AND resource_ref_revision = revision THEN resource_ref END,
+                            CASE WHEN resource_ref IS NULL OR resource_ref_revision IS NULL OR resource_ref_revision <> revision
+                                 THEN COALESCE(resources, '[' || raw || ']') END
                      FROM records WHERE id = $1",
                     &params![first_id],
                 )?
@@ -3205,7 +3267,17 @@ impl Db {
     ) -> Result<bool> {
         self.transaction(|tx| {
             let now = now_ms();
-            insert_submission(tx, token, feed, submission_id, manifest, now, false)?;
+            let file_ids: Vec<i64> = files.iter().map(|(id, _)| *id).collect();
+            insert_submission(
+                tx,
+                token,
+                feed,
+                submission_id,
+                manifest,
+                now,
+                false,
+                Some(&file_ids),
+            )?;
             let mut records = 0;
             for (file_id, expected) in files {
                 let claimed = tx.execute(
@@ -3241,7 +3313,7 @@ impl Db {
     ) -> Result<bool> {
         self.transaction(|tx| {
             let now = now_ms();
-            insert_submission(tx, token, feed, submission_id, manifest, now, stamped)?;
+            insert_submission(tx, token, feed, submission_id, manifest, now, stamped, None)?;
             let mut claimed = 0;
             let mut files = std::collections::BTreeSet::new();
             match &mut *tx.conn {
@@ -3295,6 +3367,13 @@ impl Db {
                 tx.rollback = true;
                 return Ok(false);
             }
+            let file_ids: Vec<i64> = files.iter().copied().collect();
+            let file_ids_json =
+                serde_json::to_string(&file_ids).context("encoding submission file_ids")?;
+            tx.execute(
+                "UPDATE submissions SET file_ids = $2 WHERE token = $1",
+                &params![token, file_ids_json],
+            )?;
             tx.insert_events(&[opened(feed, token, submission_id, claimed, files.len())])?;
             Ok(true)
         })
@@ -3886,8 +3965,10 @@ impl Db {
             }
             Conn::Postgres(_) => Ok(c
                 .query(
-                    "SELECT id, resource_ref,
-                            CASE WHEN resource_ref IS NULL THEN COALESCE(resources, '[' || raw || ']') END
+                    "SELECT id,
+                            CASE WHEN resource_ref IS NOT NULL AND resource_ref_revision = revision THEN resource_ref END,
+                            CASE WHEN resource_ref IS NULL OR resource_ref_revision IS NULL OR resource_ref_revision <> revision
+                                 THEN COALESCE(resources, '[' || raw || ']') END
                      FROM records
                      WHERE submission = $1 AND status = 'submitted' AND id > $2 ORDER BY id LIMIT $3",
                     &params![token, after_id, cap],
@@ -3902,14 +3983,54 @@ impl Db {
         })
     }
 
-    /// Unarchived source files of `feed` that belong to `token`, driven from
-    /// `files` with a single `EXISTS` probe per file rather than scanning every
-    /// record of the submission.
+    /// Unarchived source files of `feed` that belong to `token`. Uses the
+    /// `submissions.file_ids` list recorded when the submission opened (O(files
+    /// in this submission), zero `records` probes), falling back to an `EXISTS`
+    /// probe only for pre-upgrade submissions whose `file_ids` is `NULL`.
     pub fn submission_files_to_archive(
         &self,
         feed: &str,
         token: &str,
     ) -> Result<Vec<ArchivableFile>> {
+        if let Some(file_ids) = self
+            .query_one(
+                "SELECT file_ids FROM submissions WHERE token = $1",
+                &params![token],
+            )?
+            .and_then(|r| r.opt_string(0))
+            .and_then(|raw| serde_json::from_str::<Vec<i64>>(&raw).ok())
+        {
+            if file_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for chunk in file_ids.chunks(INSERT_ROWS_PER_STATEMENT) {
+                let mut values: Vec<Param> = Vec::with_capacity(chunk.len() + 1);
+                values.push(Param::Text(feed.to_string()));
+                for &id in chunk {
+                    values.push(Param::Int(id));
+                }
+                let rows = self.query(
+                    &format!(
+                        "SELECT id, source_key, name, origin
+                         FROM files
+                         WHERE feed_id = $1 AND source_key IS NOT NULL AND archived = 0
+                           AND id IN ({})
+                         ORDER BY id",
+                        marks(2, chunk.len())
+                    ),
+                    &values,
+                )?;
+                out.extend(rows.iter().map(|r| ArchivableFile {
+                    file_id: r.i64(0),
+                    source_key: r.string(1),
+                    name: r.string(2),
+                    origin: r.opt_string(3),
+                }));
+            }
+            out.sort_by_key(|f| f.file_id);
+            return Ok(out);
+        }
         Ok(self
             .query(
                 "SELECT f.id, f.source_key, f.name, f.origin
@@ -7094,7 +7215,222 @@ mod tests {
                  WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
                 &params!["tok", 1000_i64, file, "feed"],
             );
+            // submittable_files fast-exit probe uses records_feed_status* and never scans records.
+            let probe_plan: Vec<String> = db
+                .query(
+                    "EXPLAIN QUERY PLAN
+                     SELECT 1 FROM records
+                     WHERE feed_id = $1 AND status = 'pending' AND submission IS NULL
+                     LIMIT 1",
+                    &params!["feed"],
+                )
+                .unwrap()
+                .iter()
+                .map(|r| r.string(3))
+                .collect();
+            assert!(
+                probe_plan
+                    .iter()
+                    .any(|line| line.contains("records_feed_status")),
+                "submittable_files probe ({phase}) did not use records_feed_status*: {probe_plan:#?}"
+            );
+            assert!(
+                !probe_plan
+                    .iter()
+                    .any(|line| line.starts_with("SCAN records")),
+                "submittable_files probe ({phase}) scanned records: {probe_plan:#?}"
+            );
         }
+    }
+
+    #[test]
+    fn nul_in_resource_type_stale_ref_revision_and_submission_file_ids() {
+        let db = Db::in_memory().unwrap();
+        let file1 = NewFile {
+            feed: "feed",
+            source_name: "Feed",
+            name: "f1.ndjson",
+            sha: "sha-f1",
+            size: 100,
+            source_key: Some("s3/f1.ndjson"),
+            origin: Some("store"),
+        };
+        let (adm1, count1) = db
+            .admit_file_passthrough_stream(&file1, None, |emit| {
+                emit(
+                    1,
+                    crate::reader::PassthroughLine::Ready {
+                        raw: r#"{"resourceType":"Patient","id":"p1"}"#.into(),
+                        resource_ref: "Patient/p1".into(),
+                    },
+                )?;
+                emit(
+                    2,
+                    crate::reader::PassthroughLine::Ready {
+                        raw: r#"{"resourceType":"Pat\u0000ient","id":"n1"}"#.into(),
+                        resource_ref: "Pat\0ient/n1".into(),
+                    },
+                )?;
+                Ok(2)
+            })
+            .unwrap();
+        let f1_id = match adm1 {
+            Admission::Admitted(id) => id,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(count1, 2);
+
+        // Second unarchived file that must NOT be returned when archiving f1's submission.
+        let f2_id = db
+            .insert_file(
+                "feed",
+                "Feed",
+                "f2.ndjson",
+                "sha-f2",
+                50,
+                "processing",
+                None,
+                Some("s3/f2.ndjson"),
+                Some("store"),
+            )
+            .unwrap();
+        db.insert_records(
+            f2_id,
+            "feed",
+            &[(1, json!({"resourceType": "Patient", "id": "other"}), None)],
+        )
+        .unwrap();
+
+        let submittable = db.submittable_files("feed", 10).unwrap();
+        assert_eq!(submittable.len(), 1);
+        assert_eq!(submittable[0].file_id, f1_id);
+        assert_eq!(submittable[0].resource_type, "Patient");
+        assert_eq!(submittable[0].count, 2);
+
+        assert!(
+            db.create_submission_for_files("tok-1", "feed", "sub-1", &json!({}), &[(f1_id, 2)])
+                .unwrap()
+        );
+        // After claiming all pending records, submittable_files exits fast with empty.
+        assert!(db.submittable_files("feed", 10).unwrap().is_empty());
+
+        // submission_files_to_archive uses submissions.file_ids and ignores unrelated f2.
+        let to_archive = db.submission_files_to_archive("feed", "tok-1").unwrap();
+        assert_eq!(to_archive.len(), 1);
+        assert_eq!(to_archive[0].file_id, f1_id);
+
+        // Row 1 uses cached resource_ref without fallback; row 2 (\u0000) falls back to raw JSON.
+        let refs = db.submitted_record_refs_after("tok-1", 0, 10).unwrap();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].resource_ref.as_deref(), Some("Patient/p1"));
+        assert!(refs[0].fallback_resources.is_none());
+        assert!(refs[1].resource_ref.is_none());
+        assert_eq!(
+            refs[1].fallback_resources.as_deref(),
+            Some(r#"[{"resourceType":"Pat\u0000ient","id":"n1"}]"#)
+        );
+
+        // Simulate an older instance bumping revision without clearing resource_ref:
+        // submitted_record_refs_after must ignore the stale resource_ref and fall back.
+        db.execute(
+            "UPDATE records SET revision = revision + 1 WHERE id = $1",
+            &params![refs[0].id],
+        )
+        .unwrap();
+        let refs_after = db.submitted_record_refs_after("tok-1", 0, 10).unwrap();
+        assert!(refs_after[0].resource_ref.is_none());
+        assert_eq!(
+            refs_after[0].fallback_resources.as_deref(),
+            Some(r#"[{"resourceType":"Patient","id":"p1"}]"#)
+        );
+    }
+
+    #[test]
+    fn postgres_upgrades_0_3_2_schema_in_place() {
+        let Some(url) = test_database_url() else {
+            return;
+        };
+        let schema = test_schema_name();
+        // Keep `_owner` alive so Drop cleans up the test schema at the end of
+        // the test; roll back the columns added after 0.3.2 to reproduce a live
+        // 0.3.2 PostgreSQL store before running the in-place migration twice.
+        let _owner = Db::open_postgres(&url, Some(schema.clone())).unwrap();
+        {
+            let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            client
+                .batch_execute(&format!(
+                    "SET search_path TO {schema};
+                     ALTER TABLE records DROP COLUMN resource_ref, DROP COLUMN resource_ref_revision;
+                     ALTER TABLE submissions DROP COLUMN file_ids;
+                     INSERT INTO files (id, feed_id, name, sha256, size, status, received_at, source_key, archived, origin, source_name)
+                     VALUES (10, 'feed', 'old-open.ndjson', 'sha-10', 40, 'processing', 1000, 's3/old-open.ndjson', 0, 'store', 'Feed'),
+                            (11, 'feed', 'old-pend.ndjson', 'sha-11', 42, 'processing', 1001, 's3/old-pend.ndjson', 0, 'store', 'Feed'),
+                            (12, 'feed', 'unrelated.ndjson', 'sha-12', 40, 'processing', 1002, 's3/unrelated.ndjson', 0, 'store', 'Feed');
+                     SELECT setval(pg_get_serial_sequence('files', 'id'), 20);
+                     INSERT INTO submissions (token, feed_id, submission_id, status, manifest, status_url, attempts, next_attempt_at, created_at, updated_at, epoch)
+                     VALUES ('tok-032', 'feed', 'sub-032', 'running', '{{}}', 'http://hfs/status', 0, 0, 1000, 1000, 0);
+                     INSERT INTO records (id, file_id, feed_id, line, raw, status, resources, updated_at, submission, revision)
+                     VALUES (100, 10, 'feed', 1, '{{\"resourceType\":\"Patient\",\"id\":\"old-sub\"}}', 'submitted', '[{{\"resourceType\":\"Patient\",\"id\":\"old-sub\"}}]', 1000, 'tok-032', 0),
+                            (101, 11, 'feed', 1, '{{\"resourceType\":\"Observation\",\"id\":\"old-pend\"}}', 'pending', '[{{\"resourceType\":\"Observation\",\"id\":\"old-pend\"}}]', 1001, NULL, 0),
+                            (102, 12, 'feed', 1, '{{\"resourceType\":\"Encounter\",\"id\":\"other\"}}', 'received', NULL, 1002, NULL, 0);
+                     SELECT setval(pg_get_serial_sequence('records', 'id'), 200);"
+                ))
+                .unwrap();
+        }
+
+        // Open twice to confirm PostgreSQL in-place migration is idempotent.
+        {
+            let _first = Db::open_postgres(&url, Some(schema.clone())).unwrap();
+        }
+        let db = Db::open_postgres(&url, Some(schema.clone())).unwrap();
+
+        // Pre-upgrade submission has file_ids = NULL and falls back cleanly to EXISTS.
+        let archivable = db.submission_files_to_archive("feed", "tok-032").unwrap();
+        assert_eq!(archivable.len(), 1);
+        assert_eq!(archivable[0].file_id, 10);
+
+        // Pre-upgrade submitted row falls back cleanly to resources JSON and settles.
+        let refs = db.submitted_record_refs_after("tok-032", 0, 10).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].resource_ref.is_none());
+        assert!(refs[0].fallback_resources.is_some());
+        let sub = db.submission("tok-032").unwrap().unwrap();
+        let claim = db.claim_submission(&sub, "inst-1", false).unwrap().unwrap();
+        assert!(
+            db.settle_page_json(
+                "tok-032",
+                claim,
+                &[(
+                    100,
+                    r#"[{"reference":"Patient/old-sub","via":"$bulk-submit"}]"#.into()
+                )],
+                &[],
+                "no receipt",
+            )
+            .unwrap()
+        );
+        assert!(db.settle_submission("tok-032", claim).unwrap());
+
+        // Pre-upgrade pending row is still submittable and resolves its resourceType.
+        let subs = db.submittable_files("feed", 10).unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].file_id, 11);
+        assert_eq!(subs[0].resource_type, "Observation");
+
+        // Newly created submission persists file_ids and settles via resource_ref.
+        db.mark_passthrough_with_refs(&[(102, 0, "Encounter/other".into())])
+            .unwrap();
+        assert!(
+            db.create_submission_for_files("tok-new", "feed", "sub-new", &json!({}), &[(12, 1)])
+                .unwrap()
+        );
+        let new_refs = db.submitted_record_refs_after("tok-new", 0, 10).unwrap();
+        assert_eq!(new_refs.len(), 1);
+        assert_eq!(new_refs[0].resource_ref.as_deref(), Some("Encounter/other"));
+        assert!(new_refs[0].fallback_resources.is_none());
+        let new_archivable = db.submission_files_to_archive("feed", "tok-new").unwrap();
+        assert_eq!(new_archivable.len(), 1);
+        assert_eq!(new_archivable[0].file_id, 12);
     }
 
     #[test]

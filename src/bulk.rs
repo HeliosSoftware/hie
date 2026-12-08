@@ -553,9 +553,10 @@ impl BulkSubmitter {
                 .into_iter()
                 .flatten()
                 .filter_map(|entry| entry["count"].as_u64())
-                .map(|n| n as usize)
-                .sum::<usize>()
-                .min(4_000_000);
+                .fold(0usize, |acc, n| {
+                    acc.saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+                })
+                .min(500_000);
             references.reserve(hinted);
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
@@ -620,10 +621,68 @@ impl BulkSubmitter {
     }
 }
 
-#[derive(serde::Deserialize)]
 struct ReceiptLine {
-    #[serde(default)]
     reference: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for ReceiptLine {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use crate::reader::{OptString, StrCow, ValidatingAny};
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ReceiptLine;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a receipt JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut reference = None;
+                while let Some(key) = map.next_key::<StrCow<'de>>()? {
+                    if key.0.as_ref() == "reference" {
+                        reference = map.next_value::<OptString>()?.0;
+                    } else {
+                        let _ = map.next_value::<ValidatingAny>()?;
+                    }
+                }
+                Ok(ReceiptLine { reference })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 /// Splits arbitrarily chunked HTTP response bytes into non-empty NDJSON lines
@@ -972,6 +1031,9 @@ mod tests {
             "\u{FEFF}{\"reference\":\"Patient/p-1\",\"extra\":{\"nested\":[1,2]}}\r\n",
             "   \n",
             "{\"reference\":\"Observation/obs-\u{00E9}-\u{1F600}\"}\n",
+            "{\"reference\":\"Patient/dup-1\",\"reference\":\"Patient/dup-2\"}\n",
+            "[\"Patient/array-ignored\"]\n",
+            "{\"reference\":\"Patient/bad-num\",\"x\":1e400}\n",
             "{\"reference\":123}\n",
             "not json\n",
             "{\"reference\":\"Encounter/e-last\"}",
@@ -1000,6 +1062,7 @@ mod tests {
                 [
                     "Patient/p-1",
                     "Observation/obs-\u{00E9}-\u{1F600}",
+                    "Patient/dup-2",
                     "Encounter/e-last",
                 ],
                 "chunk_size={chunk_size}"

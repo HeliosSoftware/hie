@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 use anyhow::{Context, Result, bail};
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -227,7 +227,7 @@ pub enum PassthroughLine {
 }
 
 /// Zero-copy JSON string (borrows when unescaped, allocates only on escapes).
-struct StrCow<'de>(Cow<'de, str>);
+pub(crate) struct StrCow<'de>(pub(crate) Cow<'de, str>);
 
 impl<'de> Deserialize<'de> for StrCow<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -251,8 +251,67 @@ impl<'de> Deserialize<'de> for StrCow<'de> {
     }
 }
 
+/// Zero-allocation JSON validator driving `deserialize_any` so skipped values
+/// enforce the exact same string escape/surrogate, `f64` overflow, and
+/// recursion-depth checks as `serde_json::Value`.
+pub(crate) struct ValidatingAny;
+
+impl<'de> Deserialize<'de> for ValidatingAny {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ValidatingAny;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_string<E>(self, _: String) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(ValidatingAny)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<StrCow<'de>, ValidatingAny>()?.is_some() {}
+                Ok(ValidatingAny)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 /// Extracts an optional string value while validating and ignoring any other JSON type.
-struct OptString(Option<String>);
+pub(crate) struct OptString(pub(crate) Option<String>);
 
 impl<'de> Deserialize<'de> for OptString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -290,14 +349,14 @@ impl<'de> Deserialize<'de> for OptString {
                 self,
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
                 Ok(OptString(None))
             }
             fn visit_map<A: MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<StrCow<'de>, ValidatingAny>()?.is_some() {}
                 Ok(OptString(None))
             }
         }
@@ -346,7 +405,7 @@ impl<'de> Deserialize<'de> for ProbeOutcome {
                 self,
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
                 Ok(ProbeOutcome::NotObject)
             }
             fn visit_map<A: MapAccess<'de>>(
@@ -360,7 +419,7 @@ impl<'de> Deserialize<'de> for ProbeOutcome {
                         "resourceType" => resource_type = map.next_value::<OptString>()?.0,
                         "id" => id = map.next_value::<OptString>()?.0,
                         _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
+                            let _ = map.next_value::<ValidatingAny>()?;
                         }
                     }
                 }
@@ -368,6 +427,39 @@ impl<'de> Deserialize<'de> for ProbeOutcome {
             }
         }
         deserializer.deserialize_any(V)
+    }
+}
+
+/// `Read` adapter that hashes and counts bytes read so a live local file can
+/// be verified unchanged between its pre-check pass and its admission pass.
+pub struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes_read: u64,
+}
+
+impl<R> HashingReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_read: 0,
+        }
+    }
+
+    pub fn finish(self) -> (String, u64) {
+        (hex::encode(self.hasher.finalize()), self.bytes_read)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read += n as u64;
+        }
+        Ok(n)
     }
 }
 
@@ -438,11 +530,10 @@ pub fn stream_passthrough_ndjson<R: BufRead>(
             break;
         }
         line_no += 1;
-        let line = buf
-            .strip_suffix('\n')
-            .unwrap_or(&buf)
-            .strip_suffix('\r')
-            .unwrap_or_else(|| buf.strip_suffix('\n').unwrap_or(&buf));
+        let line = match buf.strip_suffix('\n') {
+            Some(s) => s.strip_suffix('\r').unwrap_or(s),
+            None => buf.as_str(),
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -832,25 +923,36 @@ mod tests {
 
     #[test]
     fn passthrough_line_analysis_matches_read_ndjson_and_check_resource() {
-        let input = concat!(
-            "{\"resourceType\":\"Patient\",\"id\":\"p1\",\"name\":[{\"family\":\"O'Brien\"}]}\r\n",
-            "   \n",
-            "  {\"resourceType\":\"Observation\",\"id\":\"o/1\",\"id\":\"o/2\",\"nested\":{\"a\":[1,2,true,null]}}  \n",
-            "{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":null}\n",
-            "{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":42}\n",
-            "{\"resourceType\":\"Patient\",\"identifier\":[{\"system\":\"urn:s\",\"value\":\"v\"}]}\n",
-            "{\"resourceType\":\"Patient\",\"identifier\":[{\"system\":\"urn:s\"}]}\n",
-            "{\"resourceType\":\"Observation\"}\n",
-            "{\"id\":\"no-type\"}\n",
-            "{\"resourceType\":\"\",\"id\":\"empty-type\"}\n",
-            "{\"resourceType\":123,\"id\":\"num-type\"}\n",
-            "[1,2,3]\n",
-            "\"just a string\"\n",
-            "42\n",
-            "null\n",
-            "   not json at all\n",
-            "{\"resourceType\":\"Patient\",\"id\":\"p1\"} trailing\n",
-            "{\"resourceType\":\"Patient\",\"id\":\"truncated\"",
+        let deep = format!(
+            "{{\"resourceType\":\"Patient\",\"id\":\"deep\",\"x\":{}{}}}\n",
+            "[".repeat(130),
+            "]".repeat(130)
+        );
+        let input = format!(
+            concat!(
+                "{{\"resourceType\":\"Patient\",\"id\":\"p1\",\"name\":[{{\"family\":\"O'Brien\"}}]}}\r\n",
+                "   \n",
+                "  {{\"resourceType\":\"Observation\",\"id\":\"o/1\",\"id\":\"o/2\",\"nested\":{{\"a\":[1,2,true,null]}}}}  \n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":null}}\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":42}}\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"bad-num\",\"x\":1e400}}\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"bad-surr\",\"x\":\"\\udc00x\"}}\n",
+                "{deep}",
+                "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\",\"value\":\"v\"}}]}}\n",
+                "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\"}}]}}\n",
+                "{{\"resourceType\":\"Observation\"}}\n",
+                "{{\"id\":\"no-type\"}}\n",
+                "{{\"resourceType\":\"\",\"id\":\"empty-type\"}}\n",
+                "{{\"resourceType\":123,\"id\":\"num-type\"}}\n",
+                "[1,2,3]\n",
+                "\"just a string\"\n",
+                "42\n",
+                "null\n",
+                "   not json at all\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"p1\"}} trailing\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"truncated\"\r",
+            ),
+            deep = deep
         );
 
         let mut streamed = Vec::new();
@@ -860,7 +962,7 @@ mod tests {
         })
         .unwrap();
 
-        let old = read_ndjson(input);
+        let old = read_ndjson(&input);
         assert_eq!(count, old.len());
         assert_eq!(streamed.len(), old.len());
 

@@ -1225,7 +1225,8 @@ async fn get_record(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult
                         r.raw, r.original_raw,
                         CASE WHEN r.resources IS NOT NULL THEN r.resources
                              WHEN r.status IN ('pending', 'submitted', 'sent')
-                                  OR (r.status = 'rejected' AND r.resource_ref IS NOT NULL)
+                                  OR (r.status = 'rejected'
+                                      AND r.resource_ref_revision = r.revision)
                              THEN '[' || r.raw || ']'
                         END AS resources,
                         r.response, r.error_kind, r.error, r.attempts,
