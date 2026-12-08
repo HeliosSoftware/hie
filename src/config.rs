@@ -504,6 +504,14 @@ pub enum SourceConfig {
         queue: Option<String>,
         #[serde(default = "default_relist_seconds")]
         relist_seconds: u64,
+        /// The most, in MiB, that is read into memory as a whole: an object that
+        /// is not UTF-8 NDJSON, or what a zip unpacks to. A larger one is
+        /// refused as unreadable. UTF-8 NDJSON objects are streamed.
+        #[serde(
+            default = "default_max_whole_object_mib",
+            skip_serializing_if = "is_default_max_whole_object_mib"
+        )]
+        max_whole_object_mib: u64,
     },
     /// Another FHIR server, pulled by `_lastUpdated`: each pass takes what changed
     /// since the last one, per resource type, and hands it on as NDJSON.
@@ -851,6 +859,14 @@ fn default_relist_seconds() -> u64 {
 fn default_poll_seconds() -> u64 {
     5
 }
+fn default_max_whole_object_mib() -> u64 {
+    512
+}
+
+fn is_default_max_whole_object_mib(mib: &u64) -> bool {
+    *mib == default_max_whole_object_mib()
+}
+
 fn default_min_file_age_ms() -> u64 {
     1000
 }
@@ -1927,14 +1943,20 @@ mod tests {
         assert_eq!(again.source.describe(), "s3://lab/results/");
         assert!(yaml.contains("expect_every: 24h"));
         assert!(!yaml.contains("region"));
+        assert!(!yaml.contains("max_whole_object_mib"));
         match feed.source {
             SourceConfig::S3 {
                 pattern,
                 archive_prefix,
+                max_whole_object_mib,
                 ..
             } => assert_eq!(
-                (pattern.as_str(), archive_prefix.as_str()),
-                ("*", "processed")
+                (
+                    pattern.as_str(),
+                    archive_prefix.as_str(),
+                    max_whole_object_mib
+                ),
+                ("*", "processed", 512)
             ),
             _ => panic!("expected s3"),
         }

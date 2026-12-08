@@ -151,10 +151,21 @@ fn receiving_runner(
     bulk_dir: &std::path::Path,
     delivery: &str,
 ) -> FeedRunner {
+    receiving_runner_with(store, db, bulk_dir, "", delivery)
+}
+
+/// `receiving_runner` with more members of the source, as indented YAML lines.
+fn receiving_runner_with(
+    store: Arc<InMemory>,
+    db: Arc<Db>,
+    bulk_dir: &std::path::Path,
+    members: &str,
+    delivery: &str,
+) -> FeedRunner {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let transform = repo.join("transforms/fhir_passthrough.py");
     let feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
-        "id: chunked\nname: Chunked\nsource:\n  type: s3\n  bucket: unused\nformat: ndjson\ntransform: {}\n{delivery}",
+        "id: chunked\nname: Chunked\nsource:\n  type: s3\n  bucket: unused\n{members}format: ndjson\ntransform: {}\n{delivery}",
         transform.display().to_string().replace('\\', "/")
     ))
     .unwrap();
@@ -210,7 +221,7 @@ fn spooled_files(bulk_dir: &std::path::Path) -> usize {
         .count()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_object_larger_than_a_chunk_is_one_load_with_every_record() {
     let store = Arc::new(InMemory::new());
     put(&store, "in/many.ndjson", many_patients()).await;
@@ -301,10 +312,65 @@ async fn text_that_stops_being_utf8_part_way_leaves_no_records() {
     assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
     assert_eq!(spooled_files(bulk.path()), 0);
     // Unreadable, so it is moved out of the way even on the bulk path.
-    assert!(
-        store
-            .head(&ObjectPath::from("in/processed/1-broken.ndjson"))
-            .await
-            .is_ok()
-    );
+    // PostgreSQL does not give the rolled back id again, so it is read back.
+    let id = &rows(&db, "SELECT id FROM files")[0]["id"];
+    let archived = format!("in/processed/{id}-broken.ndjson");
+    assert!(store.head(&ObjectPath::from(archived)).await.is_ok());
+}
+
+/// A UTF-16 NDJSON object is decoded whole, as every format but UTF-8 NDJSON
+/// is, so the source's limit covers it; UTF-8 NDJSON of the same size streams.
+#[tokio::test]
+async fn an_object_read_whole_is_refused_over_the_limit() {
+    let store = Arc::new(InMemory::new());
+    let utf8 = many_patients().repeat(6);
+    assert!(utf8.len() > 1 << 20);
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(utf8.iter().flat_map(|b| [*b, 0]))
+        .collect();
+    put(&store, "in/streamed.ndjson", utf8).await;
+    put(&store, "in/whole.ndjson", utf16).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+
+    let limited = "  max_whole_object_mib: 1\n";
+    let runner = receiving_runner_with(store, db.clone(), bulk.path(), limited, SOURCE_OBJECTS);
+    let _ = runner.tick().await;
+
+    let files = rows(&db, "SELECT name, status, error FROM files ORDER BY name");
+    assert_eq!(files[0]["name"], "streamed.ndjson");
+    assert_ne!(files[0]["status"], "unreadable");
+    assert_eq!(files[1]["status"], "unreadable");
+    let error = files[1]["error"].as_str().unwrap();
+    assert!(error.contains("max_whole_object_mib"), "{error}");
+    let alerts = rows(&db, "SELECT kind FROM alerts");
+    assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+}
+
+#[tokio::test]
+async fn a_spool_that_cannot_be_written_raises_an_alert_until_it_can() {
+    let store = Arc::new(InMemory::new());
+    put(
+        &store,
+        "in/a.ndjson",
+        b"{\"resourceType\":\"Patient\",\"id\":\"a\"}\n".to_vec(),
+    )
+    .await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    // A file where the spool directory goes.
+    std::fs::write(bulk.path().join("spool"), "in the way").unwrap();
+    let runner = receiving_runner(store, db.clone(), bulk.path(), SOURCE_OBJECTS);
+    let open = "SELECT message FROM alerts WHERE kind = 'spool' AND cleared_at IS NULL";
+
+    let _ = runner.tick().await;
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, "SELECT id FROM files").len(), 0);
+    assert_eq!(rows(&db, open).len(), 1);
+
+    std::fs::remove_file(bulk.path().join("spool")).unwrap();
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, "SELECT id FROM files").len(), 1);
+    assert_eq!(rows(&db, open).len(), 0);
 }

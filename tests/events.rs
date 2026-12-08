@@ -3116,3 +3116,43 @@ fn the_event_log_start_is_set_once_and_kept() {
     assert_eq!(again.events_since().unwrap(), Some(since - 1000));
     drop(keep);
 }
+
+/// A file admitted in several chunks, on SQLite or, with
+/// `HIE_TEST_DATABASE_URL`, PostgreSQL: one load, then every rejected row's
+/// event in id order, over more than one page of them.
+#[test]
+fn a_file_admitted_in_chunks_is_one_load_with_every_rejected_row() {
+    let db = Db::in_memory().unwrap();
+    let file = hie::db::NewFile {
+        feed: "s",
+        source_name: "S",
+        name: "a.ndjson",
+        sha: "sha",
+        size: 1,
+        source_key: None,
+        origin: None,
+    };
+    // Five chunks of 300 rows, every other row rejected.
+    let mut chunks = (0..5i64).map(|c| {
+        (1..=300i64)
+            .map(|i| {
+                let line = c * 300 + i;
+                let error = (line % 2 == 0).then(|| format!("bad {line}"));
+                (line, json!({ "line": line }), error)
+            })
+            .collect::<Vec<_>>()
+    });
+    let (_, unreadable) = db
+        .admit_file_chunked(&file, &mut || Ok(chunks.next()), None)
+        .unwrap();
+    assert_eq!(unreadable, None);
+
+    let logged = events(&db);
+    assert_eq!(logged.len(), 751);
+    assert_eq!(logged[0]["kind"], "load.received");
+    assert_eq!(logged[0]["detail"]["records"], 1500);
+    for (n, event) in logged[1..].iter().enumerate() {
+        assert_eq!(event["kind"], "record.rejected");
+        assert_eq!(event["reason"], format!("bad {}", (n + 1) * 2));
+    }
+}

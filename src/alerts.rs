@@ -311,7 +311,7 @@ impl Alerter {
 
     /// After a delete, once this instance's runner of `feed` has ended: ends
     /// the open alerts only that runner would clear (`Db::orphan_alerts`:
-    /// `delivery` and `credential`, raised at or before `ended_at`, the
+    /// `delivery`, `credential` and `spool`, raised at or before `ended_at`, the
     /// instant the runner was known to have ended; none while another
     /// instance holds the source), each with its `cleared` event. Left open, a
     /// deleted source's outage alert stayed open for good. An alert raised

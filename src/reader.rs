@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
@@ -207,9 +207,16 @@ fn ndjson_record(line_no: i64, line: &str) -> Option<SourceRecord> {
     })
 }
 
-/// Reads NDJSON from a stream a bounded number of records at a time, giving the
-/// same records as `read_ndjson` over the decoded file while holding only one
-/// chunk of them. UTF-16 text is the exception: it is decoded whole.
+/// A chunk of `NdjsonChunks` ends with the line that brings its text to this.
+const CHUNK_BYTES: usize = 8 << 20;
+/// The longest line `NdjsonChunks` reads: a line is held, and parsed, whole.
+const MAX_LINE_BYTES: usize = 64 << 20;
+
+/// Reads NDJSON from a stream a chunk at a time, giving the same records as
+/// `read_ndjson` over the decoded file while holding only one chunk of them,
+/// bounded in records and in bytes. A line over `MAX_LINE_BYTES` makes the file
+/// unreadable. UTF-16 text is the exception: it is decoded whole, so the caller
+/// bounds its size.
 pub struct NdjsonChunks<R> {
     input: R,
     line: Vec<u8>,
@@ -217,11 +224,19 @@ pub struct NdjsonChunks<R> {
     /// The records of a UTF-16 file that are still to be handed out.
     decoded: Option<std::vec::IntoIter<SourceRecord>>,
     done: bool,
+    chunk_bytes: usize,
+    max_line: usize,
 }
 
 impl<R: BufRead> NdjsonChunks<R> {
     pub fn new(input: R) -> Self {
+        Self::with_limits(input, CHUNK_BYTES, MAX_LINE_BYTES)
+    }
+
+    fn with_limits(input: R, chunk_bytes: usize, max_line: usize) -> Self {
         Self {
+            chunk_bytes,
+            max_line,
             input,
             line: Vec::new(),
             line_no: 0,
@@ -230,13 +245,15 @@ impl<R: BufRead> NdjsonChunks<R> {
         }
     }
 
-    /// The next records, at most `max` (and at least one), or `None` at the end.
+    /// The next records, at most `max` (and at least one), fewer when their
+    /// text reaches the chunk's bytes, or `None` at the end.
     /// An error means the whole file is unreadable, including the records of
     /// earlier chunks.
     pub fn next_chunk(&mut self, max: usize) -> Result<Option<Vec<SourceRecord>>> {
         let max = max.max(1);
         let mut chunk = Vec::new();
-        while chunk.len() < max {
+        let mut bytes = 0;
+        while chunk.len() < max && bytes < self.chunk_bytes {
             if let Some(decoded) = &mut self.decoded {
                 chunk.extend(decoded.take(max - chunk.len()));
                 break;
@@ -244,17 +261,22 @@ impl<R: BufRead> NdjsonChunks<R> {
             if self.done {
                 break;
             }
-            self.read_line(&mut chunk)?;
+            bytes += self.read_line(&mut chunk)?;
         }
         Ok((!chunk.is_empty()).then_some(chunk))
     }
 
-    fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<()> {
+    /// Reads one line into `chunk`; returns the bytes its record came from.
+    fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<usize> {
         self.line.clear();
-        let read = self.input.read_until(b'\n', &mut self.line);
-        if read.context("reading NDJSON")? == 0 {
+        // Room for a byte-order mark and the terminator past the longest line.
+        let read = (&mut self.input)
+            .take(self.max_line as u64 + 5)
+            .read_until(b'\n', &mut self.line)
+            .context("reading NDJSON")?;
+        if read == 0 {
             self.done = true;
-            return Ok(());
+            return Ok(0);
         }
         self.line_no += 1;
         let mut line = self.line.as_slice();
@@ -265,7 +287,7 @@ impl<R: BufRead> NdjsonChunks<R> {
                     .read_to_end(&mut whole)
                     .context("reading NDJSON")?;
                 self.decoded = Some(read_ndjson(&decode_text(&whole)?).into_iter());
-                return Ok(());
+                return Ok(0);
             }
             line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
         }
@@ -274,11 +296,19 @@ impl<R: BufRead> NdjsonChunks<R> {
         if let Some(rest) = line.strip_suffix(b"\n") {
             line = rest.strip_suffix(b"\r").unwrap_or(rest);
         }
+        if line.len() > self.max_line {
+            bail!(
+                "line {} is longer than {} bytes",
+                self.line_no,
+                self.max_line
+            );
+        }
         // A line feed is never part of a longer UTF-8 sequence, so checking
         // line by line accepts exactly what checking the whole file does.
         let text = std::str::from_utf8(line).map_err(|_| anyhow::anyhow!(NOT_TEXT))?;
+        let before = chunk.len();
         chunk.extend(ndjson_record(self.line_no, text));
-        Ok(())
+        Ok(if chunk.len() > before { read } else { 0 })
     }
 }
 
@@ -487,6 +517,31 @@ mod tests {
                 assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
                 assert_eq!(chunks.concat(), whole, "{file:?} in chunks of {max}");
             }
+        }
+    }
+
+    #[test]
+    fn a_chunk_ends_at_its_byte_budget() {
+        // Eight bytes a line: the third brings a chunk to its 20.
+        let file = b"{\"a\":1}\n".repeat(7);
+        let mut reader = NdjsonChunks::with_limits(&file[..], 20, 1000);
+        let mut sizes = Vec::new();
+        while let Some(chunk) = reader.next_chunk(100).unwrap() {
+            sizes.push(chunk.len());
+        }
+        assert_eq!(sizes, [3, 3, 1]);
+    }
+
+    #[test]
+    fn a_line_over_the_limit_makes_the_file_unreadable() {
+        let read = |file: &str| NdjsonChunks::with_limits(file.as_bytes(), 100, 7).next_chunk(10);
+        // Seven bytes, with and without what is not part of the line.
+        for file in ["{\"a\":1}", "{\"a\":1}\r\n", "\u{feff}{\"a\":1}\r\n"] {
+            assert_eq!(read(file).unwrap().unwrap().len(), 1, "{file:?}");
+        }
+        for file in ["{\"a\":12}\n", "{}\n{\"a\":\"a much longer line\"}\n"] {
+            let error = read(file).unwrap_err().to_string();
+            assert!(error.contains("is longer than 7 bytes"), "{error}");
         }
     }
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::alerts::Alerter;
 use crate::bulk::{self, BulkSubmitter, Poll};
-use crate::config::{DeliveryMethod, FeedConfig, Format, parse_duration};
+use crate::config::{DeliveryMethod, FeedConfig, Format, SourceConfig, parse_duration};
 use crate::db::{Admission, CheckFailure, Db, Delivery, NewFile, Rule, WorkItem, now_ms};
 use crate::fhir::{self, DeliveryKey, EntryResult, FhirClient, SendError};
 use crate::reader;
@@ -62,9 +62,11 @@ fn clear_spool(dir: &Path) {
 }
 
 /// The files of a zip, each read whole, without folders and macOS metadata.
-fn zip_entries(reader: impl Read + Seek) -> Result<Vec<(String, Vec<u8>)>> {
+/// They are held together, so they may unpack to `limit` bytes at most.
+fn zip_entries(reader: impl Read + Seek, limit: u64) -> Result<Vec<(String, Vec<u8>)>> {
     let mut archive = zip::ZipArchive::new(reader)?;
     let mut out = Vec::new();
+    let mut left = limit;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         if entry.is_dir() {
@@ -75,11 +77,44 @@ fn zip_entries(reader: impl Read + Seek) -> Result<Vec<(String, Vec<u8>)>> {
         if base.starts_with('.') || path.starts_with("__MACOSX") {
             continue;
         }
-        let mut data = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut data)?;
+        // The size the zip declares is not trusted: the read is bounded too.
+        let mut data = Vec::with_capacity(entry.size().min(left) as usize);
+        (&mut entry)
+            .take(left.saturating_add(1))
+            .read_to_end(&mut data)?;
+        left = left
+            .checked_sub(data.len() as u64)
+            .with_context(|| format!("its files unpack to {}", over_limit(limit)))?;
         out.push((path, data));
     }
     Ok(out)
+}
+
+fn over_limit(limit: u64) -> String {
+    format!(
+        "more than {} MiB, the most read into memory as a whole (max_whole_object_mib)",
+        limit >> 20
+    )
+}
+
+/// Whether the text starts with a UTF-16 byte-order mark: it is decoded whole.
+fn is_utf16(spooled: &NamedTempFile) -> Result<bool> {
+    let mut start = Vec::with_capacity(2);
+    rewound(spooled)?
+        .take(2)
+        .read_to_end(&mut start)
+        .context("reading the spooled object")?;
+    Ok(start == [0xFF, 0xFE] || start == [0xFE, 0xFF])
+}
+
+/// Runs work that blocks for as long as a large file takes. On the engine's
+/// runtime the thread's other tasks move elsewhere meanwhile.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::current().runtime_flavor() {
+        RuntimeFlavor::MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 /// A scan that failed: at which step, for the check it answers, and why, for the log.
@@ -648,6 +683,10 @@ impl FeedRunner {
         let mut done = HashSet::new();
         // The first object this pass could not fetch.
         let mut unfetched = None;
+        // The first one whose body could not be written to disk, and whether
+        // any body was.
+        let mut unspooled = None;
+        let mut spooled = false;
         // Object bodies wait on disk, not in memory, while they are taken.
         let spool = self.bulk_dir.join("spool").join(&self.feed.id);
         clear_spool(&spool);
@@ -666,9 +705,12 @@ impl FeedRunner {
             }
             let fetched = match source.fetch_to(&key, &spool).await {
                 Ok(fetched) => fetched,
-                // The local disk, not the store: the object could not be taken.
+                // The local disk, not the store: a smaller object may still
+                // fit, so the pass goes on, and fails at the end.
                 Err(e) if e.downcast_ref::<SpoolError>().is_some() => {
-                    return Err(ScanError(Taking, e));
+                    tracing::warn!(feed = %self.feed.id, key, "object not taken, will retry: {e:#}");
+                    unspooled.get_or_insert(e);
+                    continue;
                 }
                 // Announced, then gone before this pass reached it: nothing to take.
                 Err(e) if is_not_found(&e) => {
@@ -690,6 +732,7 @@ impl FeedRunner {
                     break;
                 }
             };
+            spooled |= matches!(fetched, Fetched::Spooled(_));
             self.ingest(fetched)
                 .await
                 .map_err(|e| ScanError(Taking, e))?;
@@ -699,6 +742,14 @@ impl FeedRunner {
         // any message left in the queue (that of an object this pass could not
         // fetch, every message of a pass that failed before this) comes back.
         let settled = source.settle_notifications(&notifications, &done).await;
+        self.spool_state(unspooled.as_ref(), spooled)
+            .map_err(|e| ScanError(Taking, e))?;
+        if let Some(e) = unspooled {
+            if let Err(settling) = settled {
+                tracing::error!(feed = %self.feed.id, "acknowledging notifications failed: {settling:#}");
+            }
+            return Err(ScanError(Taking, e));
+        }
         if let Some(e) = unfetched {
             if let Err(settling) = settled {
                 tracing::error!(feed = %self.feed.id, "acknowledging notifications failed: {settling:#}");
@@ -706,6 +757,40 @@ impl FeedRunner {
             return Err(ScanError(Fetching, e));
         }
         settled.map_err(|e| ScanError(Notifications, e))
+    }
+
+    /// Opens a `spool` alert when a pass could not write an object to disk, and
+    /// clears it once a pass writes every one it fetches.
+    fn spool_state(&self, failure: Option<&anyhow::Error>, spooled: bool) -> Result<()> {
+        let feed = &self.feed.id;
+        match failure {
+            Some(e) => {
+                if !self.halted() && !self.db.open_alert_since_birth(feed, "spool")? {
+                    let message = format!("{}: {e:#}", self.feed.name);
+                    self.alerts.raise(Some(feed), "spool", &message)?;
+                }
+            }
+            None if spooled => {
+                for id in self.db.open_alert_ids(feed, "spool")? {
+                    let reason = format!("{}: objects are written to disk again", self.feed.name);
+                    self.alerts.clear(id, feed, "spool", &reason)?;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// The most of an object of this source that is read into memory as a whole.
+    /// Only object stores have a limit.
+    fn whole_limit(&self) -> u64 {
+        match &self.feed.source {
+            SourceConfig::S3 {
+                max_whole_object_mib,
+                ..
+            } => max_whole_object_mib.saturating_mul(1 << 20),
+            _ => u64::MAX,
+        }
     }
 
     /// Transforms and delivers at the same time: HFS takes each transformed
@@ -772,18 +857,7 @@ impl FeedRunner {
         };
         let (admission, readable) = match body {
             Body::Memory(bytes) => self.admit(&file, self.read(&name, &bytes))?,
-            Body::Spooled(spooled) => {
-                if self.feed.format.reader_for(&name) == Some(Format::Ndjson) {
-                    self.admit_ndjson(&file, BufReader::new(rewound(&spooled)?))?
-                } else {
-                    // The other formats are parsed as a whole.
-                    let mut bytes = Vec::with_capacity(size as usize);
-                    rewound(&spooled)?
-                        .read_to_end(&mut bytes)
-                        .context("reading the spooled object")?;
-                    self.admit(&file, self.read(&name, &bytes))?
-                }
-            }
+            Body::Spooled(spooled) => blocking(|| self.admit_spooled(&file, &spooled))?,
         };
         let file_id = match admission {
             Admission::Admitted(id) => id,
@@ -899,6 +973,29 @@ impl FeedRunner {
         }
     }
 
+    /// `admit` for an object on disk: NDJSON is streamed, anything else is read
+    /// whole, within the source's limit.
+    fn admit_spooled(&self, file: &NewFile, spooled: &NamedTempFile) -> Result<(Admission, bool)> {
+        let reader = self.feed.format.reader_for(file.name);
+        if reader == Some(Format::Ndjson) && !is_utf16(spooled)? {
+            return self.admit_ndjson(file, BufReader::new(rewound(spooled)?));
+        }
+        // A name no reader takes is refused by `read` whatever it holds.
+        if reader.is_none() {
+            return self.admit(file, self.read(file.name, &[]));
+        }
+        let limit = self.whole_limit();
+        if file.size > limit {
+            let why = anyhow::anyhow!("the object is {}", over_limit(limit));
+            return self.admit(file, Err(why));
+        }
+        let mut bytes = Vec::with_capacity(file.size as usize);
+        rewound(spooled)?
+            .read_to_end(&mut bytes)
+            .context("reading the spooled object")?;
+        self.admit(file, self.read(file.name, &bytes))
+    }
+
     /// Like `admit`, for NDJSON read from a stream: the records go into the
     /// store a chunk at a time, so memory does not grow with the file.
     fn admit_ndjson(
@@ -967,10 +1064,11 @@ impl FeedRunner {
             // By its reader, below.
             Format::Fhir => &[][..],
         };
+        let limit = self.whole_limit();
         let entries = match tokio::task::spawn_blocking(move || match spooled {
             // `_file` is held so the spooled zip stays until it is read.
-            Some((reader, _file)) => zip_entries(BufReader::new(reader)),
-            None => zip_entries(std::io::Cursor::new(bytes)),
+            Some((reader, _file)) => zip_entries(BufReader::new(reader), limit),
+            None => zip_entries(std::io::Cursor::new(bytes), limit),
         })
         .await?
         {

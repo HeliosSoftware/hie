@@ -7,7 +7,6 @@ pub mod manifest;
 #[cfg(feature = "secrets-native")]
 pub mod secrets;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -1279,18 +1278,11 @@ impl Tx<'_> {
 }
 
 /// Stores a file's records, by the hundred per statement: one round trip each
-/// over a million rows is an hour; this is minutes. Returns the rows stored as
-/// rejected because they could not be parsed: (record id, index in `rows`).
-fn insert_record_rows(
-    tx: &mut Tx,
-    file_id: i64,
-    feed: &str,
-    rows: &[ReadRow],
-) -> Result<Vec<(i64, usize)>> {
+/// over a million rows is an hour; this is minutes. A row that could not be parsed
+/// is stored as rejected.
+fn insert_record_rows(tx: &mut Tx, file_id: i64, feed: &str, rows: &[ReadRow]) -> Result<()> {
     let now = now_ms();
-    let mut rejected = Vec::new();
-    for (n, chunk) in rows.chunks(INSERT_ROWS_PER_STATEMENT).enumerate() {
-        let first = n * INSERT_ROWS_PER_STATEMENT;
+    for chunk in rows.chunks(INSERT_ROWS_PER_STATEMENT) {
         let mut sql = String::from(
             "INSERT INTO records (file_id, feed_id, line, raw, status, error_kind, error, updated_at) VALUES ",
         );
@@ -1315,26 +1307,9 @@ fn insert_record_rows(
                 now
             ]);
         }
-        // The line tells the rows of one statement apart; the id is the store's.
-        sql.push_str(" RETURNING id, line, status");
-        let mut by_line: HashMap<i64, Vec<usize>> = HashMap::new();
-        for (i, (line, _, parse_error)) in chunk.iter().enumerate() {
-            if parse_error.is_some() {
-                by_line.entry(*line).or_default().push(first + i);
-            }
-        }
-        let mut stored = tx.query(&sql, &values)?;
-        stored.sort_by_key(|r| r.i64(0));
-        for r in stored {
-            if r.string(2) == "rejected"
-                && let Some(indexes) = by_line.get_mut(&r.i64(1))
-                && !indexes.is_empty()
-            {
-                rejected.push((r.i64(0), indexes.remove(0)));
-            }
-        }
+        tx.execute(&sql, &values)?;
     }
-    Ok(rejected)
+    Ok(())
 }
 
 /// Updates the records that match `guard`, `INSERT_ROWS_PER_STATEMENT` at a
@@ -2009,9 +1984,6 @@ impl Db {
             match read {
                 Ok(next) => {
                     let mut records = 0;
-                    // Of the rows, only the rejected ones' ids and reasons
-                    // outlast their chunk.
-                    let mut rejected: Vec<(i64, String)> = Vec::new();
                     loop {
                         let chunk = match next() {
                             Ok(Some(chunk)) => chunk,
@@ -2023,24 +1995,33 @@ impl Db {
                         };
                         let rows = chunk.as_ref();
                         records += rows.len();
-                        rejected.extend(
-                            insert_record_rows(tx, file_id, file.feed, rows)?
-                                .into_iter()
-                                .map(|(id, row)| (id, rows[row].2.clone().unwrap_or_default())),
-                        );
+                        insert_record_rows(tx, file_id, file.feed, rows)?;
                     }
-                    rejected.sort_unstable_by_key(|(id, _)| *id);
                     tx.insert_events(&[Event::new("load.received", file.feed)
                         .load(file_id)
                         .detail(json!({"name": file.name, "size": file.size, "records": records}))])?;
-                    // Each row's own reason; the events go in a chunk at a time.
-                    tx.insert_each(&rejected, |(id, reason)| {
-                        Event::new("record.rejected", file.feed)
-                            .load(file_id)
-                            .record(*id)
-                            .error_kind("parse")
-                            .reason(reason)
-                    })?;
+                    // Each rejected row's own reason, read back a page at a
+                    // time: a file of bad lines is not held to log them.
+                    let mut after = 0;
+                    loop {
+                        let page = tx.query(
+                            "SELECT id, error FROM records
+                             WHERE file_id = $1 AND id > $2 AND status = 'rejected'
+                             ORDER BY id LIMIT $3",
+                            &params![file_id, after, INSERT_ROWS_PER_STATEMENT],
+                        )?;
+                        let Some(last) = page.last() else {
+                            break;
+                        };
+                        after = last.i64(0);
+                        tx.insert_each(&page, |r| {
+                            Event::new("record.rejected", file.feed)
+                                .load(file_id)
+                                .record(r.i64(0))
+                                .error_kind("parse")
+                                .reason(&r.string(1))
+                        })?;
+                    }
                 }
                 Err(reason) => tx.insert_events(&[Event::new("load.unreadable", file.feed)
                     .load(file_id)
@@ -2289,7 +2270,7 @@ impl Db {
         feed: &str,
         rows: &[(i64, Value, Option<String>)],
     ) -> Result<()> {
-        self.transaction(|tx| insert_record_rows(tx, file_id, feed, rows).map(drop))
+        self.transaction(|tx| insert_record_rows(tx, file_id, feed, rows))
     }
 
     fn work_items(&self, sql: &str, p: &[Param]) -> Result<Vec<WorkItem>> {
@@ -3682,7 +3663,7 @@ impl Db {
     }
 
     /// The open alerts of source `feed` that only its runner would clear,
-    /// `delivery` (with a rule or without) and `credential`, raised at or
+    /// `delivery` (with a rule or without), `credential` and `spool`, raised at or
     /// before `before`: none while an instance other than `owner` holds the
     /// source's lease, read in the same statement.
     pub fn orphan_alerts(
@@ -3694,7 +3675,7 @@ impl Db {
         Ok(self
             .query(
                 "SELECT id, kind FROM alerts
-                 WHERE feed_id = $1 AND kind IN ('delivery', 'credential') AND cleared_at IS NULL
+                 WHERE feed_id = $1 AND kind IN ('delivery', 'credential', 'spool') AND cleared_at IS NULL
                    AND created_at <= $2
                    AND NOT EXISTS (SELECT 1 FROM source_leases l
                                    WHERE l.feed_id = $1 AND l.owner <> $3 AND l.until >= $4)
@@ -4318,7 +4299,7 @@ impl Db {
     /// since they were raised while open) in one transaction, and adds what went
     /// to the purged tallies `/metrics` counts. Kept at any age: open alerts of a
     /// rule that exists, is enabled and is older than the alert (a SQLite rule id
-    /// may be given again after a rule is deleted), open `credential` alerts, open
+    /// may be given again after a rule is deleted), open `credential` and `spool` alerts, open
     /// `definition` alerts an instance raised (one an earlier version raised
     /// names none, and no start clears it), and the alert with the highest id,
     /// so no alert id is ever given again. Returns how many went.
@@ -4331,7 +4312,7 @@ impl Db {
                     "COALESCE({a}.cleared_at, {a}.created_at) < $1
                      AND {a}.id < (SELECT MAX(id) FROM alerts)
                      AND NOT ({a}.cleared_at IS NULL AND (
-                           {a}.kind = 'credential'
+                           {a}.kind IN ('credential', 'spool')
                            OR ({a}.kind = 'definition' AND {a}.raised_by IS NOT NULL)
                            OR ({a}.kind = 'delivery' AND {a}.rule_id IS NULL)
                            OR EXISTS (SELECT 1 FROM alert_rules r
