@@ -79,7 +79,8 @@ The image runs as the unprivileged user `hie` (UID and GID `10001`), so whatever
 
 - Create host folders before mounting them: Docker creates a missing one owned by root, which the container cannot write.
 - A host folder you created belongs to you, not to `10001`. Either run as yourself with group `10001`, as the examples above do (`--user "$(id -u):10001"`), or hand the folders over and drop `--user`: `sudo chown -R 10001:10001 data inbox`. Keep group `10001` with `--user`: it is what makes the unmounted folders of the image writable.
-- A new, empty named volume on one of those paths needs nothing.
+- A new, empty named volume on one of those paths needs nothing. Mounted anywhere else (a `database:`, `sources_dir:` or `transforms_dir:` outside `/hie`, such as `/data`), even a new volume belongs to root: give it to the container's user first, with the `chown` below.
+- A folder source also moves what it has read to `processed/`, so a folder that another service writes must be writable by the engine's user too.
 - A mounted secret key file, and `hie.yaml`, must be readable by that user.
 
 **Upgrading from an image that ran as root.** What it wrote is owned by root, and the new image cannot open it. Stop the container and, before starting the new one, give what you mount to the UID the container runs as: the group is not enough, since the SQLite database and `data/hie-secrets.key` must belong to the engine's own user. List only the folders you mount; for a named volume (here `hie-data`), repeat the command for each volume:
