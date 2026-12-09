@@ -27,11 +27,13 @@ COPY hie.yaml /hie/hie.yaml
 # Listen on every interface so a published port (-p 8090:8090) reaches the API.
 RUN sed -i 's/^listen: .*/listen: 0.0.0.0:8090/' /hie/hie.yaml \
     && grep -qx 'listen: 0.0.0.0:8090' /hie/hie.yaml
-# The engine writes only to these (and /tmp). They are group-writable so that
-# `--user <host uid>:10001` can write to the ones that are not mounted.
-RUN mkdir -p data inbox sources transforms \
-    && chown -R hie:hie data inbox sources transforms \
-    && chmod -R g+w data inbox sources transforms
+# The engine writes only to these (and /tmp); /hie itself is not writable, so a
+# source's spool goes under spool/ (the MLLP example's spool/adt does). They are
+# group-writable so that `--user <host uid>:10001` can write to the ones that
+# are not mounted.
+RUN mkdir -p data inbox sources transforms spool \
+    && chown -R hie:hie data inbox sources transforms spool \
+    && chmod -R g+w data inbox sources transforms spool
 ENV HIE_CONFIG=/hie/hie.yaml \
     HIE_RUNTIME_DIR=/hie/hie_runtime \
     HIE_LOG=info

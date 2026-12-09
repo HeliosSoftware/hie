@@ -50,6 +50,7 @@ jobs:
       # The Docker server is shared, so the tag is per run.
       IMAGE: hie:ci-${{ github.run_id }}
       VOLUME: hie-ci-${{ github.run_id }}
+      CONTAINER: hie-ci-mllp-${{ github.run_id }}
     steps:
       - name: Verify DOCKER_HOST is set
         if: env.DOCKER_HOST == ''
@@ -60,6 +61,29 @@ jobs:
       - name: Build
         run: docker build -t "$IMAGE" .
       - name: Smoke test
+        env:
+          # Sends one ADT message over MLLP and expects an AA acknowledgement.
+          MLLP_CLIENT: |
+            import socket, time
+            msg = "MSH|^~\\&|CI|CI|HIE|HFS|20260101000000||ADT^A01|CI0001|P|2.5.1\rPID|1||1^^^CI^MR||Doe^Jane\r"
+            for _ in range(60):
+                try:
+                    s = socket.create_connection(("127.0.0.1", 2575), timeout=10)
+                    break
+                except OSError:
+                    time.sleep(0.5)
+            else:
+                raise SystemExit("the MLLP listener did not come up")
+            s.sendall(b"\x0b" + msg.encode() + b"\x1c\r")
+            ack = b""
+            while not ack.endswith(b"\x1c\r"):
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                ack += chunk
+            print(ack.decode(errors="replace").replace("\r", "\n"))
+            if b"MSA|AA" not in ack:
+                raise SystemExit("no AA acknowledgement")
         run: |
           docker run --rm "$IMAGE" check
           docker run --rm --entrypoint python3 "$IMAGE" --version
@@ -67,9 +91,22 @@ jobs:
           docker run --rm -v "$VOLUME:/hie/data" "$IMAGE" check
           # A new volume and the unmounted directories are writable.
           docker run --rm -v "$VOLUME:/hie/data" --entrypoint touch "$IMAGE" \
-            /hie/data/probe /hie/inbox/probe /hie/sources/probe /hie/transforms/probe
+            /hie/data/probe /hie/inbox/probe /hie/sources/probe /hie/transforms/probe /hie/spool/probe
+          # So are they for another UID in group 10001 (`--user <host uid>:10001`).
+          docker run --rm --user 12345:10001 --entrypoint sh "$IMAGE" -c \
+            'mkdir -p /hie/spool/adt /hie/inbox/x && touch /hie/data/p /hie/sources/p /hie/transforms/p /hie/spool/adt/p'
+          # The MLLP example spools and acknowledges a message.
+          trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$CONTAINER" --entrypoint sh "$IMAGE" -c \
+            'cp sources/adt-mllp.yaml.example sources/adt-mllp.yaml && exec hie'
+          if ! docker exec "$CONTAINER" python3 -I -c "$MLLP_CLIENT" \
+            || ! docker exec "$CONTAINER" find /hie/spool/adt -type f | grep -q .; then
+            docker logs "$CONTAINER"
+            exit 1
+          fi
       - name: Remove image and volume
         if: always()
         run: |
+          docker rm -f "$CONTAINER" || true
           docker volume rm -f "$VOLUME" || true
           docker rmi -f "$IMAGE" || true

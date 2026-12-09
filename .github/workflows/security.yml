@@ -51,6 +51,48 @@ jobs:
           cat trivy.txt
           { echo '### Trivy: Cargo.lock'; echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+  # RustSec advisories, some of which Trivy does not report.
+  cargo-audit:
+    name: Rust dependencies (cargo audit, report only)
+    runs-on: ubuntu-latest
+    env:
+      # Dependabot does not bump this pin: update the version and the hash by hand.
+      CARGO_AUDIT_VERSION: 0.22.2
+      CARGO_AUDIT_SHA256: 7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install cargo-audit
+        run: |
+          cd "$RUNNER_TEMP"
+          name="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
+          curl -fsSL -o cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  cargo-audit.tgz" | sha256sum -c -
+          tar -xzf cargo-audit.tgz
+          echo "CARGO_AUDIT=$RUNNER_TEMP/$name/cargo-audit" >> "$GITHUB_ENV"
+      - name: Report
+        run: |
+          # The exit code is the same for "advisories found" and "the audit failed",
+          # so the report itself must show that the audit ran.
+          "$CARGO_AUDIT" audit --json > audit.json || true
+          if ! jq -e '(.vulnerabilities.count|type=="number") and (.lockfile["dependency-count"]>0)' audit.json > /dev/null; then
+            echo "::error::cargo audit did not produce a report"
+            cat audit.json
+            exit 1
+          fi
+          {
+            echo '### cargo audit: Cargo.lock'
+            echo
+            echo "$(jq '.vulnerabilities.count' audit.json) vulnerabilities in $(jq '.lockfile["dependency-count"]' audit.json) crates."
+            echo
+            echo '| Advisory | Crate | Version | Fixed in | Title |'
+            echo '|---|---|---|---|---|'
+            jq -r '.vulnerabilities.list[]
+              | [.advisory.id, .package.name, .package.version, (.versions.patched | join(", ")), .advisory.title]
+              | map(gsub("\\|"; "\\|"))
+              | "| " + join(" | ") + " |"' audit.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
   trivy-image:
     name: Container image (Trivy, report only)
     runs-on: ubuntu-latest
