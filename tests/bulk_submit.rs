@@ -199,6 +199,14 @@ fn events(db: &hie::db::Db) -> Vec<Value> {
     .collect()
 }
 
+/// A line over the longest the engine holds (64 MiB).
+fn long_binary() -> String {
+    format!(
+        "{{\"resourceType\":\"Binary\",\"data\":\"{}\",\"id\":\"long\"}}\n",
+        "x".repeat(65 << 20)
+    )
+}
+
 #[tokio::test]
 async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     let Some(python) = python() else {
@@ -253,11 +261,15 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(
         inbox.join("export.ndjson"),
-        concat!(
-            "{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n",
-            "{\"resourceType\":\"Observation\",\"id\":\"o1\",\"subject\":{\"reference\":\"Patient/p1\"}}\n",
-            "{\"resourceType\":\"Observation\"}\n",
-            "not json\n",
+        format!(
+            "{}{}",
+            concat!(
+                "{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n",
+                "{\"resourceType\":\"Observation\",\"id\":\"o1\",\"subject\":{\"reference\":\"Patient/p1\"}}\n",
+                "{\"resourceType\":\"Observation\"}\n",
+                "not json\n",
+            ),
+            long_binary(),
         ),
     )
     .unwrap();
@@ -268,7 +280,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     let counts = db.feed_counts("exports").unwrap();
     assert_eq!(
         (counts["submitted"].as_i64(), counts["rejected"].as_i64()),
-        (Some(2), Some(2))
+        (Some(3), Some(2))
     );
     assert!(
         inbox.join("export.ndjson").exists(),
@@ -277,7 +289,10 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     {
         let subs = consumer.submissions.lock().unwrap();
         let sub = subs.values().next().expect("HFS received the submission");
-        assert_eq!(sub.references, ["Patient/p1", "Observation/o1"]);
+        assert_eq!(
+            sub.references,
+            ["Patient/p1", "Observation/o1", "Binary/long"]
+        );
         assert_eq!(sub.errors.len(), 2);
     }
     let open = db
@@ -293,7 +308,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
 
     // Pass 2: HFS is still working.
     runner.tick().await.unwrap();
-    assert_eq!(db.feed_counts("exports").unwrap()["submitted"], 2);
+    assert_eq!(db.feed_counts("exports").unwrap()["submitted"], 3);
 
     // Pass 3, after the engine's 2 s wait between polls: the receipts are in; the
     // records get their dispositions and the object is archived.
@@ -306,7 +321,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
             counts["rejected"].as_i64(),
             counts["submitted"].as_i64()
         ),
-        (Some(2), Some(2), Some(0))
+        (Some(3), Some(2), Some(0))
     );
     let sent = db
         .query_json(
@@ -329,6 +344,12 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
             .contains("neither id nor identifier")
     );
     assert_eq!(rejected[1]["line"], 4);
+    // The long line was settled by its receipt, without being kept.
+    assert_eq!(sent[2]["response"][0]["reference"], "Binary/long");
+    let held = db
+        .query_json("SELECT length(raw) AS n FROM records WHERE line = 5", [])
+        .unwrap();
+    assert!(held[0]["n"].as_i64().unwrap() < 1000, "{held:?}");
     // No transform ran on these rows: none names a transform code, the rows
     // delivered and the rows the preflight refused alike.
     assert_eq!(
@@ -339,7 +360,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
         .unwrap()[0]["n"],
         0
     );
-    assert_eq!(sent.len() + rejected.len(), 4);
+    assert_eq!(sent.len() + rejected.len(), 5);
     assert!(!inbox.join("export.ndjson").exists());
     assert!(inbox.join("processed").read_dir().unwrap().any(|e| {
         e.unwrap()
@@ -356,7 +377,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
         "done"
     );
 
-    // The submission in the event log: opened over the two records handed over,
+    // The submission in the event log: opened over the three records handed over,
     // one delivery per receipt, settled once with its counts. It is named by its
     // run's key, never by its token.
     let log = events(&db);
@@ -377,17 +398,18 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
             "submission.opened",
             "record.delivered",
             "record.delivered",
+            "record.delivered",
             "submission.settled"
         ]
     );
-    assert_eq!(submission[0]["detail"]["records"], 2);
+    assert_eq!(submission[0]["detail"]["records"], 3);
     assert_eq!(
         (
-            &submission[3]["detail"]["sent"],
-            &submission[3]["detail"]["rejected"],
-            &submission[3]["detail"]["failures"]
+            &submission[4]["detail"]["sent"],
+            &submission[4]["detail"]["rejected"],
+            &submission[4]["detail"]["failures"]
         ),
-        (&json!(2), &json!(0), &json!(0))
+        (&json!(3), &json!(0), &json!(0))
     );
     let token = db.query_json("SELECT token FROM submissions", []).unwrap()[0]["token"]
         .as_str()
@@ -730,6 +752,10 @@ async fn a_zipped_export_is_staged_and_submitted() {
         zip.write_all(b"{\"resourceType\":\"Observation\",\"id\":\"o1\"}\n{\"resourceType\":\"Observation\"}\n").unwrap();
         zip.start_file("out/manifest.json", options).unwrap();
         zip.write_all(b"{\"output\": []}\n").unwrap();
+        // Stored, so the zip is within what it may unpack to.
+        let stored = options.compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("out/Binary.ndjson", stored).unwrap();
+        zip.write_all(long_binary().as_bytes()).unwrap();
         zip.finish().unwrap();
         buf.into_inner()
     };
@@ -746,7 +772,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
             counts["submitted"].as_i64(),
             counts["rejected"].as_i64()
         ),
-        (Some(3), Some(3), Some(1)),
+        (Some(4), Some(4), Some(1)),
         "{counts}"
     );
     assert!(
@@ -762,7 +788,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
         .iter()
         .map(|r| r["source_key"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(staged.len(), 2, "{staged:?}");
+    assert_eq!(staged.len(), 3, "{staged:?}");
     assert!(
         staged
             .iter()
@@ -775,7 +801,10 @@ async fn a_zipped_export_is_staged_and_submitted() {
         let sub = subs.values().next().expect("HFS received the submission");
         let mut refs = sub.references.clone();
         refs.sort();
-        assert_eq!(refs, ["Observation/o1", "Patient/p1", "Patient/p2"]);
+        assert_eq!(
+            refs,
+            ["Binary/long", "Observation/o1", "Patient/p1", "Patient/p2"]
+        );
     }
 
     // Passes 2 and 3: receipts in, records settled, staged entries removed.
@@ -785,7 +814,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
     let counts = db.feed_counts("exports").unwrap();
     assert_eq!(
         (counts["sent"].as_i64(), counts["submitted"].as_i64()),
-        (Some(3), Some(0)),
+        (Some(4), Some(0)),
         "{counts}"
     );
     assert!(

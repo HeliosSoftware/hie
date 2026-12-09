@@ -1555,7 +1555,8 @@ impl FeedRunner {
         let feed = &self.feed.id;
         let name = file.name;
         let same = self.same_reader(name);
-        let mut chunks = reader::NdjsonChunks::new(body);
+        let mut chunks = reader::NdjsonChunks::new(body)
+            .handed_over(self.bulk.is_some() && !self.bulk_transformed);
         let mut records = 0usize;
         let fence = self.fence();
         let (admission, unreadable) = self.db.admit_chunked(
@@ -1929,7 +1930,9 @@ impl FeedRunner {
             let mut good = Vec::with_capacity(items.len());
             for (id, revision, raw_json) in items {
                 let raw: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
-                match transform::check_resource(&raw) {
+                let checked = transform::check_resource(&raw)
+                    .or_else(|e| reader::not_kept_key(&raw).ok_or(e));
+                match checked {
                     Ok(key @ DeliveryKey::Id { .. }) => {
                         good.push((id, revision, fhir::request_url(&key)));
                     }
