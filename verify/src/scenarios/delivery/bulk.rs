@@ -548,6 +548,43 @@ pub(super) fn register(r: &mut Registry) {
     );
 
     r.add(
+        scn!("delivery.bulk.receipts_streamed")
+            .caps(&["delivery.bulk.settlement"])
+            .about("receipt files are read as they arrive, in fragments: a byte-order mark, CRLF, blank and unreadable lines, a key repeated in a line (the last counts) and no final newline; a resource whose only receipt lines are unreadable has no receipt")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                hfs.bulk(|c| {
+                    c.receipts_fragmented = true;
+                    c.receipts_unreadable = vec!["Patient/r3".to_string()];
+                });
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(ndjson_source("rf", bulk_delivery(None)))
+                    .start()
+                    .await?;
+                let ids = ["r1", "r2", "r3", "r4"];
+                cx.drop_file(&hie, "rf", "inbox/rf/d.ndjson", &ndjson(&ids.map(patient))).await?;
+                let load = wait_load(&cx, &hie, "rf", "d.ndjson", SETTLE).await?;
+                let recs = records_by_id(&hie, &load).await?;
+                let status = |id: &str| recs.get(id).map(|r| r["status"].clone()).unwrap_or(Value::Null);
+                cx.check_eq(
+                    "delivery.bulk.receipts_streamed.read",
+                    (status("r1"), status("r2"), status("r4")),
+                    (json!("sent"), json!("sent"), json!("sent")),
+                )?;
+                let r3 = recs.get("r3").cloned().unwrap_or(Value::Null);
+                cx.check(
+                    "delivery.bulk.receipts_streamed.unreadable_is_missing",
+                    r3["status"] == "rejected"
+                        && r3["error"].as_str().is_some_and(|e| e.starts_with("no receipt from HFS for this resource.")),
+                    format!("r3: {r3}"),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("delivery.bulk.refused")
             .caps(&["delivery.bulk.refusal"])
             .about("a kick-off refused with a 4xx other than 409 rejects every record of the submission, with submission.refused")

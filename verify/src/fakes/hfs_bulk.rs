@@ -68,6 +68,13 @@ pub struct BulkCfg {
     pub oversize_line: bool,
     /// Members merged into every status page (to shape a bad one).
     pub status_extra: Option<Value>,
+    /// Output receipt files come untidy and in fragments of a few bytes: a
+    /// byte-order mark, CRLF, blank and unreadable lines, each reference
+    /// after a decoy under the same key, and no newline at the end.
+    pub receipts_fragmented: bool,
+    /// References whose only receipt lines are unreadable (with
+    /// `receipts_fragmented`).
+    pub receipts_unreadable: Vec<String>,
 }
 
 impl Default for BulkCfg {
@@ -88,6 +95,8 @@ impl Default for BulkCfg {
             oversize_status: false,
             oversize_line: false,
             status_extra: None,
+            receipts_fragmented: false,
+            receipts_unreadable: Vec::new(),
         }
     }
 }
@@ -570,6 +579,9 @@ fn receipt_file(hfs: &FakeHfs, rest: &str, cfg: &BulkCfg) -> Reply {
     let Some(sub) = hfs.submission(id) else {
         return Reply::outcome(404, "not-found", "no such submission");
     };
+    if kind == "output" && cfg.receipts_fragmented {
+        return untidy_receipts(&sub, what, cfg);
+    }
     let mut text = String::new();
     match kind {
         "output" => {
@@ -596,6 +608,37 @@ fn receipt_file(hfs: &FakeHfs, rest: &str, cfg: &BulkCfg) -> Reply {
         _ => return Reply::outcome(404, "not-found", "no such receipt"),
     }
     Reply::bytes(200, "application/fhir+ndjson", text)
+}
+
+/// An output receipt file as `receipts_fragmented` shapes it, sent seven bytes
+/// at a time.
+fn untidy_receipts(sub: &Submission, what: &str, cfg: &BulkCfg) -> Reply {
+    let mut lines = vec!["   ".to_string(), "not json".to_string()];
+    for (t, r) in &sub.references {
+        if t != what {
+            continue;
+        }
+        if cfg.receipts_unreadable.contains(r) {
+            lines.push(format!("{{\"reference\":\"{r}\",\"x\":1e400}}"));
+            lines.push(json!([r]).to_string());
+            lines.push("{\"reference\":123}".to_string());
+            continue;
+        }
+        lines.push(format!(
+            "{{\"reference\":\"{t}/decoy\",\"note\":\"é😀\",\"extra\":{{\"n\":[1,2]}},\"reference\":\"{r}\"}}\r"
+        ));
+    }
+    let mut body = vec![0xEF, 0xBB, 0xBF];
+    body.extend_from_slice(lines.join("\n").as_bytes());
+    let chunks = body
+        .chunks(7)
+        .map(|c| (Duration::from_millis(1), Bytes::copy_from_slice(c)))
+        .collect();
+    Reply::Slow {
+        status: 200,
+        headers: vec![("content-type".into(), "application/fhir+ndjson".into())],
+        chunks,
+    }
 }
 
 // ---- the provider of a Bulk Data export -------------------------------------

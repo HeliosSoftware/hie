@@ -2513,6 +2513,90 @@ fn sqs_notifications(r: &mut Registry) {
     );
 
     r.add(
+        scn!("sources.s3.spool_failure")
+            .caps(&["sources.s3.spool"])
+            .about("an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails, the object is neither taken nor skipped and its announcement stays; once it can, the object is taken and nothing is left in bulk_dir")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let q = cx.fake_sqs(ring).await?;
+                // The failed pass leaves the announcement; it comes back soon.
+                q.set_visibility(Duration::from_secs(1));
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                let mut def = on_demand(s3_source(
+                    "sp",
+                    &s3,
+                    json!({"credential": "bucket-key", "queue": q.engine_url(),
+                           "relist_seconds": 3600, "pattern": "*.ndjson"}),
+                ));
+                def["format"] = json!("ndjson");
+                def["transform"] = json!("transforms/fhir_passthrough.py");
+                def["delivery"] = json!({"method": "bulk_submit", "bulk_from": "source_objects",
+                                         "initial_backoff_ms": 100, "max_backoff_ms": 400});
+                create_source(&hie, def).await?;
+                quiet(&cx, &hie, "sp").await?;
+                // A file where bulk_dir should be: no spool can be created,
+                // whoever the engine runs as.
+                let bulk = hie.path("data/bulk");
+                if bulk.is_dir() {
+                    std::fs::remove_dir_all(&bulk)?;
+                }
+                std::fs::write(&bulk, b"not a directory")?;
+                let body = b"{\"resourceType\":\"Patient\",\"id\":\"sp1\"}\n".to_vec();
+                s3.put_object("in/a.ndjson", body.clone());
+                let msg = q.send(&sqs::s3_event("drops", "in/a.ndjson", body.len()).to_string());
+                let c = check(&cx, &hie, "sp").await?;
+                let loads = loads_of(&hie, "sp").await?;
+                cx.check(
+                    "sources.s3.spool_failure_holds",
+                    c["status"] == "failed"
+                        && loads.is_empty()
+                        && q.remaining() == vec![msg.clone()]
+                        && s3.object("in/a.ndjson").is_some(),
+                    format!("check {c}, {} load(s), queue {:?}", loads.len(), q.remaining()),
+                )?;
+                cx.check(
+                    "sources.s3.spool_failure_logged",
+                    hie.log().contains("spool"),
+                    "the engine log does not say the spool failed",
+                )?;
+                std::fs::remove_file(&bulk)?;
+                let loads = settle(&cx, &hie, "sp", 1).await?;
+                let id = loads[0]["id"].as_i64().unwrap_or_default();
+                let h = hie.clone();
+                cx.wait_until("the object delivered", WAIT, move || {
+                    let h = h.clone();
+                    async move {
+                        let l = h.get_json(&format!("/api/loads/{id}")).await?;
+                        Ok((l["sent"] == 1).then_some(()))
+                    }
+                })
+                .await?;
+                let q2 = q.clone();
+                cx.wait_until("the announcement deleted", WAIT, move || {
+                    let q2 = q2.clone();
+                    async move { Ok(q2.remaining().is_empty().then_some(())) }
+                })
+                .await?;
+                let left: Vec<String> = walkdir::WalkDir::new(&bulk)
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_type().is_file())
+                    .map(|e| e.path().display().to_string())
+                    .collect();
+                cx.check(
+                    "sources.s3.spool_recovered",
+                    left.is_empty(),
+                    format!("left under bulk_dir: {left:?}"),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("sources.sqs.failed_message_redelivered")
             .caps(&["sources.sqs.redelivery"])
             .about("the announcement of an object a failed pass could not fetch comes back once its visibility timeout ends, the object is taken from it without a listing, and only then is the message deleted")

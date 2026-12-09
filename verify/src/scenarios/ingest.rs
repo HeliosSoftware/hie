@@ -1390,21 +1390,7 @@ fn upgrade(r: &mut Registry) {
                     bail!("the {label} binary did not stop cleanly: {stop:?}");
                 }
                 // The candidate on the same directory and store.
-                let cand_rt = cx.env().target.bundle().map(|b| b.join("hie_runtime"));
-                hie.update_launch(|l| {
-                    if let crate::instance::Mode::Local { bin } = &mut l.mode
-                        && let Some(c) = cx.env().target.bin()
-                    {
-                        *bin = c.to_path_buf();
-                    }
-                    if let Some(rt) = &cand_rt {
-                        l.env.insert("HIE_RUNTIME_DIR".into(), rt.display().to_string());
-                    }
-                    l.yaml.insert(
-                        "destination".into(),
-                        serde_yaml::from_str("probe_seconds: 0").unwrap(),
-                    );
-                });
+                to_candidate(&cx, &hie);
                 hie.start().await?;
                 let kept = load_detail(&hie, old_id).await?;
                 cx.check_subset(
@@ -1464,6 +1450,164 @@ fn upgrade(r: &mut Registry) {
                 Ok(())
             }),
     );
+    r.add(
+        scn!("ingest.upgrade.bulk_open")
+            .caps(&["ingest.reopen", "ingest.upgrade"])
+            .about("passthrough NDJSON on $bulk-submit across an upgrade (cargo verify upgrade --from <ref>: ingest.upgrade) or a restart (ingest.reopen): the submission the first binary left open settles, records it could not submit yet are submitted, and the API shows every record's resource, old or new")
+            .budget(90)
+            .allow(Allow::EventLifecycle)
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                hfs.bulk(|c| c.hold = true);
+                let from = upgrade_from();
+                let old = from.as_ref().map(|(bin, bundle, label)| {
+                    cx.note(format!("writing the store with {label} ({})", bin.display()));
+                    (bin.clone(), bundle.clone())
+                });
+                let prefix = if old.is_some() { "ingest.upgrade" } else { "ingest.reopen" };
+                let a = |n: &str| format!("{prefix}.{n}");
+                let src = |id: &str| {
+                    json!({
+                        "id": id, "name": format!("Bulk {id}"),
+                        "source": {"type": "folder", "path": format!("inbox/{id}"), "pattern": "*.ndjson",
+                                   "poll_seconds": 1, "min_file_age_ms": 0},
+                        "format": "ndjson",
+                        "transform": "transforms/fhir_passthrough.py",
+                        "delivery": {"method": "bulk_submit", "initial_backoff_ms": 100,
+                                     "max_backoff_ms": 400, "alert_after_attempts": 3}
+                    })
+                };
+                let mut b = cx.hie("hie").hfs(&hfs).source(src("op")).source(src("pe"));
+                if let Some((bin, bundle)) = &old {
+                    b = b.binary(bin.clone()).unset("destination");
+                    if bundle.join("hie_runtime").is_dir() {
+                        b = b.env("HIE_RUNTIME_DIR", &bundle.join("hie_runtime").display().to_string());
+                    }
+                }
+                let hie = b.start().await?;
+                let pat = |id: &str| json!({"resourceType": "Patient", "id": id});
+                // One submission open (HFS holds it), then one file whose
+                // kick-off HFS refuses: its records wait to be submitted.
+                cx.drop_file(&hie, "op", "inbox/op/a.ndjson", &super::delivery::ndjson(&[pat("u1"), pat("u2")])).await?;
+                let h = hfs.clone();
+                wait_until_true(&cx, "a status poll", move || !h.status_polls().is_empty()).await?;
+                hfs.faults.push(
+                    |r| r.server == "hfs" && r.method == "POST" && r.path.ends_with("/$bulk-submit"),
+                    None,
+                    Fault::Status(503),
+                );
+                let kicked = hfs.kickoffs().len();
+                cx.drop_file(&hie, "pe", "inbox/pe/b.ndjson", &super::delivery::ndjson(&[pat("u3")])).await?;
+                let h = hfs.clone();
+                wait_until_true(&cx, "a refused kick-off", move || h.kickoffs().len() > kicked).await?;
+                let stop = hie.stop().await?;
+                if !stop.clean {
+                    bail!("the first binary did not stop cleanly: {stop:?}");
+                }
+                hfs.faults.clear();
+                hfs.release();
+                to_candidate(&cx, &hie);
+                hie.start().await?;
+                let la = wait_settled_load(&cx, &hie, "op", "a.ndjson", 2).await?;
+                let lb = wait_settled_load(&cx, &hie, "pe", "b.ndjson", 1).await?;
+                cx.check_eq(
+                    &a("bulk_open_settled"),
+                    (la["status"].clone(), la["sent"].as_i64()),
+                    (json!("done"), Some(2)),
+                )?;
+                cx.check_eq(
+                    &a("bulk_pending_submitted"),
+                    (lb["status"].clone(), lb["sent"].as_i64()),
+                    (json!("done"), Some(1)),
+                )?;
+                cx.drop_file(&hie, "op", "inbox/op/c.ndjson", &super::delivery::ndjson(&[pat("u4")])).await?;
+                let lc = wait_settled_load(&cx, &hie, "op", "c.ndjson", 1).await?;
+                cx.check_eq(&a("bulk_new_after"), lc["sent"].as_i64(), Some(1))?;
+                let mut shown = Vec::new();
+                for l in [&la, &lb, &lc] {
+                    let id = l["id"].as_i64().unwrap_or_default();
+                    let v = hie.get_json(&format!("/api/records?file_id={id}&limit=100")).await?;
+                    for r in v["records"].as_array().cloned().unwrap_or_default() {
+                        let rec = hie.get_json(&format!("/api/records/{}", r["id"])).await?;
+                        let resources = match &rec["resources"] {
+                            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                            v => v.clone(),
+                        };
+                        shown.push(resources[0]["id"].as_str().unwrap_or("-").to_string());
+                    }
+                }
+                shown.sort();
+                cx.check_eq(&a("bulk_resources_shown"), shown, ["u1", "u2", "u3", "u4"].map(String::from).to_vec())?;
+                cx.check_eq(
+                    &a("bulk_one_submission_each"),
+                    hfs.submissions().values().filter(|s| s.completed).count(),
+                    3,
+                )?;
+                Ok(())
+            }),
+    );
+}
+
+/// Points a stopped instance at the candidate binary and its runtime, with
+/// the destination probe off.
+fn to_candidate(cx: &Ctx, hie: &Hie) {
+    let cand_rt = cx.env().target.bundle().map(|b| b.join("hie_runtime"));
+    hie.update_launch(|l| {
+        if let crate::instance::Mode::Local { bin } = &mut l.mode
+            && let Some(c) = cx.env().target.bin()
+        {
+            *bin = c.to_path_buf();
+        }
+        if let Some(rt) = &cand_rt {
+            l.env
+                .insert("HIE_RUNTIME_DIR".into(), rt.display().to_string());
+        }
+        l.yaml.insert(
+            "destination".into(),
+            serde_yaml::from_str("probe_seconds: 0").unwrap(),
+        );
+    });
+}
+
+async fn wait_until_true(
+    cx: &Ctx,
+    what: &str,
+    f: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<()> {
+    super::delivery::wait_for(cx, what, T, f).await
+}
+
+/// Waits until the load of `source` named `name` is done with `sent` records sent.
+async fn wait_settled_load(
+    cx: &Ctx,
+    hie: &Hie,
+    source: &str,
+    name: &str,
+    sent: i64,
+) -> Result<Value> {
+    let (h, s, n) = (hie.clone(), source.to_string(), name.to_string());
+    cx.wait_until(
+        &format!("load {name} of {source} delivered"),
+        T,
+        move || {
+            let (h, s, n) = (h.clone(), s.clone(), n.clone());
+            async move {
+                let v = h
+                    .get_json(&format!("/api/sources/{s}/loads?limit=100"))
+                    .await?;
+                Ok(v["loads"].as_array().and_then(|a| {
+                    a.iter()
+                        .find(|l| {
+                            l["name"].as_str().is_some_and(|x| x.ends_with(&n))
+                                && l["status"] == "done"
+                                && l["sent"].as_i64() == Some(sent)
+                        })
+                        .cloned()
+                }))
+            }
+        },
+    )
+    .await
 }
 
 // ---- shared helpers ---------------------------------------------------------

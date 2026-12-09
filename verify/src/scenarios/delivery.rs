@@ -10,6 +10,7 @@ mod manifest;
 mod objects;
 mod rest;
 mod stamp;
+mod stream;
 
 use std::time::Duration;
 
@@ -76,6 +77,7 @@ pub fn register(r: &mut Registry) {
     manifest::register(r);
     stamp::register(r);
     destination::register(r);
+    stream::register(r);
     // scaffold: new scenarios go above this line
 }
 

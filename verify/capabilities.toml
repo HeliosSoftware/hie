@@ -199,6 +199,12 @@ summary = "SQS notifications after a failed pass: the announcement of an object 
 profiles = ["sqlite", "postgres"]
 assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_taken", "sources.sqs.redelivered_deleted_after_store", "sources.sqs.failed_pass_message_kept"]
 
+
+[[capability]]
+id = "sources.s3.spool"
+summary = "an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails without taking or skipping the object or deleting its announcement; afterwards it is taken and bulk_dir is left empty"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.spool_failure_holds", "sources.s3.spool_failure_logged", "sources.s3.spool_recovered"]
 [[capability]]
 id = "sources.fhir_server.pull"
 summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, resources sharing one lastUpdated across a max_pages cut all arrive, definition rules"
@@ -376,7 +382,19 @@ covers = ["bulk_from:auto"]
 id = "delivery.bulk.settlement"
 summary = "$bulk-submit settlement: paged status, a busy page restarts the poll, missing receipts reject with HFS's first error, receipt faults retried"
 profiles = ["sqlite", "postgres"]
-assertions = ["delivery.bulk.settlement.no_receipt", "delivery.bulk.settlement.others_sent", "delivery.bulk.settlement.paged", "delivery.bulk.settlement.tallies", "delivery.bulk.receipts.sent", "delivery.bulk.receipts.retried"]
+assertions = ["delivery.bulk.settlement.no_receipt", "delivery.bulk.settlement.others_sent", "delivery.bulk.settlement.paged", "delivery.bulk.settlement.tallies", "delivery.bulk.receipts.sent", "delivery.bulk.receipts.retried", "delivery.bulk.receipts_streamed.read", "delivery.bulk.receipts_streamed.unreadable_is_missing"]
+
+[[capability]]
+id = "delivery.bulk.stream_preflight"
+summary = "passthrough NDJSON on $bulk-submit is preflighted as it is read: line by line the status, error and raw a whole read gives, a valid line shown by the API as its resource; UTF-8 checked across reads from a folder or a bucket, a file that is not UTF-8 refused as a REST source refuses it, UTF-16 read as a REST source reads it"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.stream.dispositions", "delivery.bulk.stream.same_as_whole", "delivery.bulk.stream.resources_shown", "delivery.bulk.stream.utf8_across_reads", "delivery.bulk.stream.not_utf8_refused_alike", "delivery.bulk.stream.utf16_read"]
+
+[[capability]]
+id = "delivery.bulk.stream_memory"
+summary = "a large passthrough NDJSON file on $bulk-submit is taken without the engine's peak memory growing with its parsed size"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.stream_memory.bounded", "delivery.bulk.stream_memory.sent"]
 
 [[capability]]
 id = "delivery.bulk.refusal"
@@ -1514,15 +1532,15 @@ covers = ["env:HIE_TEST_DATABASE_URL"]
 
 [[capability]]
 id = "ingest.reopen"
-summary = "A store written by one run of the candidate is read by the next: loads, rows, dedupe and Retry"
+summary = "A store written by one run of the candidate is read by the next: loads, rows, dedupe and Retry; a $bulk-submit left open settles and records left unsubmitted are submitted"
 profiles = ["sqlite", "postgres"]
-assertions = ["ingest.reopen.load_kept", "ingest.reopen.rows_kept", "ingest.reopen.dedupe_across", "ingest.reopen.new_load", "ingest.reopen.retry_answer", "ingest.reopen.retry_effect", "ingest.reopen.delivered"]
+assertions = ["ingest.reopen.load_kept", "ingest.reopen.rows_kept", "ingest.reopen.dedupe_across", "ingest.reopen.new_load", "ingest.reopen.retry_answer", "ingest.reopen.retry_effect", "ingest.reopen.delivered", "ingest.reopen.bulk_open_settled", "ingest.reopen.bulk_pending_submitted", "ingest.reopen.bulk_new_after", "ingest.reopen.bulk_resources_shown", "ingest.reopen.bulk_one_submission_each"]
 
 [[capability]]
 id = "ingest.upgrade"
-summary = "A store written by an older binary (cargo verify upgrade --from <ref>) is read by the candidate: loads, rows, dedupe and Retry"
+summary = "A store written by an older binary (cargo verify upgrade --from <ref>) is read by the candidate: loads, rows, dedupe and Retry; a $bulk-submit the older binary left open settles, records it left unsubmitted are submitted, and the API shows their resources"
 profiles = ["sqlite", "postgres"]
-assertions = ["ingest.upgrade.load_kept", "ingest.upgrade.rows_kept", "ingest.upgrade.dedupe_across", "ingest.upgrade.new_load", "ingest.upgrade.retry_answer", "ingest.upgrade.retry_effect", "ingest.upgrade.delivered"]
+assertions = ["ingest.upgrade.load_kept", "ingest.upgrade.rows_kept", "ingest.upgrade.dedupe_across", "ingest.upgrade.new_load", "ingest.upgrade.retry_answer", "ingest.upgrade.retry_effect", "ingest.upgrade.delivered", "ingest.upgrade.bulk_open_settled", "ingest.upgrade.bulk_pending_submitted", "ingest.upgrade.bulk_new_after", "ingest.upgrade.bulk_resources_shown", "ingest.upgrade.bulk_one_submission_each"]
 judged_by = "upgrade"
 
 [[capability]]
