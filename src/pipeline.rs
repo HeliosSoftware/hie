@@ -87,7 +87,7 @@ fn zip_entries(reader: impl Read + Seek, limit: u64) -> Result<Vec<(String, Vec<
         if entry.is_dir() {
             continue;
         }
-        let path = entry.name().to_string();
+        let path = entry.name()?.to_string();
         let base = path.rsplit('/').next().unwrap_or(&path).to_string();
         if base.starts_with('.') || path.starts_with("__MACOSX") {
             continue;

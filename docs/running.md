@@ -35,7 +35,7 @@ EOF
 
 docker network create hie-net
 docker run -d --name hfs --network hie-net -p 8080:8080 ghcr.io/heliossoftware/hfs:latest
-docker run -d --name hie --network hie-net -p 8090:8090 \
+docker run -d --name hie --network hie-net -p 8090:8090 --user "$(id -u):10001" \
   -v $PWD/hie.docker.yaml:/hie/hie.yaml:ro \
   -v $PWD/inbox:/hie/inbox \
   -v $PWD/data:/hie/data \
@@ -55,8 +55,11 @@ If HFS runs on the host instead, drop `--network`, use `fhir_base_url: http://ho
 | `/hie/inbox` | the folders the example folder sources watch; processed files move to `processed/` |
 | `/hie/data` | the SQLite store: records, delivery state, alerts, stored credentials, and the secret key that seals them (`hie-secrets.key`) unless one is given (see [Credentials and the secret key](#credentials-and-the-secret-key)). Without it, history is lost with the container |
 | `/hie/sources`, `/hie/transforms` | optional: your own sources and transforms, and anything created through the API, kept across upgrades |
+| `/hie/spool` | the MLLP spools (`spool/adt` in the example): messages acknowledged but not picked up yet. Without it, they are lost with the container |
 
-Other commands: `docker run --rm ghcr.io/heliossoftware/hie:latest --version`, and `... check` with the same mounts to validate the config and sources. The container runs as root, so files it writes to the mounts are owned by root. Pass the `HIE_AUTH_*` variables (see [Authentication](api.md#authentication)) with `-e`. S3 credentials are not passed to the container: they are stored through `/api/secrets` and named by each source. To keep the secret key off the data volume, mount a file holding it read-only and name it: `-v $PWD/hie_secret_key:/run/secrets/hie_secret_key:ro -e HIE_SECRET_KEY_FILE=/run/secrets/hie_secret_key`. With Docker Compose, a `secrets:` entry does the same:
+A relative path in a source (`spool:`, a folder source's `path:`) is under `/hie`, and only `data`, `inbox`, `sources`, `transforms` and `spool` are writable there: put a spool under `spool/`. Mount `/hie/spool`, not `/hie/spool/adt`: a named volume on a path the image does not have comes up owned by root.
+
+Other commands: `docker run --rm ghcr.io/heliossoftware/hie:latest --version`, and `... check` with the same mounts to validate the config and sources. Pass the `HIE_AUTH_*` variables (see [Authentication](api.md#authentication)) with `-e`. S3 credentials are not passed to the container: they are stored through `/api/secrets` and named by each source. To keep the secret key off the data volume, mount a file holding it read-only and name it: `-v $PWD/hie_secret_key:/run/secrets/hie_secret_key:ro -e HIE_SECRET_KEY_FILE=/run/secrets/hie_secret_key`. With Docker Compose, a `secrets:` entry does the same:
 
 ```yaml
 services:
@@ -69,6 +72,37 @@ secrets:
   hie_secret_key:
     file: ./hie_secret_key
 ```
+
+#### Container user
+
+The image runs as the unprivileged user `hie` (UID and GID `10001`), so whatever is mounted for writing (`/hie/data`, `/hie/inbox`, `/hie/sources`, `/hie/transforms`, `/hie/spool`) must be writable by the user the container runs as.
+
+- Create host folders before mounting them: Docker creates a missing one owned by root, which the container cannot write.
+- A host folder you created belongs to you, not to `10001`. Either run as yourself with group `10001`, as the examples above do (`--user "$(id -u):10001"`), or hand the folders over and drop `--user`: `sudo chown -R 10001:10001 data inbox`. Keep group `10001` with `--user`: it is what makes the unmounted folders of the image writable.
+- A new, empty named volume on one of those paths needs nothing. Mounted anywhere else (a `database:`, `sources_dir:` or `transforms_dir:` outside `/hie`, such as `/data`), even a new volume belongs to root: give it to the container's user first, with the `chown` below.
+- A folder source also moves what it has read to `processed/`, so a folder that another service writes must be writable by the engine's user too.
+- A mounted secret key file, and `hie.yaml`, must be readable by that user.
+
+**Upgrading from an image that ran as root.** What it wrote is owned by root, and the new image cannot open it. Stop the container and, before starting the new one, give what you mount to the UID the container runs as: the group is not enough, since the SQLite database and `data/hie-secrets.key` must belong to the engine's own user. List only the folders you mount; for a named volume (here `hie-data`), repeat the command for each volume:
+
+```sh
+# host folders, run with --user "$(id -u):10001" (or Compose user:)
+sudo chown -R "$(id -u):10001" data inbox sources transforms spool
+# host folders, run as the image's user (no --user)
+sudo chown -R 10001:10001 data inbox sources transforms spool
+# a named volume, run as the image's user
+docker run --rm --user 0 -v hie-data:/v --entrypoint chown ghcr.io/heliossoftware/hie:latest -R 10001:10001 /v
+# a named volume, run with --user "$(id -u):10001"
+docker run --rm --user 0 -v hie-data:/v --entrypoint chown ghcr.io/heliossoftware/hie:latest -R "$(id -u):10001" /v
+```
+
+With Compose `user:`, use the UID it names in place of `$(id -u)`.
+
+A key file kept outside the data volume (`HIE_SECRET_KEY_FILE`, or a Compose secret, which keeps the owner and mode of the host file) must be readable by that user too: one with mode `0600` that belongs to you gives `permission denied`. The engine then does not start if the store already holds credentials, and otherwise runs with `/api/secrets` answering `503`. Either give it to the container's user with `sudo chown 10001 hie_secret_key`, or run as the file's owner: `--user "$(id -u):10001"` with `docker run`, or `user: "1000:10001"` on the Compose service, with your own UID in place of `1000`.
+
+As a temporary way out, `--user 0` runs the container as root as before.
+
+The image's health check asks `http://127.0.0.1:8090/health` inside the container. With a `hie.yaml` that listens on another port, the container is reported `unhealthy` (it keeps running); override the check with `--health-cmd` or disable it with `--no-healthcheck`.
 
 To build the image yourself: `docker build -t hie .`
 
