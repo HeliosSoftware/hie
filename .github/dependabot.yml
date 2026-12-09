@@ -1,10 +1,15 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: "/"
+    directory: /
     schedule:
       interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "build(deps)"
     groups:
+      # Majors arrive one by one, outside the group.
       cargo-minor-and-patch:
         update-types: [minor, patch]
     ignore:
@@ -13,15 +18,29 @@ updates:
       - dependency-name: jsonwebtoken
         update-types: ["version-update:semver-major"]
 
+  # The Dockerfile's base images, pinned by digest.
   - package-ecosystem: docker
-    directory: "/"
+    directory: /
     schedule:
       interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "build(docker)"
+    groups:
+      base-image:
+        patterns:
+          - "*"
 
   - package-ecosystem: github-actions
-    directory: "/"
+    directory: /
     schedule:
       interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "ci"
     groups:
-      actions-minor-and-patch:
-        update-types: [minor, patch]
+      github-actions:
+        patterns:
+          - "*"

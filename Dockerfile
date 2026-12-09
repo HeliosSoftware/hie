@@ -1,5 +1,6 @@
 # Linux image: the engine plus the Python runtime its transforms run on.
-FROM rust:1.99-slim-bookworm AS build
+# Base images are pinned by digest (the multi-arch index); Dependabot bumps them.
+FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config \
@@ -10,7 +11,7 @@ COPY src/ src/
 COPY hie_runtime/limits.pin hie_runtime/
 RUN cargo build --release --locked --bin hie
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 # The upgrade takes the security fixes the base image does not carry yet.
 RUN apt-get update \
     && apt-get upgrade -y \
