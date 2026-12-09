@@ -599,6 +599,15 @@ pub enum Admission {
     AlreadyTaken(i64),
 }
 
+/// What one admission transaction (`Db::admit_read`) came to.
+enum AdmitRead {
+    /// It stands: the file is recorded, or its content was already taken.
+    Stands(Admission),
+    /// Reading the rows failed part way, for this reason: the transaction was
+    /// rolled back and nothing was written.
+    Failed(String),
+}
+
 /// What became of one record of a batch sent to the FHIR server.
 #[derive(Debug, Clone, Copy)]
 pub enum Delivery<'a> {
@@ -1901,13 +1910,18 @@ impl Db {
         read: std::result::Result<&[ReadRow], &str>,
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<Admission> {
-        match read {
+        let done = match read {
             Ok(rows) => {
                 let mut whole = Some(rows);
                 let mut next = || Ok(whole.take());
-                Ok(self.admit_read(file, Ok(&mut next), same)?.0)
+                self.admit_read(file, Ok(&mut next), same)?
             }
-            Err(reason) => Ok(self.admit_read::<&[ReadRow]>(file, Err(reason), same)?.0),
+            Err(reason) => self.admit_read::<&[ReadRow]>(file, Err(reason), same)?,
+        };
+        match done {
+            AdmitRead::Stands(admission) => Ok(admission),
+            // Rows already in memory, or none, are never read part way.
+            AdmitRead::Failed(reason) => Err(anyhow::anyhow!(reason)),
         }
     }
 
@@ -1925,8 +1939,8 @@ impl Db {
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<(Admission, Option<String>)> {
         match self.admit_read(file, Ok(next), same)? {
-            (admission, None) => Ok((admission, None)),
-            (_, Some(reason)) => {
+            AdmitRead::Stands(admission) => Ok((admission, None)),
+            AdmitRead::Failed(reason) => {
                 let admission = self.admit_file(file, Err(&reason), same)?;
                 // Taken meanwhile: a duplicate, not an unreadable file.
                 let reason = matches!(admission, Admission::Admitted(_)).then_some(reason);
@@ -1936,14 +1950,12 @@ impl Db {
     }
 
     /// One admission transaction, of a file's rows or of why it is unreadable.
-    /// A reason that comes back is `next` failing: nothing was written then,
-    /// and the admission returned with it does not stand.
     fn admit_read<C: AsRef<[ReadRow]>>(
         &self,
         file: &NewFile,
         read: std::result::Result<&mut dyn FnMut() -> std::result::Result<Option<C>, String>, &str>,
         same: Option<&dyn Fn(&str) -> bool>,
-    ) -> Result<(Admission, Option<String>)> {
+    ) -> Result<AdmitRead> {
         self.transaction(|tx| {
             if tx.postgres {
                 tx.execute(
@@ -1954,7 +1966,7 @@ impl Db {
             let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
             if let Some(original) = first_taken(rows, same) {
                 tx.rollback = true;
-                return Ok((Admission::AlreadyTaken(original), None));
+                return Ok(AdmitRead::Stands(Admission::AlreadyTaken(original)));
             }
             let now = now_ms();
             let (status, finished_at, error) = match &read {
@@ -1990,7 +2002,7 @@ impl Db {
                             Ok(None) => break,
                             Err(reason) => {
                                 tx.rollback = true;
-                                return Ok((Admission::Admitted(file_id), Some(reason)));
+                                return Ok(AdmitRead::Failed(reason));
                             }
                         };
                         let rows = chunk.as_ref();
@@ -2028,7 +2040,7 @@ impl Db {
                     .reason(reason)
                     .detail(json!({"name": file.name, "size": file.size}))])?,
             }
-            Ok((Admission::Admitted(file_id), None))
+            Ok(AdmitRead::Stands(Admission::Admitted(file_id)))
         })
     }
 

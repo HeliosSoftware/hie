@@ -215,14 +215,12 @@ const MAX_LINE_BYTES: usize = 64 << 20;
 /// Reads NDJSON from a stream a chunk at a time, giving the same records as
 /// `read_ndjson` over the decoded file while holding only one chunk of them,
 /// bounded in records and in bytes. A line over `MAX_LINE_BYTES` makes the file
-/// unreadable. UTF-16 text is the exception: it is decoded whole, so the caller
-/// bounds its size.
+/// unreadable, and so does UTF-16 text: that is read whole, by `read`, within a
+/// limit the caller sets.
 pub struct NdjsonChunks<R> {
     input: R,
     line: Vec<u8>,
     line_no: i64,
-    /// The records of a UTF-16 file that are still to be handed out.
-    decoded: Option<std::vec::IntoIter<SourceRecord>>,
     done: bool,
     chunk_bytes: usize,
     max_line: usize,
@@ -240,7 +238,6 @@ impl<R: BufRead> NdjsonChunks<R> {
             input,
             line: Vec::new(),
             line_no: 0,
-            decoded: None,
             done: false,
         }
     }
@@ -253,14 +250,7 @@ impl<R: BufRead> NdjsonChunks<R> {
         let max = max.max(1);
         let mut chunk = Vec::new();
         let mut bytes = 0;
-        while chunk.len() < max && bytes < self.chunk_bytes {
-            if let Some(decoded) = &mut self.decoded {
-                chunk.extend(decoded.take(max - chunk.len()));
-                break;
-            }
-            if self.done {
-                break;
-            }
+        while chunk.len() < max && bytes < self.chunk_bytes && !self.done {
             bytes += self.read_line(&mut chunk)?;
         }
         Ok((!chunk.is_empty()).then_some(chunk))
@@ -282,12 +272,7 @@ impl<R: BufRead> NdjsonChunks<R> {
         let mut line = self.line.as_slice();
         if self.line_no == 1 {
             if line.starts_with(&[0xFF, 0xFE]) || line.starts_with(&[0xFE, 0xFF]) {
-                let mut whole = std::mem::take(&mut self.line);
-                self.input
-                    .read_to_end(&mut whole)
-                    .context("reading NDJSON")?;
-                self.decoded = Some(read_ndjson(&decode_text(&whole)?).into_iter());
-                return Ok(0);
+                bail!("UTF-16 text is not read a chunk at a time");
             }
             line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
         }
@@ -507,8 +492,6 @@ mod tests {
             mixed.as_bytes().to_vec(),
             format!("\u{feff}{mixed}\n").into_bytes(),
             b"{\"a\":1}\nbare return at the end\r".to_vec(),
-            utf16([0xFF, 0xFE], u16::to_le_bytes),
-            utf16([0xFE, 0xFF], u16::to_be_bytes),
         ];
         for file in files {
             let whole = read(Format::Ndjson, &file).unwrap();
@@ -517,6 +500,15 @@ mod tests {
                 assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
                 assert_eq!(chunks.concat(), whole, "{file:?} in chunks of {max}");
             }
+        }
+        // UTF-16 is read whole, by `read`, and never a chunk at a time.
+        for file in [
+            utf16([0xFF, 0xFE], u16::to_le_bytes),
+            utf16([0xFE, 0xFF], u16::to_be_bytes),
+        ] {
+            assert!(!read(Format::Ndjson, &file).unwrap().is_empty());
+            let error = chunks_of(&file, 1000).unwrap_err().to_string();
+            assert!(error.contains("UTF-16"), "{error}");
         }
     }
 

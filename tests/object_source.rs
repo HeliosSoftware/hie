@@ -3,12 +3,13 @@
 //! and delivered by resource id, then archived under the bucket's processed prefix.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
+use futures::stream::BoxStream;
 use hie::alerts::Alerter;
 use hie::db::Db;
 use hie::fhir::FhirClient;
@@ -16,7 +17,10 @@ use hie::pipeline::FeedRunner;
 use hie::source::{ObjectSource, Source};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOpts,
+    PutOptions, PutPayload, PutResult,
+};
 use serde_json::{Value, json};
 
 type Urls = Arc<std::sync::Mutex<Vec<String>>>;
@@ -146,7 +150,7 @@ async fn an_ndjson_object_is_delivered_by_id_and_archived() {
 /// listening and delivery stays pending. What is checked is the intake, so the
 /// outcome of the rest of a tick is not looked at.
 fn receiving_runner(
-    store: Arc<InMemory>,
+    store: Arc<dyn ObjectStore>,
     db: Arc<Db>,
     bulk_dir: &std::path::Path,
     delivery: &str,
@@ -156,7 +160,7 @@ fn receiving_runner(
 
 /// `receiving_runner` with more members of the source, as indented YAML lines.
 fn receiving_runner_with(
-    store: Arc<InMemory>,
+    store: Arc<dyn ObjectStore>,
     db: Arc<Db>,
     bulk_dir: &std::path::Path,
     members: &str,
@@ -405,4 +409,289 @@ async fn a_zip_that_unpacks_over_the_limit_is_refused() {
     assert_eq!(rows(&db, "SELECT id FROM records").len(), 0);
     let alerts = rows(&db, "SELECT kind FROM alerts");
     assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+}
+
+/// What an `On` store does before a read, with the key read.
+type BeforeGet = Box<dyn Fn(&str) + Send + Sync>;
+
+/// An in-memory bucket that keeps the keys it is asked to read, in order, and
+/// runs `before_get` before each read. It refuses to read the keys in
+/// `refused`, as a bucket answering `403` would, and fails on those in
+/// `broken` as one that cannot be reached would.
+#[derive(Default)]
+struct On {
+    inner: InMemory,
+    got: Mutex<Vec<String>>,
+    before_get: Mutex<Option<BeforeGet>>,
+    refused: Mutex<Vec<String>>,
+    broken: Mutex<Vec<String>>,
+}
+
+impl std::fmt::Debug for On {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "On({:?})", self.inner)
+    }
+}
+
+impl std::fmt::Display for On {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "On({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for On {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOpts,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let key = location.to_string();
+        if let Some(hook) = &*self.before_get.lock().unwrap() {
+            hook(&key);
+        }
+        if self.refused.lock().unwrap().contains(&key) {
+            return Err(object_store::Error::PermissionDenied {
+                path: key,
+                source: "access denied".into(),
+            });
+        }
+        if self.broken.lock().unwrap().contains(&key) {
+            return Err(object_store::Error::Generic {
+                store: "On",
+                source: "connection reset".into(),
+            });
+        }
+        self.got.lock().unwrap().push(key);
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'_, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+    ) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
+}
+
+const OPEN_SPOOL_ALERTS: &str =
+    "SELECT message FROM alerts WHERE kind = 'spool' AND cleared_at IS NULL";
+
+/// The object that could not be written to disk is removed from the bucket:
+/// the next listing finds nothing waiting, and clears the alert although it
+/// wrote nothing (the spool still cannot be written).
+#[tokio::test]
+async fn a_spool_alert_clears_once_nothing_listed_waits_for_the_disk() {
+    let store = Arc::new(InMemory::new());
+    put(&store, "in/a.ndjson", many_patients()).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    std::fs::write(bulk.path().join("spool"), "in the way").unwrap();
+    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
+
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 1);
+
+    store
+        .delete(&ObjectPath::from("in/a.ndjson"))
+        .await
+        .unwrap();
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 0);
+    assert_eq!(rows(&db, "SELECT id FROM files").len(), 0);
+}
+
+/// Once an object cannot be written to disk, the pass does not download the
+/// ones at least as large: they stay for the next pass. A smaller one is
+/// still tried.
+#[tokio::test]
+async fn a_pass_does_not_download_what_is_as_large_as_an_object_that_did_not_fit() {
+    let store = Arc::new(On::default());
+    put(&store.inner, "in/a.ndjson", vec![b'\n'; 100]).await;
+    put(&store.inner, "in/b.ndjson", vec![b'\n'; 200]).await;
+    // As large as a, not the same content.
+    put(&store.inner, "in/c.ndjson", vec![b' '; 100]).await;
+    put(&store.inner, "in/d.ndjson", vec![b'\n'; 50]).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    std::fs::write(bulk.path().join("spool"), "in the way").unwrap();
+    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
+
+    let _ = runner.tick().await;
+    assert_eq!(*store.got.lock().unwrap(), ["in/a.ndjson", "in/d.ndjson"]);
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 1);
+
+    // The disk can be written again: every object is taken.
+    std::fs::remove_file(bulk.path().join("spool")).unwrap();
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, "SELECT id FROM files").len(), 4);
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 0);
+}
+
+/// A pass under the source's lease renews it before each download; when
+/// another instance has taken the source meanwhile, the scan stops there and
+/// leaves the rest to it.
+#[tokio::test]
+async fn a_scan_stops_when_another_instance_takes_the_source() {
+    let store = Arc::new(On::default());
+    put(&store.inner, "in/a.ndjson", many_patients()).await;
+    put(&store.inner, "in/b.ndjson", b"{}\n".to_vec()).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    let peer = db.clone();
+    // While a is downloaded, the lease runs out and a peer takes the source.
+    *store.before_get.lock().unwrap() = Some(Box::new(move |key| {
+        if key == "in/a.ndjson" {
+            peer.query_json(
+                "UPDATE source_leases SET owner = 'peer', until = 9000000000000000 WHERE feed_id = 'chunked' RETURNING feed_id",
+                [],
+            )
+            .unwrap();
+        }
+    }));
+    let runner =
+        receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS).as_instance("me");
+
+    assert!(runner.pass().await.unwrap());
+    assert_eq!(*store.got.lock().unwrap(), ["in/a.ndjson"]);
+    let files = rows(&db, "SELECT name FROM files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "a.ndjson");
+}
+
+/// A runner over `store` whose spool is blocked (a file where it goes): a
+/// first pass leaves `in/z.ndjson`, which holds many records, not written to
+/// disk, with a `spool` alert open. Then the spool is unblocked.
+async fn spool_alert_open(store: Arc<On>, db: Arc<Db>, bulk: &std::path::Path) -> FeedRunner {
+    put(&store.inner, "in/z.ndjson", many_patients()).await;
+    std::fs::write(bulk.join("spool"), "in the way").unwrap();
+    let runner = receiving_runner(store, db.clone(), bulk, SOURCE_OBJECTS);
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 1);
+    std::fs::remove_file(bulk.join("spool")).unwrap();
+    runner
+}
+
+/// A listing cut short by the bucket, after an object was written to disk,
+/// never tried the object that did not fit: the alert stays open until a
+/// listing gets through.
+#[tokio::test]
+async fn a_listing_cut_short_leaves_the_spool_alert_open() {
+    let store = Arc::new(On::default());
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    let runner = spool_alert_open(store.clone(), db.clone(), bulk.path()).await;
+
+    // a is written to disk and taken; b fails as an unreachable bucket would,
+    // so the pass stops before z.
+    put(&store.inner, "in/a.ndjson", b"{}\n".to_vec()).await;
+    put(&store.inner, "in/b.ndjson", b"[]\n".to_vec()).await;
+    store.broken.lock().unwrap().push("in/b.ndjson".into());
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, "SELECT name FROM files").len(), 1);
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 1);
+
+    store.broken.lock().unwrap().clear();
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 0);
+}
+
+/// The object that did not fit is refused when the next listing reaches it:
+/// it was not taken, so the alert stays open.
+#[tokio::test]
+async fn an_object_refused_leaves_the_spool_alert_open() {
+    let store = Arc::new(On::default());
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    let runner = spool_alert_open(store.clone(), db.clone(), bulk.path()).await;
+
+    store.refused.lock().unwrap().push("in/z.ndjson".into());
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 1);
+
+    store.refused.lock().unwrap().clear();
+    let _ = runner.tick().await;
+    assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 0);
+}
+
+/// A pass under the source's lease extends it before each download, so a
+/// pass over several large objects keeps the source.
+#[tokio::test]
+async fn a_scan_extends_the_lease_before_each_download() {
+    let store = Arc::new(On::default());
+    put(&store.inner, "in/a.ndjson", b"{}\n".to_vec()).await;
+    put(&store.inner, "in/b.ndjson", b"[]\n".to_vec()).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    let seen = db.clone();
+    let until: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let untils = until.clone();
+    *store.before_get.lock().unwrap() = Some(Box::new(move |key| {
+        // While a is downloaded, the lease (still this instance's) runs out.
+        if key == "in/a.ndjson" {
+            seen.query_json(
+                "UPDATE source_leases SET until = 1 WHERE feed_id = 'chunked' RETURNING feed_id",
+                [],
+            )
+            .unwrap();
+        }
+        let row = seen
+            .query_json(
+                "SELECT owner, until FROM source_leases WHERE feed_id = 'chunked'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(row[0]["owner"], "me");
+        untils
+            .lock()
+            .unwrap()
+            .push(row[0]["until"].as_i64().unwrap());
+    }));
+    let runner =
+        receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS).as_instance("me");
+
+    let before = hie::db::now_ms();
+    assert!(runner.pass().await.unwrap());
+    assert_eq!(*store.got.lock().unwrap(), ["in/a.ndjson", "in/b.ndjson"]);
+    // a's lease was taken by the pass; it ran out, and b's download renewed it.
+    let until = until.lock().unwrap().clone();
+    assert_eq!(until[0], 1);
+    assert!(until[1] >= before + 30_000, "{until:?}");
 }

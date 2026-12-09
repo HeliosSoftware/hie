@@ -1033,9 +1033,14 @@ impl SourceConfig {
         if let SourceConfig::S3 {
             anonymous,
             credential,
+            max_whole_object_mib,
             ..
         } = self
         {
+            // None would make every object that is not UTF-8 NDJSON unreadable.
+            if *max_whole_object_mib == 0 {
+                bail!("s3: max_whole_object_mib must be at least 1");
+            }
             match (anonymous, credential) {
                 (true, Some(_)) => bail!(
                     "s3: anonymous and credential do not go together: a public bucket is read without credentials"
@@ -2386,6 +2391,15 @@ mod tests {
         assert!(s3(&format!("credential: lab\n{queue}")).check().is_ok());
         assert!(
             check_error(s3(&format!("anonymous: true\n{queue}"))).contains("anonymous and queue")
+        );
+        assert!(
+            check_error(s3("credential: lab\nmax_whole_object_mib: 0\n"))
+                .contains("max_whole_object_mib must be at least 1")
+        );
+        assert!(
+            s3("credential: lab\nmax_whole_object_mib: 1\n")
+                .check()
+                .is_ok()
         );
         assert_eq!(s3("credential: lab\n").credential(), Some("lab"));
         let yaml = serde_yaml::to_string(&s3("credential: lab\n")).unwrap();

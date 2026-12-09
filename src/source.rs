@@ -40,7 +40,8 @@ pub struct Incoming {
 pub struct Spooled {
     pub key: String,
     pub name: String,
-    /// Removed when dropped. Read it through `reopen`, which starts at the beginning.
+    /// Removed when dropped. Left at its end once written: whoever reads it
+    /// rewinds a handle cloned from it first.
     pub file: NamedTempFile,
     /// SHA-256 of the body in hex, as `reader::sha256_hex` gives it.
     pub sha: String,
@@ -830,9 +831,17 @@ pub struct Notifications {
     /// Receipt and announced key; no key for an announcement the source does
     /// not take, which needs nothing more.
     announced: Vec<(String, Option<String>)>,
+    /// The pass read the queue instead of listing the source.
+    from_queue: bool,
 }
 
 impl Notifications {
+    /// Whether the pass listed every object the source holds: it did not read
+    /// a queue, whose messages for objects not taken come back later.
+    pub fn listed(&self) -> bool {
+        !self.from_queue
+    }
+
     /// The receipts whose every announced object is in `done`.
     fn settled(&self, done: &HashSet<String>) -> Vec<String> {
         let waiting: HashSet<&str> = self
@@ -919,7 +928,10 @@ impl ObjectSource {
     ) -> Result<(Vec<(String, String, u64)>, Notifications)> {
         let notices = queue.receive(NOTICES_PER_PASS).await?;
         let mut keys = Vec::new();
-        let mut notifications = Notifications::default();
+        let mut notifications = Notifications {
+            from_queue: true,
+            ..Notifications::default()
+        };
         for notice in notices {
             if !self.wants(&notice.key) {
                 notifications.announced.push((notice.receipt, None));
@@ -1814,6 +1826,7 @@ mod tests {
                 ("m3".into(), None),
                 ("m4".into(), Some("c".into())),
             ],
+            from_queue: true,
         };
         let done: HashSet<String> = ["a".to_string(), "b".to_string()].into();
         assert_eq!(notifications.settled(&done), ["m1", "m2", "m3"]);

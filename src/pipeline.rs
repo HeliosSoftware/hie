@@ -120,6 +120,15 @@ fn blocking<T>(work: impl FnOnce() -> T) -> T {
 /// A scan that failed: at which step, for the check it answers, and why, for the log.
 struct ScanError(CheckFailure, anyhow::Error);
 
+/// How a scan that did not fail ended.
+enum Scanned {
+    /// Every object was dealt with, or will be by a later pass.
+    Whole,
+    /// It stopped part way: the runner was stopped, or another instance took
+    /// the source. Its checks are left to whoever holds the source.
+    Stopped,
+}
+
 /// How the manager drives a running feed: `poke` makes it pass now, `stopped` ends it.
 #[derive(Default)]
 pub struct RunnerControl {
@@ -641,7 +650,9 @@ impl FeedRunner {
         // The checks are answered by the scan, before anything is delivered.
         if ready {
             match self.scan().await {
-                Ok(()) => self.answer_checks(snapshot, None),
+                Ok(Scanned::Whole) => self.answer_checks(snapshot, None),
+                // Left to whoever holds the source now.
+                Ok(Scanned::Stopped) => {}
                 Err(ScanError(failure, e)) => {
                     tracing::error!(feed = %self.feed.id, "scan failed, will retry next pass: {e:#}");
                     self.answer_checks(snapshot, Some(failure));
@@ -671,7 +682,7 @@ impl FeedRunner {
         Ok(())
     }
 
-    async fn scan(&self) -> Result<(), ScanError> {
+    async fn scan(&self) -> Result<Scanned, ScanError> {
         use CheckFailure::*;
         let source = self.source();
         let read_only = source.is_read_only();
@@ -679,18 +690,37 @@ impl FeedRunner {
             .list_meta()
             .await
             .map_err(|e| ScanError(Listing, e))?;
+        let leased = self.leased.load(Ordering::Acquire);
         // The objects this pass dealt with: taken, already taken, or gone.
         let mut done = HashSet::new();
         // The first object this pass could not fetch.
         let mut unfetched = None;
-        // The first one whose body could not be written to disk, and whether
-        // any body was.
+        // The first one whose body could not be written to disk.
         let mut unspooled = None;
-        let mut spooled = false;
+        // The smallest size, known from the listing, of an object that could
+        // not be written to disk: one at least as large is not tried again.
+        let mut too_large: Option<u64> = None;
+        // Whether every object listed was taken, already taken, gone, or not
+        // written to disk (the pass then fails), and whether the pass stopped
+        // because the runner was stopped or the source taken.
+        let mut whole = true;
+        let mut stopped = false;
         // Object bodies wait on disk, not in memory, while they are taken.
         let spool = self.bulk_dir.join("spool").join(&self.feed.id);
         clear_spool(&spool);
         for (key, name, size) in listed {
+            // A runner stopped meanwhile (its source deleted or replaced)
+            // takes nothing more: its successor, if any, does.
+            if self.halted() {
+                tracing::info!(feed = %self.feed.id, "stopped during the scan; the rest is left to its successor");
+                stopped = true;
+                break;
+            }
+            // Its message, if any, stays in the queue, and the pass still fails.
+            if size > 0 && too_large.is_some_and(|failed| size >= failed) {
+                tracing::debug!(feed = %self.feed.id, key, "object not tried: one as large could not be written to disk this pass");
+                continue;
+            }
             // Someone else's bucket keeps what we took: known by name and size,
             // it is not downloaded again just to recognise its hash.
             if read_only
@@ -703,6 +733,19 @@ impl FeedRunner {
                 done.insert(key);
                 continue;
             }
+            // Under the lease, it is renewed before each download: a pass over
+            // large objects outlives it, and another instance would take the
+            // source and download the same ones. One that took it stops here.
+            if leased
+                && !self
+                    .db
+                    .acquire_lease(&self.feed.id, &self.instance, self.lease_ttl_ms())
+                    .map_err(|e| ScanError(Taking, e))?
+            {
+                tracing::info!(feed = %self.feed.id, "another instance took the source during the scan; the rest is left to it");
+                stopped = true;
+                break;
+            }
             let fetched = match source.fetch_to(&key, &spool).await {
                 Ok(fetched) => fetched,
                 // The local disk, not the store: a smaller object may still
@@ -710,6 +753,9 @@ impl FeedRunner {
                 Err(e) if e.downcast_ref::<SpoolError>().is_some() => {
                     tracing::warn!(feed = %self.feed.id, key, "object not taken, will retry: {e:#}");
                     unspooled.get_or_insert(e);
+                    if size > 0 {
+                        too_large = Some(too_large.map_or(size, |failed| failed.min(size)));
+                    }
                     continue;
                 }
                 // Announced, then gone before this pass reached it: nothing to take.
@@ -723,16 +769,17 @@ impl FeedRunner {
                 Err(e) if is_refused(&e) => {
                     tracing::warn!(feed = %self.feed.id, key, "object refused, will retry: {e:#}");
                     unfetched.get_or_insert(e);
+                    whole = false;
                     continue;
                 }
                 // Anything else (the store unreachable, slow, failing) would fail
                 // every object after its retries: the pass stops here.
                 Err(e) => {
                     unfetched.get_or_insert(e);
+                    whole = false;
                     break;
                 }
             };
-            spooled |= matches!(fetched, Fetched::Spooled(_));
             self.ingest(fetched)
                 .await
                 .map_err(|e| ScanError(Taking, e))?;
@@ -742,8 +789,25 @@ impl FeedRunner {
         // any message left in the queue (that of an object this pass could not
         // fetch, every message of a pass that failed before this) comes back.
         let settled = source.settle_notifications(&notifications, &done).await;
-        self.spool_state(unspooled.as_ref(), spooled)
+        // Only a listing of the whole bucket, every object in it dealt with,
+        // shows that no object waits for the disk any more (taken, or gone).
+        // A pass that reads the queue sees only what it announced: the
+        // message of the object that did not fit is invisible meanwhile. With
+        // a queue, the alert therefore clears at the next full listing
+        // (`relist_seconds`).
+        let cleared =
+            matches!(*source, Source::Object(_)) && notifications.listed() && whole && !stopped;
+        self.spool_state(unspooled.as_ref(), cleared)
             .map_err(|e| ScanError(Taking, e))?;
+        if stopped {
+            for e in [unspooled, unfetched].into_iter().flatten() {
+                tracing::warn!(feed = %self.feed.id, "before the scan stopped: {e:#}");
+            }
+            if let Err(settling) = settled {
+                tracing::error!(feed = %self.feed.id, "acknowledging notifications failed: {settling:#}");
+            }
+            return Ok(Scanned::Stopped);
+        }
         if let Some(e) = unspooled {
             if let Err(settling) = settled {
                 tracing::error!(feed = %self.feed.id, "acknowledging notifications failed: {settling:#}");
@@ -756,12 +820,15 @@ impl FeedRunner {
             }
             return Err(ScanError(Fetching, e));
         }
-        settled.map_err(|e| ScanError(Notifications, e))
+        settled
+            .map(|()| Scanned::Whole)
+            .map_err(|e| ScanError(Notifications, e))
     }
 
     /// Opens a `spool` alert when a pass could not write an object to disk, and
-    /// clears it once a pass writes every one it fetches.
-    fn spool_state(&self, failure: Option<&anyhow::Error>, spooled: bool) -> Result<()> {
+    /// clears it once a pass with no such failure has `cleared` it: it listed
+    /// the whole bucket and dealt with every object in it.
+    fn spool_state(&self, failure: Option<&anyhow::Error>, cleared: bool) -> Result<()> {
         let feed = &self.feed.id;
         match failure {
             Some(e) => {
@@ -770,9 +837,12 @@ impl FeedRunner {
                     self.alerts.raise(Some(feed), "spool", &message)?;
                 }
             }
-            None if spooled => {
+            None if cleared => {
                 for id in self.db.open_alert_ids(feed, "spool")? {
-                    let reason = format!("{}: objects are written to disk again", self.feed.name);
+                    let reason = format!(
+                        "{}: no object is waiting to be written to disk",
+                        self.feed.name
+                    );
                     self.alerts.clear(id, feed, "spool", &reason)?;
                 }
             }

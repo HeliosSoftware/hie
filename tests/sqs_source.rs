@@ -645,3 +645,123 @@ async fn an_object_the_bucket_refuses_holds_back_no_other() {
     );
     assert_eq!(queue.lock().unwrap().deleted, ["m-d", "m-ac", "m-e", "m-f"]);
 }
+
+/// A pass that reads the queue and receives nothing does not clear a `spool`
+/// alert: the message of the object that could not be written to disk comes
+/// back, so that object may still be waiting.
+#[tokio::test]
+async fn a_quiet_queue_leaves_a_spool_alert_open() {
+    let (_queue, sqs_base, _urls, fhir) = stand_ins().await;
+    let store = Arc::new(Refusing::default());
+    put(&store.inner, "drops/a.ndjson", "a").await;
+    let bulk = tempfile::tempdir().unwrap();
+    // A file where the spool directory goes.
+    std::fs::write(bulk.path().join("spool"), "in the way").unwrap();
+    let (runner, db) = queued_runner(store.clone(), &sqs_base, &fhir, "python3");
+    let runner = runner.with_bulk_dir(bulk.path());
+    let open = "SELECT id FROM alerts WHERE kind = 'spool' AND cleared_at IS NULL";
+
+    // The listing at start cannot write a to disk.
+    let _ = runner.tick().await;
+    assert_eq!(db.query_json(open, []).unwrap().len(), 1);
+
+    // a is gone, but this pass only reads the queue, which is quiet.
+    store
+        .inner
+        .delete(&ObjectPath::from("drops/a.ndjson"))
+        .await
+        .unwrap();
+    let _ = runner.tick().await;
+    assert_eq!(db.query_json(open, []).unwrap().len(), 1);
+}
+
+/// A pass that reads the queue and writes another object to disk does not
+/// clear a `spool` alert either: the message of the object that did not fit
+/// is invisible meanwhile. The next full listing takes that object and clears
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spool_alert_clears_at_the_next_listing_not_on_a_queue_pass() {
+    let (queue, sqs_base, _urls, _fhir) = stand_ins().await;
+    let store = Arc::new(InMemory::new());
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // Handed over as source objects: nothing runs a transform.
+    let feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
+        "id: export\nname: Export\nsource:\n  type: s3\n  bucket: unused\nformat: ndjson\ntransform: {}\ndelivery:\n  method: bulk_submit\n  bulk_from: source_objects\n",
+        repo.join("transforms/fhir_passthrough.py").display().to_string().replace('\\', "/")
+    ))
+    .unwrap();
+    let credentials = Arc::new(StaticCredentialProvider::new(AwsCredential {
+        key_id: "AKIATEST".into(),
+        secret_key: "secret".into(),
+        token: None,
+    }));
+    let relist = Duration::from_secs(3);
+    let source = Source::Object(
+        ObjectSource::new(
+            store.clone(),
+            "drops",
+            "drops/processed",
+            "*.ndjson",
+            Duration::ZERO,
+        )
+        .with_queue(SqsQueue::new(
+            &format!("{sqs_base}/queue/drops"),
+            "us-east-1",
+            credentials,
+        ))
+        .relist_every(relist),
+    );
+    let db = Arc::new(Db::in_memory().unwrap());
+    let nowhere = "http://127.0.0.1:1";
+    let bulk = tempfile::tempdir().unwrap();
+    let runner = FeedRunner::with_source(
+        feed,
+        source,
+        db.clone(),
+        Arc::new(FhirClient::new(nowhere)),
+        Arc::new(Alerter::new(db.clone(), None)),
+        "python3",
+        &repo.join("hie_runtime"),
+        nowhere,
+        nowhere,
+    )
+    .with_bulk_dir(bulk.path());
+    let open = "SELECT id FROM alerts WHERE kind = 'spool' AND cleared_at IS NULL";
+
+    // The listing at start finds nothing; the relist is due `relist` later.
+    let listed_at = std::time::Instant::now();
+    let _ = runner.tick().await;
+
+    // x is announced but cannot be written to disk: its message stays in flight.
+    std::fs::write(bulk.path().join("spool"), "in the way").unwrap();
+    put(&store, "drops/x.ndjson", "x").await;
+    queue
+        .lock()
+        .unwrap()
+        .waiting
+        .push(("m-x".into(), event("drops/x.ndjson", 40)));
+    let _ = runner.tick().await;
+    assert_eq!(db.query_json(open, []).unwrap().len(), 1);
+
+    // The disk is free again; y is announced and taken, x is not.
+    std::fs::remove_file(bulk.path().join("spool")).unwrap();
+    put(&store, "drops/y.ndjson", "y").await;
+    queue
+        .lock()
+        .unwrap()
+        .waiting
+        .push(("m-y".into(), event("drops/y.ndjson", 40)));
+    let _ = runner.tick().await;
+    assert!(
+        listed_at.elapsed() < relist,
+        "the passes so far must read the queue"
+    );
+    assert_eq!(db.feed_counts("export").unwrap()["files"], 1);
+    assert_eq!(db.query_json(open, []).unwrap().len(), 1);
+
+    // The next full listing takes x and clears the alert.
+    tokio::time::sleep(relist.saturating_sub(listed_at.elapsed())).await;
+    let _ = runner.tick().await;
+    assert_eq!(db.feed_counts("export").unwrap()["files"], 2);
+    assert_eq!(db.query_json(open, []).unwrap().len(), 0);
+}
