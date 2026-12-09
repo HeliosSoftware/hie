@@ -344,4 +344,43 @@ pub(super) fn register(r: &mut Registry) {
                 Ok(())
             }),
     );
+
+    r.add(
+        scn!("delivery.bulk.handover_readable")
+            .caps(&["delivery.bulk.source_objects"])
+            .about("what the engine takes for a $bulk-submit hand-over, HFS can read: a passthrough NDJSON file with a UTF-8 byte-order mark or in UTF-16 is either refused by the engine or reaches HFS in a form HFS reads, so no record it took is lost at HFS for the file's encoding")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(ndjson_source("ho", bulk()))
+                    .start()
+                    .await?;
+                let pat = |id: &str| json!({"resourceType": "Patient", "id": id});
+                let mut marked = vec![0xEF, 0xBB, 0xBF];
+                marked.extend_from_slice(&ndjson(&[pat("h1"), pat("h2")]));
+                cx.drop_file(&hie, "ho", "inbox/ho/marked.ndjson", &marked).await?;
+                cx.drop_file(&hie, "ho", "inbox/ho/wide.ndjson", &utf16le(&["h3", "h4"])).await?;
+                let mut lost = Vec::new();
+                for name in ["marked.ndjson", "wide.ndjson"] {
+                    let l = wait_load(&cx, &hie, "ho", name, SETTLE).await?;
+                    if l["records"].as_i64().unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let recs = final_records(&cx, &hie, l["id"].as_i64().unwrap_or_default()).await?;
+                    for r in recs {
+                        if r["status"] == "rejected" && r["error_kind"] == "server" {
+                            lost.push(format!("{name} line {}: {}", r["line"], r["error"]));
+                        }
+                    }
+                }
+                cx.check(
+                    "delivery.bulk.handover_readable.none_lost",
+                    lost.is_empty(),
+                    format!("taken by the engine, unreadable at HFS: {lost:?}"),
+                )?;
+                Ok(())
+            }),
+    );
 }

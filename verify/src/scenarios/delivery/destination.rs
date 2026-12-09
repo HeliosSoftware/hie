@@ -180,9 +180,11 @@ pub(super) fn register(r: &mut Registry) {
             .budget(60)
             .run(|cx| async move {
                 let hfs = cx.fake_hfs().await?;
+                // Every probe hangs: a single one would leave the timeout
+                // visible only until the next probe, a second or two later.
                 hfs.faults.push(
                     |r| r.path == "/metadata",
-                    Some(1),
+                    None,
                     Fault::Hang(Duration::from_secs(12)),
                 );
                 let hie = cx

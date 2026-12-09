@@ -602,7 +602,22 @@ pub(super) fn register(r: &mut Registry) {
                     alert["message"].as_str().is_some_and(|m| m.contains("after 5 attempts")),
                     format!("alert: {alert}"),
                 )?;
-                let done = wait_closed(&cx, &hie, id, SETTLE).await?;
+                // The next poll waits for its backoff on the instance's
+                // clock too: keep moving it, or a long backoff runs in real
+                // time past the wait.
+                let clock = cx.clock(&hie);
+                let h = hie.clone();
+                let done = cx
+                    .wait_until("the manifest load closed", SETTLE, move || {
+                        let (h, clock) = (h.clone(), clock.clone());
+                        async move {
+                            clock.advance(Duration::from_secs(20))?;
+                            let l = load_by_id(&h, id).await?;
+                            Ok((!matches!(l["status"].as_str(), Some("processing") | Some("unpacked") | None))
+                                .then_some(l))
+                        }
+                    })
+                    .await?;
                 cx.check_eq("delivery.manifest.poll_faults.settled", done["status"].clone(), json!("done"))?;
                 // The alert is cleared right after the load settles, in a
                 // step of its own: the same alert, kept with its clearing.

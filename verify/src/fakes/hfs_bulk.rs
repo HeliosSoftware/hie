@@ -313,8 +313,21 @@ impl FakeHfs {
                         ));
                         continue;
                     }
-                    for line in String::from_utf8_lossy(&f.body).lines() {
-                        if line.trim().is_empty() {
+                    // As HFS reads a submitted file: each line must be UTF-8
+                    // and only whitespace is trimmed, so a byte-order mark
+                    // stays in the first line, which then does not parse, and
+                    // a line that is not UTF-8 fails the rest of the file.
+                    for (n, bytes) in f.body.split(|b| *b == b'\n').enumerate() {
+                        let Ok(line) = std::str::from_utf8(bytes) else {
+                            outcomes.push(outcome(
+                                "error",
+                                "invalid",
+                                &format!("line {} is not valid UTF-8", n + 1),
+                            ));
+                            break;
+                        };
+                        let line = line.trim();
+                        if line.is_empty() {
                             continue;
                         }
                         let Ok(v) = serde_json::from_str::<Value>(line) else {

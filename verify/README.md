@@ -213,7 +213,7 @@ run too, unless the entry lists them in `also` (the oracles the same bug
 trips, such as `oracle:secret_canary` for an echoed secret). `self-check`
 validates the file.
 
-The file has no entry: every scenario passes on the current engine.
+Today it has one entry: a passthrough NDJSON file with a UTF-8 byte-order mark or in UTF-16 passes the engine's preflight but is handed to HFS unchanged, and HFS cannot read it.
 
 ## Mutations
 
