@@ -1,0 +1,98 @@
+{
+  "grouped_failures": [
+    {
+      "count": 4,
+      "first_line": 3,
+      "kind": "data",
+      "reason": "missing numeric value",
+      "samples": [
+        {
+          "id": 2,
+          "line": 3,
+          "raw": {
+            "action": "fail_a",
+            "id": "2",
+            "val": "bad1"
+          }
+        },
+        {
+          "id": 3,
+          "line": 4,
+          "raw": {
+            "action": "fail_a",
+            "id": "3",
+            "val": "bad2"
+          }
+        },
+        {
+          "id": 4,
+          "line": 5,
+          "raw": {
+            "action": "fail_a",
+            "id": "4",
+            "val": "bad3"
+          }
+        }
+      ],
+      "transform_sha256": "<SHA256:api_cli_filter.py>"
+    },
+    {
+      "count": 1,
+      "first_line": 7,
+      "kind": "data",
+      "reason": "unknown code in row",
+      "samples": [
+        {
+          "id": 6,
+          "line": 7,
+          "raw": {
+            "action": "fail_b",
+            "id": "6",
+            "val": "bad-code"
+          }
+        }
+      ],
+      "transform_sha256": "<SHA256:api_cli_filter.py>"
+    },
+    {
+      "count": 1,
+      "first_line": 8,
+      "kind": "filtered",
+      "reason": "transform returned no resources",
+      "samples": [
+        {
+          "id": 7,
+          "line": 8,
+          "raw": {
+            "action": "filter",
+            "id": "7",
+            "val": "skip-me"
+          }
+        }
+      ],
+      "transform_sha256": "<SHA256:api_cli_filter.py>"
+    },
+    {
+      "count": 1,
+      "first_line": 9,
+      "kind": "parse",
+      "reason": "expected 3 columns (id,action,val), found 5",
+      "samples": [
+        {
+          "id": 8,
+          "line": 9,
+          "raw": {
+            "_fields": [
+              "8",
+              "ok",
+              "too",
+              "many",
+              "cols"
+            ]
+          }
+        }
+      ],
+      "transform_sha256": null
+    }
+  ]
+}

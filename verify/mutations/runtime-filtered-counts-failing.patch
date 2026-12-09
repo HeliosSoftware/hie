@@ -1,0 +1,15 @@
+# mutation: filtered rows count as failing rows
+# scenario: ingest.outcomes.filtered_and_empty
+# profile: sqlite
+diff --git a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -298,7 +298,7 @@
+ /// transform asks for on purpose by returning no resources. `rejected` counts
+ /// both; `failing` only these. The partial indexes below spell it out, so
+ /// SQLite matches their predicate to the queries that use this.
+-pub const FAILING: &str = "status = 'rejected' AND COALESCE(error_kind, '') <> 'filtered'";
++pub const FAILING: &str = "status = 'rejected'";
+ 
+ /// The indexes the loads list chooses its pages through, each built in a
+ /// transaction of its own: a build over a large `records` locks that table

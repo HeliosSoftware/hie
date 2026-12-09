@@ -1,0 +1,15 @@
+# mutation: the retention purge drops the alert with the highest id
+# scenario: events.retention.purge_at_start
+# profile: sqlite
+diff --git a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -4263,7 +4263,7 @@
+             let eligible = |a: &str| {
+                 format!(
+                     "COALESCE({a}.cleared_at, {a}.created_at) < $1
+-                     AND {a}.id < (SELECT MAX(id) FROM alerts)
++                     AND {a}.id > 0
+                      AND NOT ({a}.cleared_at IS NULL AND (
+                            {a}.kind = 'credential'
+                            OR ({a}.kind = 'definition' AND {a}.raised_by IS NOT NULL)

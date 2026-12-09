@@ -1,0 +1,130 @@
+{
+  "events": [
+    {
+      "attempt": null,
+      "detail": {
+        "name": "ok.csv",
+        "records": 3,
+        "size": 27
+      },
+      "error_kind": null,
+      "kind": "load.received",
+      "load": "ok.csv",
+      "reason": null,
+      "record": null
+    },
+    {
+      "attempt": null,
+      "detail": null,
+      "error_kind": "data",
+      "kind": "record.rejected",
+      "load": "ok.csv",
+      "reason": "value 'x' is not a number",
+      "record": "r1"
+    },
+    {
+      "attempt": null,
+      "detail": null,
+      "error_kind": "filtered",
+      "kind": "record.rejected",
+      "load": "ok.csv",
+      "reason": "transform returned no resources",
+      "record": "r2"
+    },
+    {
+      "attempt": 1,
+      "detail": null,
+      "error_kind": null,
+      "kind": "record.delivered",
+      "load": "ok.csv",
+      "reason": null,
+      "record": "r3"
+    },
+    {
+      "attempt": null,
+      "detail": {
+        "failing": 1,
+        "records": 3,
+        "rejected": 2,
+        "sent": 1
+      },
+      "error_kind": null,
+      "kind": "load.finished",
+      "load": "ok.csv",
+      "reason": null,
+      "record": null
+    },
+    {
+      "attempt": null,
+      "detail": {
+        "duplicate_of": "ok.csv",
+        "name": "copy.csv"
+      },
+      "error_kind": null,
+      "kind": "load.duplicate",
+      "load": "copy.csv",
+      "reason": null,
+      "record": null
+    },
+    {
+      "attempt": null,
+      "detail": {
+        "name": "broken.csv",
+        "size": 14
+      },
+      "error_kind": null,
+      "kind": "load.unreadable",
+      "load": "broken.csv",
+      "reason": "file is not UTF-8 or UTF-16 with a byte-order mark",
+      "record": null
+    },
+    {
+      "attempt": null,
+      "detail": {
+        "name": "retry.csv",
+        "records": 1,
+        "size": 14
+      },
+      "error_kind": null,
+      "kind": "load.received",
+      "load": "retry.csv",
+      "reason": null,
+      "record": null
+    },
+    {
+      "attempt": 1,
+      "detail": {
+        "next_attempt_at": "<TS>",
+        "phase": "delivery"
+      },
+      "error_kind": null,
+      "kind": "record.attempt_failed",
+      "load": "retry.csv",
+      "reason": "HTTP 503 from the FHIR server",
+      "record": "r4"
+    },
+    {
+      "attempt": 2,
+      "detail": null,
+      "error_kind": null,
+      "kind": "record.recovered",
+      "load": "retry.csv",
+      "reason": null,
+      "record": "r4"
+    },
+    {
+      "attempt": null,
+      "detail": {
+        "failing": 0,
+        "records": 1,
+        "rejected": 0,
+        "sent": 1
+      },
+      "error_kind": null,
+      "kind": "load.finished",
+      "load": "retry.csv",
+      "reason": null,
+      "record": null
+    }
+  ]
+}

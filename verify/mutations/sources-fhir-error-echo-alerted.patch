@@ -1,0 +1,15 @@
+# mutation: A failed pass raises an alert carrying the source's error, the server's answer included
+# scenario: sources.fhir_server.echoed_secrets_out_of_api
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index dab23e3..b975960 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -548,6 +548,7 @@ impl FeedRunner {
+                 Ok(()) => self.answer_checks(snapshot, None),
+                 Err(ScanError(failure, e)) => {
+                     tracing::error!(feed = %self.feed.id, "scan failed, will retry next pass: {e:#}");
++                    let _ = self.alerts.raise(Some(&self.feed.id), "listener", &format!("{e:#}"));
+                     self.answer_checks(snapshot, Some(failure));
+                 }
+             }
