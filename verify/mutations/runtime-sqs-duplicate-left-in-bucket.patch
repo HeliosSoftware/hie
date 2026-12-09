@@ -1,0 +1,16 @@
+# mutation: a store object found to be a duplicate is recorded but left where it is
+# scenario: ingest.ack.sqs_kill_before_archive
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -719,6 +719,9 @@ impl FeedRunner {
+             .db
+             .insert_duplicate(feed, &self.feed.name, name, sha, size, original)?;
+         tracing::info!(feed, file = %name, duplicate_of = original, "same content already received; not reprocessed");
++        if matches!(*self.source(), Source::Object(_)) {
++            return Ok(());
++        }
+         let archived = self
+             .source()
+             .acknowledge(key, &format!("{id}-{name}"))

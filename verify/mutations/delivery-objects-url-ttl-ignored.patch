@@ -1,0 +1,15 @@
+# mutation: sign source-object URLs for a fixed day, ignoring url_ttl_seconds
+# scenario: delivery.bulk.objects.presigned
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1099,7 +1099,7 @@
+                 return Ok(());
+             }
+             let token = bulk::token();
+-            let ttl = Duration::from_secs(self.feed.delivery.url_ttl_seconds);
++            let ttl = Duration::from_secs(86_400);
+             let mut entries = Vec::new();
+             let mut claims = Vec::new();
+             let mut records = 0usize;

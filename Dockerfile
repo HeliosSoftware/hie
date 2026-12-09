@@ -5,6 +5,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
+# The workspace names the verification crate: its manifest and an empty
+# main let Cargo read the workspace, so a change under verify/ leaves the
+# engine's build cached. Only the engine is built.
+COPY verify/Cargo.toml verify/
+RUN mkdir -p verify/src && echo 'fn main() {}' > verify/src/main.rs
 COPY src/ src/
 # The launcher pin is compiled in.
 COPY hie_runtime/limits.pin hie_runtime/

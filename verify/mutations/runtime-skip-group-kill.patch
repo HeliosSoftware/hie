@@ -1,0 +1,17 @@
+# mutation: a stopped worker's process group is not killed
+# scenario: transforms.limits.deadline_and_group
+# profile: sqlite
+diff --git a/src/worker.rs b/src/worker.rs
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -506,9 +506,7 @@
+             && let Some(pgid) = self.pgid
+         {
+             // SAFETY: plain syscall; `pgid` was checked to be the launcher's own group.
+-            unsafe {
+-                libc::killpg(pgid, libc::SIGKILL);
+-            }
++            let _ = pgid;
+         }
+     }
+ 

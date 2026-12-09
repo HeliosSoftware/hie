@@ -1,0 +1,49 @@
+{
+  "refusals": [
+    {
+      "body": {
+        "error": "this needs the hie/manage scope; the token has [\"hie/read\"]",
+        "required": "hie/manage"
+      },
+      "request": "POST /api/sources",
+      "scope": "openid hie/read",
+      "status": 403
+    },
+    {
+      "body": {
+        "error": "this needs the hie/manage scope; the token has [\"hie/read\"]",
+        "required": "hie/manage"
+      },
+      "request": "GET /api/secrets",
+      "scope": "openid hie/read",
+      "status": 403
+    },
+    {
+      "body": {
+        "error": "this needs the hie/transforms scope; the token has [\"hie/manage\"]",
+        "required": "hie/transforms"
+      },
+      "request": "PUT /api/transforms/hv_new",
+      "scope": "hie/manage",
+      "status": 403
+    },
+    {
+      "body": {
+        "error": "this needs the hie/manage scope; the token has [\"hie/transforms\"]",
+        "required": "hie/manage"
+      },
+      "request": "POST /api/sources/hv-src/pause",
+      "scope": "hie/transforms",
+      "status": 403
+    },
+    {
+      "body": {
+        "error": "this needs the hie/read scope; the token has no hie/ scope",
+        "required": "hie/read"
+      },
+      "request": "GET /api/sources",
+      "scope": "system/*.cruds",
+      "status": 403
+    }
+  ]
+}

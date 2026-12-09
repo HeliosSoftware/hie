@@ -1,0 +1,16 @@
+# mutation: reject the first record of a batch refused whole instead of sending the records one by one
+# scenario: delivery.rest.whole_batch_refusal
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index dab23e3..232ca68 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1666,7 +1666,7 @@ impl FeedRunner {
+                 self.outage(worst, &reason)?;
+                 Ok(false)
+             }
+-            Err(SendError::Refused(status, _)) if items.len() > 1 => {
++            Err(SendError::Refused(status, _)) if items.len() > usize::MAX => {
+                 tracing::warn!(feed = %self.feed.id, status, "batch refused as a whole; sending records one by one");
+                 for item in items {
+                     // Halted: the rest stays due, for the runner that replaces this one.

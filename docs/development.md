@@ -13,6 +13,7 @@ transforms/     Python transforms: lab_results.py (CSV to Observation), fhir_pas
 sources/        one YAML file per source; the API writes here too
 examples/data/  sample files used by the tests and the demo
 tests/          end-to-end Rust tests with a stand-in FHIR server; Python tests for the transform
+verify/         hie-verify: black-box verification of the built binary or image (see verify/README.md)
 docs/           design decisions
 ```
 
@@ -32,6 +33,19 @@ The end-to-end tests run the real Python transforms against a stand-in FHIR serv
 They are skipped if no Python 3.9+ is found; set `HIE_TEST_PYTHON` to point at one.
 
 `HIE_TEST_DATABASE_URL=postgres://... cargo test` runs the stores the tests open on that PostgreSQL, each in a schema of its own that the test drops; a test whose engine must find its store again after a restart unsets the variable for that engine and keeps a SQLite file. Only a build with the `test-database` feature reads the variable. The package lists itself as a dev-dependency with that feature, so every build that compiles the tests has it: `cargo test` in any profile, and `cargo build --all-targets`; `--all-features` turns it on too. The engine binary such a build leaves in `target/debug/` or `target/release/` is a test build until the next `cargo build` without those flags. `cargo build`, `cargo run`, `cargo install` and the image do not have the feature, and open the store their configuration names; build an engine to deploy as the `Dockerfile` does, with `cargo build --release --locked --bin hie`.
+
+### Black-box verification
+
+`cargo verify` builds `hie` and checks it from the outside only: it starts the binary (or the image) with source definitions, files, API calls, signals and stand-in servers, and judges it by what it answers, sends, logs and stores. It runs the `core` tier, then checks that every capability that tier runs whole was proven (`cargo verify run --tier full` checks the whole catalog in `verify/capabilities.toml`). It does not depend on the engine crate, so moving code inside `src/` does not break it; a change in behaviour does. Use it before and after a refactor:
+
+```sh
+cargo verify                                   # core tier on SQLite, then coverage
+cargo verify run --tier full                   # SQLite, PostgreSQL (Docker or HIE_VERIFY_POSTGRES_URL), no-secrets build
+cargo verify diff --baseline origin/main       # same scenarios against the base, transcripts compared
+cargo verify run --tier container --image hie:local
+```
+
+Exit 0 is a pass, 1 a regression, 2 a setup problem. [verify/README.md](../verify/README.md) explains the tiers and profiles, how to read a failure, how to add a scenario, and which `tests/` files each scenario group stands in for.
 
 ## A local image
 

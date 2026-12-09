@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,6 +21,7 @@ use crate::config::{FeedConfig, RemoteAuth, SourceConfig, glob_match};
 use crate::credentials::{CredentialSettings, Credentials, TokenSource};
 use crate::database::DatabaseSource;
 use crate::db::Db;
+use crate::reader::{StreamedEncoding, Utf8StreamValidator};
 use crate::secrets::Revealed;
 use crate::sqs::SqsQueue;
 
@@ -56,10 +57,10 @@ pub enum Fetched {
 }
 
 /// The body could not be written to the spool directory: a local failure, not
-/// the store's. It keeps no `source`, so that a local "permission denied" is
-/// not taken for the store refusing the object.
+/// the store's. Kept opaque (no `io::Error` source) so that `scan()` never
+/// takes a local "not found" or "permission denied" for the store's.
 #[derive(Debug)]
-pub struct SpoolError(String);
+pub struct SpoolError(pub(crate) String);
 
 impl SpoolError {
     pub fn new(dir: &Path, why: &str) -> Self {
@@ -74,6 +75,21 @@ impl std::fmt::Display for SpoolError {
 }
 
 impl std::error::Error for SpoolError {}
+
+/// One object fetched without buffering its bytes in memory: hashed and
+/// encoding-checked while streaming to a local file descriptor (the original
+/// file for folder sources, or an unlinked spool file for object stores).
+pub struct StreamedIncoming {
+    pub key: String,
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+    pub encoding: std::result::Result<StreamedEncoding, String>,
+    pub file: std::fs::File,
+    /// True for live local folder files whose bytes may change between the
+    /// pre-check pass and admission; false for immutable unlinked spool files.
+    pub verify_hash_on_read: bool,
+}
 
 /// Where a feed's objects come from. `list` names what is waiting, `fetch` reads
 /// one object, and `acknowledge` moves it out of the way once its records are stored.
@@ -356,6 +372,20 @@ impl Source {
         match self {
             Source::Object(o) => o.fetch_to(key, spool_dir).await.map(Fetched::Spooled),
             _ => self.fetch(key).await.map(Fetched::Memory),
+        }
+    }
+
+    /// Streams an object without loading its whole payload into RAM. Returns
+    /// `Ok(None)` for sources that only support in-memory `fetch`.
+    pub async fn fetch_streamed(
+        &self,
+        key: &str,
+        spool_dir: &Path,
+    ) -> Result<Option<StreamedIncoming>> {
+        match self {
+            Source::Folder(f) => f.fetch_streamed(key).map(Some),
+            Source::Object(o) => o.fetch_streamed(key, spool_dir).await.map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -797,6 +827,42 @@ impl FolderSource {
         })
     }
 
+    fn fetch_streamed(&self, key: &str) -> Result<StreamedIncoming> {
+        let path = Path::new(key);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mut file = std::fs::File::open(path).with_context(|| format!("reading {key}"))?;
+        let mut hasher = Sha256::new();
+        let mut validator = Utf8StreamValidator::new();
+        let mut size = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {key}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            validator.push(&buf[..n]);
+            size += n as u64;
+        }
+        file.seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding {key}"))?;
+        Ok(StreamedIncoming {
+            key: key.to_string(),
+            name,
+            sha256: hex::encode(hasher.finalize()),
+            size,
+            encoding: validator.finish(),
+            file,
+            verify_hash_on_read: true,
+        })
+    }
+
     fn acknowledge(&self, key: &str, archived_name: &str) -> Result<String> {
         std::fs::create_dir_all(&self.archive)?;
         let target = self.archive.join(archived_name);
@@ -1084,6 +1150,51 @@ impl ObjectSource {
             file,
             sha: hex::encode(hasher.finalize()),
             size,
+        })
+    }
+
+    async fn fetch_streamed(&self, key: &str, spool_dir: &Path) -> Result<StreamedIncoming> {
+        let path = object_path(key)?;
+        let mut stream = self
+            .store
+            .get(&path)
+            .await
+            .with_context(|| format!("fetching {key}"))?
+            .into_stream();
+        std::fs::create_dir_all(spool_dir)
+            .map_err(|e| SpoolError(format!("creating {}: {e}", spool_dir.display())))?;
+        let tmp = tempfile::tempfile_in(spool_dir).map_err(|e| {
+            SpoolError(format!(
+                "creating spool file in {}: {e}",
+                spool_dir.display()
+            ))
+        })?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp);
+        let mut hasher = Sha256::new();
+        let mut validator = Utf8StreamValidator::new();
+        let mut size = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.with_context(|| format!("fetching {key}"))?;
+            hasher.update(&chunk);
+            validator.push(&chunk);
+            writer
+                .write_all(&chunk)
+                .map_err(|e| SpoolError(format!("spooling {key}: {e}")))?;
+            size += chunk.len() as u64;
+        }
+        let mut file = writer
+            .into_inner()
+            .map_err(|e| SpoolError(format!("flushing spool for {key}: {}", e.into_error())))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| SpoolError(format!("rewinding spool for {key}: {e}")))?;
+        Ok(StreamedIncoming {
+            key: key.to_string(),
+            name: path.filename().unwrap_or("object").to_string(),
+            sha256: hex::encode(hasher.finalize()),
+            size,
+            encoding: validator.finish(),
+            file,
+            verify_hash_on_read: false,
         })
     }
 

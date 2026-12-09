@@ -585,12 +585,11 @@ impl BulkSubmitter {
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
                     self.lines(file_url, status_url, |line| {
-                        if let Some(reference) = line
-                            .as_ref()
-                            .and_then(|l| l.get("reference"))
-                            .and_then(Value::as_str)
+                        if let Some(Ok(ReceiptLine {
+                            reference: Some(reference),
+                        })) = line.map(serde_json::from_str::<ReceiptLine>)
                         {
-                            batch.push(reference.to_string());
+                            batch.push(reference);
                             if batch.len() >= REFERENCE_BATCH {
                                 if let Err(e) = references.insert_batch(&batch) {
                                     store_error.get_or_insert(format!("{e:#}"));
@@ -605,8 +604,13 @@ impl BulkSubmitter {
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
                     self.lines(file_url, status_url, |line| {
+                        let outcome = match line.map(serde_json::from_str::<Value>) {
+                            Some(Ok(value)) => Some(value),
+                            Some(Err(_)) => return,
+                            None => None,
+                        };
                         errors += 1;
-                        first_error.get_or_insert_with(|| match &line {
+                        first_error.get_or_insert_with(|| match &outcome {
                             Some(outcome) => fhir::outcome_text(outcome),
                             None => format!("an outcome longer than {LINE_MAX} bytes"),
                         });
@@ -635,7 +639,7 @@ impl BulkSubmitter {
         })
     }
 
-    /// Reads a receipt file as it arrives, giving each line that is JSON to
+    /// Reads a receipt file as it arrives, giving each line that is not blank to
     /// `each`: a submission's receipts name every resource, so the file is
     /// never held whole. A line over `LINE_MAX` is dropped as it arrives, and
     /// given as `None`.
@@ -643,7 +647,7 @@ impl BulkSubmitter {
         &self,
         url: &str,
         status_url: &str,
-        mut each: impl FnMut(Option<Value>),
+        mut each: impl FnMut(Option<&str>),
     ) -> Result<(), SendError> {
         let mut response = self
             .get(
@@ -662,9 +666,7 @@ impl BulkSubmitter {
             match line {
                 Line::Text(line) => {
                     let line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
-                    if let Ok(value) = serde_json::from_slice(line) {
-                        each(Some(value));
-                    }
+                    each(Some(&String::from_utf8_lossy(line)));
                 }
                 Line::TooLong => {
                     tracing::warn!(
@@ -758,6 +760,70 @@ impl Lines {
         };
         self.line.clear();
         told
+    }
+}
+
+struct ReceiptLine {
+    reference: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for ReceiptLine {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use crate::reader::{OptString, StrCow, ValidatingAny};
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ReceiptLine;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a receipt JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut reference = None;
+                while let Some(key) = map.next_key::<StrCow<'de>>()? {
+                    if key.0.as_ref() == "reference" {
+                        reference = map.next_value::<OptString>()?.0;
+                    } else {
+                        let _ = map.next_value::<ValidatingAny>()?;
+                    }
+                }
+                Ok(ReceiptLine { reference })
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -1133,5 +1199,50 @@ mod tests {
         assert_eq!(m["output"][0]["count"], 3);
         assert_eq!(m["requiresAccessToken"], false);
         assert_eq!(s.manifest_url("t"), "http://hie/bulk/t/manifest.json");
+    }
+
+    #[test]
+    fn streaming_receipt_splitter_handles_arbitrary_chunk_boundaries() {
+        let body = concat!(
+            "\u{FEFF}{\"reference\":\"Patient/p-1\",\"extra\":{\"nested\":[1,2]}}\r\n",
+            "   \n",
+            "{\"reference\":\"Observation/obs-\u{00E9}-\u{1F600}\"}\n",
+            "{\"reference\":\"Patient/dup-1\",\"reference\":\"Patient/dup-2\"}\n",
+            "[\"Patient/array-ignored\"]\n",
+            "{\"reference\":\"Patient/bad-num\",\"x\":1e400}\n",
+            "{\"reference\":123}\n",
+            "not json\n",
+            "{\"reference\":\"Encounter/e-last\"}",
+        );
+        for chunk_size in [1, 2, 3, 5, 11, 32, 1024] {
+            let mut refs = Vec::new();
+            let mut each = |line: Line| -> Result<(), ()> {
+                if let Line::Text(text) = line {
+                    let text = text.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(text);
+                    let text = String::from_utf8_lossy(text);
+                    if let Ok(ReceiptLine { reference: Some(r) }) =
+                        serde_json::from_str::<ReceiptLine>(&text)
+                    {
+                        refs.push(r);
+                    }
+                }
+                Ok(())
+            };
+            let mut lines = Lines::new(LINE_MAX);
+            for chunk in body.as_bytes().chunks(chunk_size) {
+                lines.push(chunk, &mut each).unwrap();
+            }
+            lines.end(&mut each).unwrap();
+            assert_eq!(
+                refs,
+                [
+                    "Patient/p-1",
+                    "Observation/obs-\u{00E9}-\u{1F600}",
+                    "Patient/dup-2",
+                    "Encounter/e-last",
+                ],
+                "chunk_size={chunk_size}"
+            );
+        }
     }
 }

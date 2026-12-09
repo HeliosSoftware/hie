@@ -1,0 +1,16 @@
+# mutation: settle a bulk record without a receipt of its own
+# scenario: delivery.bulk.settlement
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index dab23e3..0f6eea8 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1374,7 +1374,7 @@ impl FeedRunner {
+                     .and_then(|r| transform::check_resource(r).ok())
+                     .map(|key| fhir::request_url(&key));
+                 match reference {
+-                    Some(r) if references.contains(&r) => {
++                    Some(r) if !references.is_empty() => {
+                         sent.push((*record_id, json!([{"reference": r, "via": "$bulk-submit"}])))
+                     }
+                     _ => missing.push(*record_id),
