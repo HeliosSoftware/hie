@@ -513,10 +513,13 @@ pub(crate) fn object_source_from(
         bail!("feed {}: not an S3 source", feed.id);
     };
     let provider = s3_credentials(feed, credential)?;
-    // Objects of hundreds of megabytes take minutes to fetch.
+    // Objects of hundreds of megabytes take minutes to fetch. Objects are removed
+    // one DELETE at a time: `DeleteObjects`, the default since `object_store`
+    // 0.12, is missing from some S3-compatible stores.
     let mut builder = seed
         .with_bucket_name(bucket)
         .with_credentials(provider.clone())
+        .with_disable_bulk_delete(true)
         .with_client_options(
             object_store::ClientOptions::new().with_timeout(Duration::from_secs(1800)),
         );

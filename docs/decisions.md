@@ -203,7 +203,7 @@ A reprocess with corrected data keeps the original (`original_raw`).
 - `object_store` is already in the HFS dependency set (SQL-on-FHIR uses it), and one trait covers S3, S3-compatible stores (MinIO, through `endpoint`), the local filesystem and an in-memory store, so the same source code is tested in memory and runs against a bucket.
 - Credentials come from the standard AWS environment, like every other AWS tool an operator runs.
 
-**Version:** `object_store` 0.14 (0.11 pulled a `quick-xml` with open advisories). SQS requests are signed with its `AwsAuthorizer`, which works on the crate's own request type: a copy of the request is signed and its headers are moved onto the one that is sent. The crate's HTTP client is `reqwest` 0.13 and sits next to the engine's 0.12.
+**Version:** `object_store` 0.14 (0.11 pulled a `quick-xml` with open advisories). SQS requests are signed with its `AwsAuthorizer`, which works on the crate's own request type: a copy of the request is signed and its headers are moved onto the one that is sent. The crate's HTTP client is `reqwest` 0.13 and sits next to the engine's 0.12. Since 0.12 the crate removes S3 objects with `DeleteObjects` by default; the engine turns that off and sends one `DELETE` per object, which every S3-compatible store has.
 
 **Not yet verified:** The source has not been run against a real bucket; the object-store path is covered by the in-memory tests. That is the first thing to do once a bucket exists.
 
