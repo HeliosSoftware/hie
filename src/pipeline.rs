@@ -83,7 +83,7 @@ fn zip_listing(
         if entry.is_dir() {
             continue;
         }
-        let path = entry.name().to_string();
+        let path = entry.name()?.to_string();
         let base = path.rsplit('/').next().unwrap_or(&path);
         if base.starts_with('.') || path.starts_with("__MACOSX") {
             continue;

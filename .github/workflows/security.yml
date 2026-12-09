@@ -1,0 +1,145 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # New advisories appear without any change to this repository.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+# GitHub-hosted runners, unlike ci.yml: these jobs need a local Docker and no
+# secrets, so they also run on pull requests from forks and from Dependabot.
+jobs:
+  trivy-config:
+    name: Dockerfile check (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned by commit: this action's tags were hijacked in March 2026.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: Dockerfile
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          output: trivy.txt
+      - name: Report
+        if: always()
+        run: |
+          touch trivy.txt
+          cat trivy.txt
+          { echo '### Trivy: Dockerfile (HIGH, CRITICAL)'; echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  trivy-fs:
+    name: Rust dependencies (Trivy, report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: Cargo.lock
+          scanners: vuln
+          exit-code: "0"
+          output: trivy.txt
+      - name: Report
+        run: |
+          cat trivy.txt
+          { echo '### Trivy: Cargo.lock'; echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # RustSec advisories, some of which Trivy does not report.
+  cargo-audit:
+    name: Rust dependencies (cargo audit, report only)
+    runs-on: ubuntu-latest
+    env:
+      # Dependabot does not bump this pin: update the version and the hash by hand.
+      CARGO_AUDIT_VERSION: 0.22.2
+      CARGO_AUDIT_SHA256: 7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install cargo-audit
+        run: |
+          cd "$RUNNER_TEMP"
+          name="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
+          curl -fsSL -o cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  cargo-audit.tgz" | sha256sum -c -
+          tar -xzf cargo-audit.tgz
+          echo "CARGO_AUDIT=$RUNNER_TEMP/$name/cargo-audit" >> "$GITHUB_ENV"
+      - name: Report
+        run: |
+          # The exit code is the same for "advisories found" and "the audit failed",
+          # so the report itself must show that the audit ran.
+          "$CARGO_AUDIT" audit --json > audit.json || true
+          if ! jq -e '(.vulnerabilities.count|type=="number") and (.lockfile["dependency-count"]>0)' audit.json > /dev/null; then
+            echo "::error::cargo audit did not produce a report"
+            cat audit.json
+            exit 1
+          fi
+          {
+            echo '### cargo audit: Cargo.lock'
+            echo
+            echo "$(jq '.vulnerabilities.count' audit.json) vulnerabilities in $(jq '.lockfile["dependency-count"]' audit.json) crates."
+            echo
+            echo '| Advisory | Crate | Version | Fixed in | Title |'
+            echo '|---|---|---|---|---|'
+            jq -r '.vulnerabilities.list[]
+              | [.advisory.id, .package.name, .package.version, (.versions.patched | join(", ")), .advisory.title]
+              | map(gsub("\\|"; "\\|"))
+              | "| " + join(" | ") + " |"' audit.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The smoke test can fail the job; the Trivy scan only reports.
+  trivy-image:
+    name: Container image (smoke test, Trivy report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          # Fresh apt packages over the pinned base images: a cached layer
+          # would report findings that a new build no longer has.
+          pull: true
+          tags: hie:scan
+      # The same check as ci.yml's image job, which those pull requests skip.
+      - name: Smoke test
+        run: .github/scripts/image-smoke.sh hie:scan "scan-${{ github.run_id }}"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: hie:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+          output: trivy.txt
+      - name: Report
+        run: |
+          cat trivy.txt
+          # A step summary is limited to 1 MiB; the full report is in the log.
+          { echo '### Trivy: container image (HIGH, CRITICAL)'; echo '```'; head -c 900000 trivy.txt; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  hadolint:
+    name: Hadolint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+          config: .hadolint.yaml
+          failure-threshold: warning
+          output-file: hadolint.txt
+      - name: Report
+        if: always()
+        run: |
+          # The action runs in a container and leaves the file owned by root: read it only.
+          { echo '### Hadolint'; echo '```'; cat hadolint.txt 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
