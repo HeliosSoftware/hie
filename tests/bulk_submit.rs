@@ -2713,7 +2713,7 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
     let expected = snapshot(&db_old);
 
     // --- New Stage C streaming inline-preflight path over ObjectSource (S3) ---
-    use object_store::ObjectStore as _;
+    use object_store::ObjectStoreExt as _;
     #[derive(Debug)]
     struct TransientFailSigner;
     impl object_store::signer::Signer for TransientFailSigner {
