@@ -1,0 +1,15 @@
+# mutation: serve objects staged in the store from the engine instead of handing them over pre-signed
+# scenario: delivery.bulk.objects.store_staged
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1107,7 +1107,7 @@
+             for file in &files {
+                 let url = match (file.origin.as_deref(), &file.source_key) {
+                     // A file the engine keeps or reads from disk is served by it.
+-                    (Some("staged" | "local"), _) | (_, None) => {
++                    (Some("staged" | "local" | "store"), _) | (_, None) => {
+                         bulk.file_url(&token, file.file_id)
+                     }
+                     // A store object is always read from its store, never served by

@@ -6,6 +6,13 @@ rust-version = "1.90"
 description = "Helios Integration Engine (working name): feeds, transforms and monitored delivery into HFS"
 publish = false
 
+# hie-verify (verify/) is a workspace member with no dependency on this crate.
+# `default-members` keeps plain `cargo build`, `cargo test` and release builds
+# to the engine alone.
+[workspace]
+members = [".", "verify"]
+default-members = ["."]
+
 [lib]
 name = "hie"
 path = "src/lib.rs"

@@ -1,0 +1,1823 @@
+# The capability catalog: every public capability of HIE, the profiles it must
+# be proven in, and the named assertions that prove it. `cargo verify coverage
+# --strict` fails when a capability has no executed passing assertion in a
+# required profile, and when the engine declares something (a route, an event
+# kind, a metric, ...) that no entry `covers`.
+#
+# Fields: id, summary, profiles, assertions, covers, supersedes (tests/ files).
+# Capability ids start with their scenario group (`sources.`, `delivery.`, ...).
+# Each group keeps its entries between its own markers.
+
+# ==== group: core ====
+
+[[capability]]
+id = "api.health"
+summary = "GET /health: status, service, version, uptime, timestamps, secrets backend and key id; open without a token"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["api.health.status_ok", "api.health.service", "api.health.fields", "api.health.secrets_backend"]
+covers = ["route:GET /health"]
+
+[[capability]]
+id = "delivery.rest.batch"
+summary = "REST delivery: batch Bundles of PUT entries, one per record"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.load_done", "delivery.rest.all_sent", "delivery.rest.one_batch", "delivery.rest.put_entries", "delivery.rest.ledger"]
+covers = ["delivery_method:rest"]
+supersedes = ["tests/pipeline.rs"]
+
+# The published image (profile `container`, `--image <tag>`).
+
+[[capability]]
+id = "container.image"
+summary = "the image bakes hie_runtime/ with its pin, python3 3.9+, transforms and sources, checks its shipped configuration, and reports its version"
+profiles = ["container"]
+assertions = ["container.image.runtime_baked", "container.image.python3", "container.image.check_baked", "container.image.version"]
+
+[[capability]]
+id = "container.serve"
+summary = "behind a published port the container serves the API, runs transforms with its own python3 and delivers to HFS, writing its store in the mounted work directory"
+profiles = ["container"]
+assertions = ["container.serve.health", "container.serve.delivered", "container.serve.ledger", "container.serve.store_written"]
+
+[[capability]]
+id = "container.restart"
+summary = "a restarted container keeps its store: loads listed, a file taken before recognised as a duplicate, nothing sent again"
+profiles = ["container"]
+assertions = ["container.restart.loads_kept", "container.restart.duplicate_known", "container.restart.no_resend"]
+
+[[capability]]
+id = "container.lifecycle"
+summary = "the engine runs as PID 1, stops on SIGTERM with exit 0 within 10 s, and leaves no worker run directory"
+profiles = ["container"]
+assertions = ["container.stop.pid1_is_hie", "container.stop.worker_seen", "container.stop.exit_zero", "container.stop.bounded", "container.stop.no_worker_dirs"]
+
+[[capability]]
+id = "container.mounts"
+summary = "HIE_SECRET_KEY_FILE names a mounted key: credentials sealed with it survive a restart and no automatic key is written next to the store"
+profiles = ["container"]
+assertions = ["container.mounts.key_in_use", "container.mounts.secret_stored", "container.mounts.same_key", "container.mounts.secret_readable", "container.mounts.no_auto_key"]
+
+[[capability]]
+id = "container.bulk_callback"
+summary = "$bulk-submit from the container: the manifest URL names the published public_url, a consumer on another network fetches the manifest and files there, and the records settle"
+profiles = ["container"]
+assertions = ["container.bulk.manifest_url_public", "container.bulk.consumer_fetched", "container.bulk.settled"]
+
+# ==== end group: core ====
+
+# ==== group: sources ====
+# Declarations to cover: source_type:{folder,s3,fhir_server,database,mllp,manifest},
+# format:{csv,ndjson,fhir_bundle,fhir,hl7v2}, fhir_auth:{bearer,client_credentials},
+# alert_kind:{listener,unreadable_file}, route:POST /api/sources/test, env:AWS_*.
+
+[[capability]]
+id = "sources.folder.discovery"
+summary = "Folder sources: a one-star pattern in the folder itself, min_file_age, archive folders (processed/ or archive:), a missing or wrong path, '..' and symlinks"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.folder.check_found", "sources.folder.pattern_taken", "sources.folder.pattern_loads", "sources.folder.others_left", "sources.folder.young_file_waits", "sources.folder.old_file_taken", "sources.folder.archived_default", "sources.folder.archived_custom", "sources.folder.inbox_emptied", "sources.folder.duplicate_recorded", "sources.folder.duplicate_archived", "sources.folder.missing_created", "sources.folder.unavailable_fails", "sources.folder.unavailable_recovers", "sources.folder.dotdot_resolved", "sources.folder.symlinked_folder_read", "sources.folder.symlinked_file_content", "sources.folder.symlink_archived_target_kept"]
+covers = ["source_type:folder"]
+
+[[capability]]
+id = "sources.folder.connection_test"
+summary = "POST /api/sources/test lists a source once (reachable, objects, newest) and registers nothing; a definition that breaks the rules is refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.test.folder_reachable", "sources.test.folder_fields", "sources.test.full_definition", "sources.test.folder_unreachable", "sources.test.invalid_refused", "sources.test.registers_nothing"]
+covers = ["route:POST /api/sources/test"]
+
+[[capability]]
+id = "sources.format.csv"
+summary = "format csv: quoting, multi-line fields, trimmed cells, ragged rows, BOM and UTF-16 text, a header with no rows"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.csv.counts", "sources.csv.cells", "sources.csv.line_numbers", "sources.csv.ragged_row_parse", "sources.csv.bom_stripped", "sources.csv.utf16_read", "sources.csv.not_utf8_unreadable", "sources.alert.unreadable_file_raised", "sources.csv.unreadable_archived", "sources.csv.header_only", "sources.csv.header_only_nothing_sent"]
+covers = ["format:csv"]
+
+[[capability]]
+id = "sources.format.ndjson"
+summary = "format ndjson (and JSONL): one resource per line, blank lines skipped, a line that is not an object rejected by line"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.ndjson.jsonl_read", "sources.ndjson.lines", "sources.ndjson.parse_rejections", "sources.ndjson.delivered"]
+covers = ["format:ndjson"]
+
+[[capability]]
+id = "sources.format.fhir_bundle"
+summary = "format fhir_bundle: one record per entry with urn:uuid references rewritten, a single resource is one record"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.bundle.entries", "sources.bundle.urn_uuid_rewritten", "sources.bundle.unknown_reference_kept", "sources.bundle.single_resource", "sources.bundle.no_resource_type_unreadable"]
+covers = ["format:fhir_bundle"]
+
+[[capability]]
+id = "sources.format.hl7v2"
+summary = "format hl7v2: one record per MSH whatever the segment ends, parsed for the transform"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.hl7v2.messages_per_file", "sources.hl7v2.record_shape", "sources.hl7v2.record_lines", "sources.hl7v2.patients_delivered", "sources.hl7v2.no_msh_rejected"]
+covers = ["format:hl7v2"]
+
+[[capability]]
+id = "sources.format.fhir"
+summary = "format fhir: each file read by its extension, duplicates only under a name read the same way, passthrough transform only, refused definitions stop the engine at start"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir.read_by_extension", "sources.fhir.loose_manifest_no_rows", "sources.fhir.foreign_extension_unreadable", "sources.fhir.ndjson_as_json_unreadable", "sources.fhir.alerts_only_for_unreadable", "sources.fhir.all_archived", "sources.fhir.bundle_reference_rewritten", "sources.fhir.refused_extension_first", "sources.fhir.same_bytes_read_under_reading_name", "sources.fhir.same_reader_is_duplicate", "sources.fhir.dedupe_delivered_once", "sources.fhir.other_transform_refused", "sources.fhir.source_objects_refused", "sources.fhir.passthrough_bulk_accepted", "sources.fhir.refusals_wrote_nothing", "sources.fhir.file_refused_check", "sources.fhir.file_refused_run", "sources.zip.fhir_entries", "sources.zip.fhir_delivered", "sources.zip.fhir_no_alert"]
+covers = ["format:fhir"]
+
+[[capability]]
+id = "sources.alert.unreadable_file"
+summary = "A file or zip that cannot be read is unreadable, raises an unreadable_file alert and is archived"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.csv.bom_stripped", "sources.csv.utf16_read", "sources.csv.not_utf8_unreadable", "sources.alert.unreadable_file_raised", "sources.csv.unreadable_archived", "sources.fhir.read_by_extension", "sources.fhir.loose_manifest_no_rows", "sources.fhir.foreign_extension_unreadable", "sources.fhir.ndjson_as_json_unreadable", "sources.fhir.alerts_only_for_unreadable", "sources.fhir.all_archived", "sources.fhir.bundle_reference_rewritten", "sources.zip.broken_unreadable", "sources.zip.broken_alert", "sources.zip.broken_archived"]
+covers = ["alert_kind:unreadable_file"]
+
+[[capability]]
+id = "sources.alert.listener"
+summary = "An MLLP port that cannot be bound raises a listener alert and is tried again"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.mllp.listening", "sources.alert.listener_raised", "sources.mllp.listener_retried"]
+covers = ["alert_kind:listener"]
+
+[[capability]]
+id = "sources.zip"
+summary = "Zip drops on folder and S3 sources: entries are loads, others skipped, duplicates by zip and by entry, a broken zip is unreadable, a zipped FHIR export"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.zip.entries_found", "sources.zip.container_done", "sources.zip.entry_records", "sources.zip.archived", "sources.zip.same_zip_duplicate", "sources.zip.entry_duplicate", "sources.zip.loose_copy_of_entry_duplicate", "sources.zip.broken_unreadable", "sources.zip.broken_alert", "sources.zip.broken_archived", "sources.zip.fhir_entries", "sources.zip.fhir_delivered", "sources.zip.fhir_no_alert", "sources.s3.zip_entries", "sources.s3.zip_archived", "sources.s3.zip_read_only_untouched"]
+supersedes = ["tests/zip_drop.rs"]
+
+[[capability]]
+id = "sources.s3.credentialed"
+summary = "S3 sources signed with a stored credential (SigV4): prefix and pattern, archive by copy and delete, credential revisions, objects gone or refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.taken", "sources.s3.archived", "sources.s3.archived_by_copy", "sources.s3.every_request_signed", "sources.s3.rows_delivered", "sources.s3.refused_key_fails_listing", "sources.s3.refused_key_seen", "sources.s3.new_revision_next_pass", "sources.s3.signed_with_new_revision", "sources.s3.credential_metadata", "sources.s3.zip_entries", "sources.s3.zip_archived", "sources.s3.zip_read_only_untouched", "sources.s3.gone_object_skipped", "sources.s3.gone_object_taken_later", "sources.s3.refused_fetch_fails", "sources.s3.refused_fetch_recovers"]
+covers = ["source_type:s3"]
+supersedes = ["tests/object_source.rs"]
+
+[[capability]]
+id = "sources.s3.anonymous"
+summary = "Anonymous S3 sources send no signature; read-only they write nothing, writable they archive unsigned; no secret store needed"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["sources.s3.anonymous_unsigned", "sources.s3.anonymous_read_only_untouched", "sources.s3.anonymous_archived", "sources.s3.anonymous_delivered"]
+
+[[capability]]
+id = "sources.s3.read_only"
+summary = "Read-only S3 sources write nothing, skip what they took by name and size, and record nothing for the same content under a new name"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.read_only_taken", "sources.s3.read_only_known_skipped", "sources.s3.read_only_same_content_not_recorded", "sources.s3.read_only_new_taken", "sources.s3.read_only_writes_nothing", "sources.s3.zip_entries", "sources.s3.zip_archived", "sources.s3.zip_read_only_untouched"]
+
+[[capability]]
+id = "sources.s3.routing_env"
+summary = "Region and endpoint from AWS_REGION, AWS_DEFAULT_REGION, AWS_ENDPOINT_URL, AWS_ENDPOINT and AWS_VIRTUAL_HOSTED_STYLE_REQUEST, an empty or blank one counting as unset; a source's own values win"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.default_region", "sources.s3.aws_region_first", "sources.s3.default_region_fallback", "sources.s3.source_region_wins", "sources.s3.source_endpoint_path_style", "sources.s3.endpoint_url_wins", "sources.s3.endpoint_fallback", "sources.s3.env_http_endpoint_refused", "sources.s3.empty_routing_value_unset"]
+covers = ["env:AWS_REGION", "env:AWS_DEFAULT_REGION", "env:AWS_ENDPOINT_URL", "env:AWS_ENDPOINT", "env:AWS_VIRTUAL_HOSTED_STYLE_REQUEST"]
+
+[[capability]]
+id = "sources.s3.ambient_keys_ignored"
+summary = "Ambient AWS credential variables are named in a warning and never read"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.ambient_keys_named", "sources.s3.stored_key_signs", "sources.s3.no_ambient_token_or_signature"]
+covers = ["env:AWS_ACCESS_KEY_ID", "env:AWS_SECRET_ACCESS_KEY", "env:AWS_SESSION_TOKEN", "env:AWS_PROFILE", "env:AWS_WEB_IDENTITY_TOKEN_FILE", "env:AWS_ROLE_ARN", "env:AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"]
+
+[[capability]]
+id = "sources.s3.definition"
+summary = "An S3 definition names exactly one of credential and anonymous, a queue only with credentials, relist_seconds of at least 1; refusals write nothing, a source file that breaks them stops hie check"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["sources.s3.definition_refusals", "sources.s3.unknown_credential_refused", "sources.s3.anonymous_needs_no_secret_store", "sources.s3.refusals_wrote_nothing", "sources.s3.file_refused_check"]
+
+[[capability]]
+id = "sources.s3.secrets_unavailable"
+summary = "Without a secret store, testing a credentialed S3 source answers 503 secrets_unavailable"
+profiles = ["no-secrets"]
+assertions = ["sources.s3.no_secrets_test_unavailable"]
+
+[[capability]]
+id = "sources.sqs"
+summary = "SQS notifications: only announced objects are taken, noise is deleted at once and announcements once their objects are stored; a pass refused one object takes the others and keeps only that object's announcement; relist_seconds still lists the bucket"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.sqs.listed_at_start", "sources.sqs.announced_taken", "sources.sqs.queue_drained", "sources.sqs.deleted_after_store", "sources.sqs.no_listing_between", "sources.sqs.empty_segment_skipped", "sources.sqs.foreign_untouched", "sources.sqs.queue_signed", "sources.sqs.empty_at_start", "sources.sqs.failed_pass", "sources.sqs.failed_pass_keeps_unfetched", "sources.sqs.failed_object_taken_later", "sources.sqs.lost_event_relisted"]
+supersedes = ["tests/sqs_source.rs"]
+
+[[capability]]
+id = "sources.sqs.redelivery"
+summary = "SQS notifications after a failed pass: the announcement of an object that could not be fetched comes back after its visibility timeout, the object is taken from it without a listing, and the message is deleted only once the object is stored"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_taken", "sources.sqs.redelivered_deleted_after_store", "sources.sqs.failed_pass_message_kept"]
+
+
+[[capability]]
+id = "sources.s3.spool"
+summary = "an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails without taking or skipping the object or deleting its announcement; afterwards it is taken and bulk_dir is left empty"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.spool_failure_holds", "sources.s3.spool_failure_logged", "sources.s3.spool_recovered"]
+[[capability]]
+id = "sources.fhir_server.pull"
+summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, resources sharing one lastUpdated across a max_pages cut all arrive, definition rules"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir_server.load_per_type", "sources.fhir_server.search_shape", "sources.fhir_server.pages_followed", "sources.fhir_server.delivered", "sources.fhir_server.format_ndjson", "sources.fhir_server.next_pass_new_only", "sources.fhir_server.cursor_follows", "sources.fhir_server.since_respected", "sources.fhir_server.cursor_per_pass", "sources.fhir_server.failed_page_fails_pass", "sources.fhir_server.cursor_not_moved", "sources.fhir_server.all_taken_after_failure", "sources.fhir_server.definition_refusals", "sources.fhir_server.refusals_wrote_nothing", "sources.fhir_server.tied_all_arrive"]
+covers = ["source_type:fhir_server"]
+supersedes = ["tests/fhir_server_source.rs"]
+
+[[capability]]
+id = "sources.fhir_server.auth"
+summary = "FHIR-server auth: a bearer token from token_env, or client_credentials with a cached token; a refused token fails the pass"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir_server.bearer_pulled", "sources.fhir_server.bearer_sent", "sources.fhir_server.bearer_env_named_only", "sources.fhir_server.refused_token_fails", "sources.fhir_server.refused_token_logged", "sources.fhir_server.token_request", "sources.fhir_server.token_cached", "sources.fhir_server.token_sent", "sources.fhir_server.refreshed_on_401"]
+covers = ["fhir_auth:bearer", "fhir_auth:client_credentials"]
+
+[[capability]]
+id = "sources.fhir_server.connection_test"
+summary = "Testing a FHIR-server source reads /metadata and counts what waits per type"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.test.fhir_server_counts", "sources.test.fhir_server_requests", "sources.test.fhir_server_summary_count", "sources.test.fhir_server_unreachable"]
+
+[[capability]]
+id = "sources.fhir_server.error_bodies"
+summary = "FHIR-server error bodies that echo the bearer token or the client secret: the failed pass reports a fixed sentence and no API answer carries what was echoed"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.fhir_server.error_pass_fixed_reason", "sources.fhir_server.echo_not_in_api", "sources.fhir_server.echo_not_in_log_or_test"]
+
+[[capability]]
+id = "sources.database"
+summary = "SQL sources (SQLite and PostgreSQL): query past the cursor up to max_runs per pass, one NDJSON load per pass, the cursor moves only past stored rows, definition rules"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.database.load_name", "sources.database.runs_in_one_pass", "sources.database.row_as_record", "sources.database.new_rows_found", "sources.database.cursor_persisted", "sources.database.nothing_past_cursor", "sources.database.max_runs", "sources.database.delivered", "sources.database.shared_cursor_warned", "sources.database.shared_cursor_rows", "sources.database.unreachable_fails", "sources.database.recovers", "sources.test.database_counts", "sources.test.database_query_fails", "sources.database.definition_refusals", "sources.database.refusals_wrote_nothing"]
+covers = ["source_type:database"]
+supersedes = ["tests/database_source.rs"]
+
+[[capability]]
+id = "sources.database.connection_test"
+summary = "Testing a SQL source runs its query once from cursor_start"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.database.unreachable_fails", "sources.database.recovers", "sources.test.database_counts", "sources.test.database_query_fails"]
+
+[[capability]]
+id = "sources.mllp"
+summary = "MLLP sources: spool before AA, AR and AE, framing, duplicates, pause, definition rules, connection test, and a deleted source closes its port"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.mllp.listening", "sources.mllp.ack_aa", "sources.mllp.ack_header", "sources.mllp.spooled_before_ack", "sources.mllp.message_is_load", "sources.mllp.patient_delivered", "sources.mllp.ar_not_hl7", "sources.mllp.ar_not_utf8", "sources.mllp.ae_when_not_stored", "sources.mllp.nothing_spooled_on_ae", "sources.mllp.resend_after_ae", "sources.mllp.only_accepted_loaded", "sources.mllp.fragmented_one_message", "sources.mllp.pipelined_in_order", "sources.mllp.both_acknowledged", "sources.mllp.resend_duplicate", "sources.alert.listener_raised", "sources.mllp.listener_retried", "sources.mllp.paused_still_acks", "sources.mllp.loaded_after_resume", "sources.mllp.definition_refusals", "sources.mllp.refusals_wrote_nothing", "sources.test.mllp_free_port", "sources.test.mllp_port_taken", "sources.test.mllp_bad_listen", "sources.mllp.port_closed_after_delete"]
+covers = ["source_type:mllp"]
+supersedes = ["tests/hl7v2.rs"]
+
+[[capability]]
+id = "sources.mllp.test_running"
+summary = "Testing an MLLP definition on the port a running source holds reports the port cannot be taken and leaves the running listener answering"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.mllp.listening", "sources.test.mllp_held_port_refused", "sources.test.mllp_held_listener_kept", "sources.test.mllp_own_port_not_retried"]
+
+[[capability]]
+id = "sources.manifest"
+summary = "Manifest sources: one canonical definition, ndjson and bulk_submit with no transform, no silence rule, nothing to test; a file that breaks the rules stops hie check"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["sources.manifest.created", "sources.manifest.canonical_file", "sources.manifest.read_back", "sources.manifest.no_silence_rule", "sources.manifest.test_not_supported", "sources.manifest.strict_rules", "sources.manifest.type_change_refused", "sources.manifest.files_left", "sources.manifest.file_refused_check"]
+covers = ["source_type:manifest"]
+
+# ==== end group: sources ====
+
+# ==== group: delivery ====
+# Declarations to cover: delivery_method:bulk_submit, bulk_from:{auto,source_objects,transformed},
+# event:{record.delivered,record.attempt_failed,record.recovered,submission.*},
+# alert_kind:delivery, route:GET /bulk/{token}/manifest.json,
+# route:GET /bulk/{token}/files/{file_id}, route:POST /api/sources/{id}/manifests.
+
+[[capability]]
+id = "delivery.rest.batch_size"
+summary = "REST: batch_size bounds the entries of each batch Bundle"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.batch_size.all_sent", "delivery.rest.batch_size.bounded", "delivery.rest.batch_size.ledger"]
+
+[[capability]]
+id = "delivery.rest.conditional_put"
+summary = "REST: PUT Type/id for a resource with an id, an encoded conditional PUT by identifier otherwise; a repeat updates in place"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.put_urls.sent", "delivery.rest.put_urls.urls", "delivery.rest.put_urls.updated_in_place"]
+
+[[capability]]
+id = "delivery.rest.multi_resource_rows"
+summary = "REST: a row that becomes several resources sends one entry each and is rejected when any entry is"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.multi.counts", "delivery.rest.multi.one_entry_each", "delivery.rest.multi.row_rejected", "delivery.rest.multi.both_responses"]
+
+[[capability]]
+id = "delivery.rest.entry_outcomes"
+summary = "REST: per-entry outcomes; 2xx sent, other 4xx rejected, 429 and 5xx retried, with their record events"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.entries.counts", "delivery.rest.entries.statuses", "delivery.rest.entries.reason", "delivery.rest.entries.only_transient_resent", "delivery.rest.entries.events", "delivery.rest.entries.attempt_failed_detail"]
+covers = ["event:record.delivered", "event:record.attempt_failed", "event:record.recovered"]
+
+[[capability]]
+id = "delivery.rest.whole_batch_refusal"
+summary = "REST: a batch refused whole is sent again record by record without counting an attempt"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.whole.one_by_one", "delivery.rest.whole.lone_rejected", "delivery.rest.whole.others_sent", "delivery.rest.whole.not_an_attempt"]
+
+[[capability]]
+id = "delivery.rest.refusal_statuses"
+summary = "REST: whole-batch 4xx answers reject; 429 and 5xx are retried until sent"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.statuses.refused", "delivery.rest.statuses.transient"]
+
+[[capability]]
+id = "delivery.rest.backoff_alert"
+summary = "REST: exponential backoff up to max_backoff_ms, the delivery alert at alert_after_attempts, cleared on recovery"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.backoff.alert_message", "delivery.rest.backoff.sent", "delivery.rest.backoff.schedule", "delivery.rest.backoff.attempts", "delivery.rest.backoff.recovered_event", "delivery.rest.backoff.one_alert", "delivery.rest.backoff.alert_cleared", "delivery.rest.backoff.destination"]
+covers = ["alert_kind:delivery"]
+
+[[capability]]
+id = "delivery.rest.token_refresh"
+summary = "REST: a 401 drops the engine's token; the retry carries a fresh one"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.token.sent", "delivery.rest.token.fresh_token", "delivery.rest.token.retried_not_rejected"]
+
+[[capability]]
+id = "delivery.rest.replay"
+summary = "REST: a batch applied whose answer was lost is sent again and lands on the same resource"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.lost.sent", "delivery.rest.lost.same_resource", "delivery.rest.lost.events"]
+
+[[capability]]
+id = "delivery.rest.overlap"
+summary = "REST: delivery starts while the transform still runs"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.rest.overlap.sent", "delivery.rest.overlap.first_batch_before_transform_ends"]
+supersedes = ["tests/overlap.rs"]
+
+[[capability]]
+id = "delivery.bulk.source_objects"
+summary = "$bulk-submit of source objects: kick-off parameters, the engine's manifest, preflight, settlement from receipts, archive after them; the engine's token goes to the FHIR base and the status URL's origin only"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.kickoff.parameters", "delivery.bulk.manifest.shape", "delivery.bulk.manifest.file_bytes", "delivery.bulk.file_kept_until_receipts", "delivery.bulk.preflight", "delivery.bulk.settled_counts", "delivery.bulk.receipt_response", "delivery.bulk.archived_after_receipts", "delivery.bulk.events", "delivery.bulk.events_hide_token", "delivery.bulk.same_name.both_loads_sent", "delivery.bulk.receipts_no_bearer_foreign_origin"]
+covers = ["delivery_method:bulk_submit", "bulk_from:source_objects", "event:submission.opened", "event:submission.settled"]
+
+[[capability]]
+id = "delivery.bulk.serving"
+summary = "/bulk/{token}/...: manifests and the engine's own files served while needed; unknown tokens and files answer 404; staged and uploaded copies go after"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.serving.open", "delivery.bulk.serving.after", "delivery.bulk.zip.staged_entries", "delivery.bulk.zip.staged_in_bulk_dir", "delivery.bulk.zip.sent", "delivery.bulk.zip.removed_after_receipts", "delivery.manifest.upload.served_while_open", "delivery.manifest.upload.gone_after"]
+covers = ["route:GET /bulk/{token}/manifest.json", "route:GET /bulk/{token}/files/{file_id}"]
+
+[[capability]]
+id = "delivery.bulk.replay"
+summary = "$bulk-submit: a lost kick-off is resent under the same submissionId and ingested once; a restart resumes polling"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.replay.sent", "delivery.bulk.replay.same_submission", "delivery.bulk.replay.ingested_once", "delivery.bulk.replay.events", "delivery.bulk.restart.sent", "delivery.bulk.restart.one_kickoff"]
+
+[[capability]]
+id = "delivery.bulk.limits"
+summary = "$bulk-submit: manifest_objects_max and bulk_records_max split a drop into several submissions"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects_max.all_sent", "delivery.bulk.objects_max.split", "delivery.bulk.records_max.sent", "delivery.bulk.records_max.split"]
+
+[[capability]]
+id = "delivery.bulk.transformed"
+summary = "$bulk-submit of transformed NDJSON per type, ids derived from identifiers, the source file archived once read, the engine's files removed after"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.transformed.archived_when_read", "delivery.bulk.transformed.ndjson", "delivery.bulk.transformed.derived_ids", "delivery.bulk.transformed.served_while_open", "delivery.bulk.transformed.sent", "delivery.bulk.transformed.removed_after", "delivery.bulk.transformed.bulk_dir_empty"]
+covers = ["bulk_from:transformed"]
+
+[[capability]]
+id = "delivery.bulk.auto"
+summary = "bulk_from auto: source objects for NDJSON with the passthrough, transformed otherwise; fhir refuses source_objects"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.auto.sent", "delivery.bulk.auto.source_objects", "delivery.bulk.auto.transformed", "delivery.bulk.auto.fhir_refuses_source_objects"]
+covers = ["bulk_from:auto"]
+
+[[capability]]
+id = "delivery.bulk.settlement"
+summary = "$bulk-submit settlement: paged status, a busy page restarts the poll, missing receipts reject with HFS's first error, receipt faults retried"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.settlement.no_receipt", "delivery.bulk.settlement.others_sent", "delivery.bulk.settlement.paged", "delivery.bulk.settlement.tallies", "delivery.bulk.receipts.sent", "delivery.bulk.receipts.retried", "delivery.bulk.receipts_streamed.read", "delivery.bulk.receipts_streamed.unreadable_is_missing"]
+
+[[capability]]
+id = "delivery.bulk.stream_preflight"
+summary = "passthrough NDJSON on $bulk-submit is preflighted as it is read: line by line the status, error and raw a whole read gives, a valid line shown by the API as its resource; UTF-8 checked across reads from a folder or a bucket, a file that is not UTF-8 refused as a REST source refuses it, UTF-16 read as a REST source reads it"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.stream.dispositions", "delivery.bulk.stream.same_as_whole", "delivery.bulk.stream.resources_shown", "delivery.bulk.stream.utf8_across_reads", "delivery.bulk.stream.not_utf8_refused_alike", "delivery.bulk.stream.utf16_read"]
+
+[[capability]]
+id = "delivery.bulk.handover_readable"
+summary = "what the engine hands HFS is what HFS reads (each line UTF-8, only whitespace trimmed): a passthrough NDJSON file or zip entry with a UTF-8 byte-order mark, or in UTF-16, from a folder or a bucket, is handed over as a UTF-8 copy without the mark; the loose file is archived when read and the copy removed once the receipts are in"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.handover_readable.none_lost", "delivery.bulk.handover_readable.utf8_handed", "delivery.bulk.handover_readable.copies_removed"]
+
+[[capability]]
+id = "delivery.bulk.stream_memory"
+summary = "a large passthrough NDJSON file on $bulk-submit is taken without the engine's peak memory growing with its parsed size"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.stream_memory.bounded", "delivery.bulk.stream_memory.sent"]
+
+[[capability]]
+id = "delivery.bulk.refusal"
+summary = "$bulk-submit: a refused kick-off rejects the submission's records with submission.refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.refused.records", "delivery.bulk.refused.event", "delivery.bulk.refused.archived"]
+covers = ["event:submission.refused"]
+
+[[capability]]
+id = "delivery.bulk.backoff_alert"
+summary = "$bulk-submit: a transient kick-off failure backs off with submission.attempt_failed and raises then clears the delivery alert"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.backoff.sent", "delivery.bulk.backoff.attempts", "delivery.bulk.backoff.alert_cleared"]
+covers = ["event:submission.attempt_failed"]
+
+[[capability]]
+id = "delivery.bulk.objects.presigned"
+summary = "$bulk-submit of a credentialed bucket's objects: pre-signed GETs valid url_ttl_seconds, read by HFS from the bucket, never served by the engine, no secret or signature leaked, archived after the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects.presigned.manifest_urls", "delivery.bulk.objects.presigned.no_secret_in_url", "delivery.bulk.objects.presigned.read_from_store", "delivery.bulk.objects.presigned.engine_never_serves", "delivery.bulk.objects.presigned.kept_until_receipts", "delivery.bulk.objects.presigned.settled", "delivery.bulk.objects.presigned.archived", "delivery.bulk.objects.presigned.signature_hidden"]
+
+[[capability]]
+id = "delivery.bulk.objects.public"
+summary = "$bulk-submit of an anonymous bucket's objects: public URLs, path style under endpoint with the key encoded once, nothing signed or written, nothing served by the engine"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["delivery.bulk.objects.public.settled", "delivery.bulk.objects.public.urls", "delivery.bulk.objects.public.read_from_bucket", "delivery.bulk.objects.public.unsigned", "delivery.bulk.objects.public.engine_never_serves"]
+
+[[capability]]
+id = "delivery.bulk.objects.store_staged"
+summary = "$bulk-submit of zip entries from a writable, signing bucket: staged in the bucket under {archive_prefix}/unpacked/, handed over pre-signed, cleared from unpacked/ after the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects.store_staged.written", "delivery.bulk.objects.store_staged.presigned", "delivery.bulk.objects.store_staged.engine_keeps_nothing", "delivery.bulk.objects.store_staged.sent", "delivery.bulk.objects.store_staged.cleared_after_receipts"]
+
+[[capability]]
+id = "delivery.bulk.objects.engine_staged"
+summary = "$bulk-submit from a read-only bucket: loose objects pre-signed, zip entries kept under bulk_dir and served by the engine, the bucket untouched, the engine's copies removed after the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.objects.engine_staged.mixed_manifest", "delivery.bulk.objects.engine_staged.served", "delivery.bulk.objects.engine_staged.sent", "delivery.bulk.objects.engine_staged.removed_after_receipts", "delivery.bulk.objects.engine_staged.bucket_untouched"]
+
+[[capability]]
+id = "delivery.bulk.objects.unshareable"
+summary = "$bulk-submit: a refusal is kept with its URLs cut to their origin; a store object retried after its source became a folder is rejected with the reason, never served, without stalling the folder's files"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["delivery.bulk.objects.unshareable.refusal_cut_to_origin", "delivery.bulk.objects.unshareable.refused_once", "delivery.bulk.objects.unshareable.retried", "delivery.bulk.objects.unshareable.rejected", "delivery.bulk.objects.unshareable.never_served", "delivery.bulk.objects.unshareable.not_stalled", "delivery.bulk.objects.unshareable.history"]
+
+[[capability]]
+id = "delivery.bulk.token_refresh"
+summary = "$bulk-submit: a status poll answered 401 drops the token; the next poll carries a fresh one"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.token.sent", "delivery.bulk.token.fresh_token"]
+
+[[capability]]
+id = "delivery.manifest.by_url"
+summary = "Manifests by URL: forwarded unchanged, 201 accepted, settled from the status by type; not retryable, no records"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.by_url.accepted", "delivery.manifest.by_url.kickoff", "delivery.manifest.by_url.settled", "delivery.manifest.by_url.provider_read", "delivery.manifest.by_url.events", "delivery.manifest.by_url.not_retryable", "delivery.manifest.by_url.no_records"]
+covers = ["route:POST /api/sources/{id}/manifests"]
+
+[[capability]]
+id = "delivery.manifest.upload"
+summary = "Manifests uploaded: named by file_name, forwarded as the engine's URL, settled"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.upload.accepted", "delivery.manifest.upload.settled"]
+
+[[capability]]
+id = "delivery.manifest.request_id"
+summary = "Manifests: request_id answers the same load for the same body and conflicts for another"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.request_id.same_load", "delivery.manifest.request_id.conflict", "delivery.manifest.request_id.one_kickoff"]
+
+[[capability]]
+id = "delivery.manifest.refusal"
+summary = "Manifests: a refused kick-off passed through with X-HIE-Refused-By; destination_auth, destination_answer_too_large, destination_unreachable; no load kept"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.refusals.passthrough", "delivery.manifest.refusals.engine_answers", "delivery.manifest.refusals.unreachable", "delivery.manifest.refusals.no_load_kept"]
+
+[[capability]]
+id = "delivery.manifest.lost_kickoff"
+summary = "Manifests: an unanswered kick-off is confirmed by the status, probed when its status is empty, and not received after the grace"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.lost.unconfirmed", "delivery.manifest.lost.settled", "delivery.manifest.not_received.unconfirmed", "delivery.manifest.not_received.still_open", "delivery.manifest.not_received.unreadable", "delivery.manifest.cut.probe", "delivery.manifest.cut.still_open", "delivery.manifest.cut.not_received", "delivery.manifest.empty.settled", "delivery.manifest.empty.answered_no_probe"]
+
+[[capability]]
+id = "delivery.manifest.receipts"
+summary = "Manifests: status pages resumed where a busy page stopped, deletions, failure groups with URLs cut, counts read from receipts, oversized answers"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.receipts.tally", "delivery.manifest.receipts.failure_group", "delivery.manifest.receipts.resumed", "delivery.manifest.count_from_file.counted", "delivery.manifest.oversized.unreadable"]
+
+[[capability]]
+id = "delivery.manifest.backoff_alert"
+summary = "Manifests: a failing status backs off and raises the delivery alert; a receipt file failing five reads in a row is given up"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.poll_faults.alert", "delivery.manifest.poll_faults.settled", "delivery.manifest.poll_faults.recovered", "delivery.manifest.poll_faults.receipts_unreadable"]
+
+[[capability]]
+id = "delivery.manifest.pause"
+summary = "Manifests: a paused source refuses manifests and leaves open loads unpolled until resumed"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.pause.refuses", "delivery.manifest.pause.open_waits", "delivery.manifest.pause.resumed"]
+
+[[capability]]
+id = "delivery.manifest.validation"
+summary = "Manifests: media type, body, manifest, size, unknown and non-manifest sources refused before anything is sent"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.validation.answers", "delivery.manifest.validation.nothing_sent"]
+
+[[capability]]
+id = "delivery.manifest.credential_origin"
+summary = "Manifests: the token goes to the base and the status URL's origin only, hop by hop"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.manifest.credential_origin.foreign_receipts_anonymous", "delivery.manifest.credential_origin.status_origin_bearer", "delivery.manifest.credential_origin.redirect_drops_token"]
+
+[[capability]]
+id = "delivery.stamp.rest"
+summary = "stamp_source on REST: the source tag last, one per system, the rest of meta kept; untaggable resources rejected; never stored"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.stamp.rest.counts", "delivery.stamp.rest.added", "delivery.stamp.rest.replaced_last_rest_kept", "delivery.stamp.rest.untaggable_rejected", "delivery.stamp.rest.not_stored", "delivery.stamp.rest.stamping"]
+
+[[capability]]
+id = "delivery.stamp.bulk"
+summary = "stamp_source on $bulk-submit: transformed lines tagged; source objects and manifest sources report direct_bulk, open then until"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.stamp.bulk.sent", "delivery.stamp.bulk.lines_tagged", "delivery.stamp.bulk.stamping", "delivery.stamp.direct.open", "delivery.stamp.direct.untouched", "delivery.stamp.direct.until", "delivery.stamp.direct.manifest_source"]
+
+[[capability]]
+id = "delivery.stamp.tracking"
+summary = "stamping: untagged deliveries bound untagged_until, kept across a restart that turns the setting on; a new source reads none"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.stamp.tracking.open_until_bound", "delivery.stamp.tracking.off", "delivery.stamp.tracking.off_untagged", "delivery.stamp.tracking.bound_kept", "delivery.stamp.tracking.created", "delivery.stamp.tracking.new_source_none"]
+
+[[capability]]
+id = "delivery.destination.probe"
+summary = "The destination probe: anonymous GET /metadata, only 502-504 and lost or missing connections are unreachable, no redirects, off by setting, forgotten on restart"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.destination.probe.reachable", "delivery.destination.probe.anonymous", "delivery.destination.probe.down", "delivery.destination.probe.up_again", "delivery.destination.off.unknown", "delivery.destination.off.delivery_tells", "delivery.destination.off.restart_forgets", "delivery.destination.off.never_probed"]
+
+[[capability]]
+id = "delivery.destination.failure_classes"
+summary = "The destination probe's classes: 502 and 504, a lost connection, no connection and a timeout are unreachable; 500, 401, 404 and a redirect are answers, the redirect not followed"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.destination.classes.outcomes", "delivery.destination.classes.redirect_not_followed", "delivery.destination.classes.no_connection", "delivery.destination.timeout.sentence"]
+
+# ==== end group: delivery ====
+
+# ==== group: alerts-events ====
+# Declarations to cover: alert_condition:{silence,missing_by,rejected_share,unreachable},
+# alert_kind:rejected_records, env:HIE_ALERT_WEBHOOK_{URL,SECRET}, metric:hie_alerts_total,
+# event:{load.received,load.finished,load.duplicate,load.unreadable,record.rejected},
+# route:{GET,POST /api/alert-rules; GET,PUT,DELETE /api/alert-rules/{id}; GET /api/alerts;
+# GET /api/events; GET /api/checks/{id}; POST /api/sources/{id}/check-now;
+# GET /api/sources/{id}/stats; GET /api/sources/{id}/failures}.
+
+[[capability]]
+id = "alerts.default_rule"
+summary = "A source is born with one silence rule (expect_every, else 2h) at first start or by POST; never on replace or restart; manifests exempt"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.default_rule.one_per_source",
+    "alerts.default_rule.expect_every",
+    "alerts.default_rule.two_hours",
+    "alerts.default_rule.on_post",
+    "alerts.default_rule.not_on_replace",
+    "alerts.default_rule.not_on_restart",
+    "alerts.default_rule.kept_rule_reused",
+    "alerts.default_rule.reborn_new_id",
+    "alerts.default_rule.manifest_exempt",
+]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.rules.api"
+summary = "/api/alert-rules: create, list by source, read, replace, delete; refusals name the problem; ids never reused; zones in the database's spelling"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rules.create_201",
+    "alerts.rules.create_shape",
+    "alerts.rules.created_at_engine",
+    "alerts.rules.get_one",
+    "alerts.rules.list_by_source",
+    "alerts.rules.global",
+    "alerts.rules.put_200",
+    "alerts.rules.put_shape",
+    "alerts.rules.refused_400",
+    "alerts.rules.put_unknown_404",
+    "alerts.rules.get_unknown_404",
+    "alerts.rules.delete_204",
+    "alerts.rules.gone_after_delete",
+    "alerts.rules.id_not_reused",
+]
+covers = [
+    "route:GET /api/alert-rules",
+    "route:POST /api/alert-rules",
+    "route:GET /api/alert-rules/{id}",
+    "route:PUT /api/alert-rules/{id}",
+    "route:DELETE /api/alert-rules/{id}",
+]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.silence"
+summary = "silence fires once after its window without data (fake clock), clears on data, fires again with a new id; counted in hie_alerts_total"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.silence.quiet_within",
+    "alerts.silence.fired",
+    "alerts.silence.once",
+    "alerts.silence.cleared_by_data",
+    "alerts.silence.again_new_id",
+    "alerts.silence.metric",
+]
+covers = ["alert_condition:silence", "metric:hie_alerts_total"]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.missing_by"
+summary = "missing_by on a fake clock: UTC and named zones, local midnight, DST gap and overlap, a deadline pushed past a skipped hour, a skipped day"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.missing_by.quiet_before_deadline",
+    "alerts.missing_by.fired_utc",
+    "alerts.missing_by.once",
+    "alerts.missing_by.cleared_by_file",
+    "alerts.missing_by.no_second_that_day",
+    "alerts.missing_by.tz_spelling",
+    "alerts.missing_by.zone_not_due",
+    "alerts.missing_by.zone_fired",
+    "alerts.missing_by.zone_cleared",
+    "alerts.missing_by.local_midnight_counts",
+    "alerts.missing_by.gap_not_due",
+    "alerts.missing_by.gap_due_at_change",
+    "alerts.missing_by.overlap_not_due",
+    "alerts.missing_by.overlap_first",
+    "alerts.missing_by.pushed_not_due",
+    "alerts.missing_by.pushed_fired",
+    "alerts.missing_by.pushed_cleared",
+    "alerts.missing_by.pushed_once",
+    "alerts.missing_by.skipped_day_quiet",
+    "alerts.missing_by.skipped_day_today_only",
+]
+covers = ["alert_condition:missing_by"]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.rejected_share"
+summary = "rejected_share weighs failing rows among kept ones: fires above, filtered and empty loads neutral, clears within"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rejected_share.fired",
+    "alerts.rejected_share.within_quiet",
+    "alerts.rejected_share.no_fallback",
+    "alerts.rejected_share.empty_loads_neutral",
+    "alerts.rejected_share.cleared_within",
+    "alerts.rejected_share.filtered_left_out",
+    "alerts.rejected_share.metric",
+]
+covers = ["alert_condition:rejected_share"]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.kind.rejected_records"
+summary = "Without a rejected_share rule, a load with failing rows raises one rule-less rejected_records alert naming the first failure"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rejected_records.one_per_load",
+    "alerts.rejected_records.shape",
+    "alerts.rejected_records.no_recipients",
+    "alerts.rejected_records.stays_open",
+    "alerts.rejected_records.metric",
+]
+covers = ["alert_kind:rejected_records"]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "alerts.condition.unreachable"
+summary = "An unreachable rule fires after its attempts and replaces the rule-less fallback; the fallback fires once per outage; recovery clears both"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.unreachable.fired",
+    "alerts.unreachable.replaces_fallback",
+    "alerts.unreachable.delivered_after",
+    "alerts.unreachable.cleared_on_recovery",
+    "alerts.unreachable.fallback_fired",
+    "alerts.unreachable.fallback_once",
+    "alerts.unreachable.fallback_cleared",
+    "alerts.unreachable.next_outage_new",
+    "alerts.unreachable.metric",
+]
+covers = ["alert_condition:unreachable"]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.rules.edits"
+summary = "Turning a rule off, deleting it or changing what it watches ends its open alert in the same request, with cleared events for the channels it fired with"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.rules.channels_change_keeps",
+    "alerts.rules.threshold_change_clears",
+    "alerts.rules.changed_rule_new_alert",
+    "alerts.rules.turned_off_clears",
+    "alerts.rules.source_change_clears",
+    "alerts.rules.delete_clears",
+    "alerts.rules.tz_change_clears",
+    "alerts.rules.tz_change_new_alert",
+    "alerts.rules.cleared_events_by_fired_channels",
+    "alerts.rules.fired_before_cleared",
+]
+supersedes = ["tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.source_delete"
+summary = "Deleting a source clears its open delivery alert with the delete as reason; its rules and rule alerts stay"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.source_delete.204",
+    "alerts.source_delete.delivery_cleared",
+    "alerts.source_delete.rule_alert_stays",
+    "alerts.source_delete.rules_stay",
+]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "alerts.webhook.contract"
+summary = "Each alert change is one POST: headers, HMAC over timestamp.raw-body (or unsigned), the documented body, channels, not_configured, delivery state in /api/alerts"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.webhook.fired_then_cleared",
+    "alerts.webhook.headers",
+    "alerts.webhook.timestamp",
+    "alerts.webhook.hmac",
+    "alerts.webhook.body_members",
+    "alerts.webhook.fired_body",
+    "alerts.webhook.cleared_body",
+    "alerts.webhook.settings_shown",
+    "alerts.webhook.delivery_state",
+    "alerts.webhook.delivery_events",
+    "alerts.webhook.unsigned",
+    "alerts.webhook.rule_less_posted",
+    "alerts.webhook.not_requested",
+    "alerts.webhook.unsigned_shown",
+    "alerts.webhook.not_configured_state",
+    "alerts.webhook.not_configured_shown",
+    "alerts.webhook.secret_without_url_warned",
+]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.env"
+summary = "HIE_ALERT_WEBHOOK_URL and HIE_ALERT_WEBHOOK_SECRET override hie.yaml; the secret is trimmed"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["alerts.webhook.env_url_wins", "alerts.webhook.env_secret_trimmed"]
+covers = ["env:HIE_ALERT_WEBHOOK_URL", "env:HIE_ALERT_WEBHOOK_SECRET"]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.retries"
+summary = "503s and a 500 retried with doubling backoff and the same bytes; six attempts then failed; a 302 is not followed; a lost 2xx is sent again"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.webhook.retried_until_2xx",
+    "alerts.webhook.same_bytes",
+    "alerts.webhook.each_signed",
+    "alerts.webhook.backoff_doubles",
+    "alerts.webhook.cleared_waits_for_fired",
+    "alerts.webhook.retry_state",
+    "alerts.webhook.gave_up",
+    "alerts.webhook.six_attempts",
+    "alerts.webhook.redirect_not_followed",
+    "alerts.webhook.redirect_failed_attempt",
+    "alerts.webhook.lost_answer_resent",
+    "alerts.webhook.lost_answer_state",
+]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.timeout"
+summary = "A receiver silent past 10 s is a timeout; the event is sent again unchanged (slow)"
+profiles = ["sqlite", "postgres"]
+assertions = ["alerts.webhook.timeout_recorded", "alerts.webhook.timeout_bound"]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.parking"
+summary = "An event waits (parked) for the URL it was written for and leaves when it returns, signed with the secret in force then"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.webhook.parked_attempts",
+    "alerts.webhook.parked_not_sent_elsewhere",
+    "alerts.webhook.released_on_return",
+    "alerts.webhook.rotated_secret",
+    "alerts.webhook.delivered_not_parked",
+]
+supersedes = ["tests/alert_webhook.rs"]
+
+[[capability]]
+id = "alerts.webhook.multi_instance"
+summary = "Two instances on one store post each webhook event once"
+profiles = ["postgres"]
+assertions = ["alerts.webhook.once_each"]
+
+[[capability]]
+id = "alerts.list"
+summary = "/api/alerts: newest first, filters, a cursor walk that keeps its place, limit 0..1000, refusals"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "alerts.list.newest_first",
+    "alerts.list.walk",
+    "alerts.list.open_filter",
+    "alerts.list.source_filter",
+    "alerts.list.since",
+    "alerts.list.limit_zero",
+    "alerts.list.refused",
+]
+covers = ["route:GET /api/alerts"]
+supersedes = ["tests/alerts.rs"]
+
+[[capability]]
+id = "events.kinds"
+summary = "Each load step and record outcome is one event, in order: received, rejected (data, filtered), delivered, finished, duplicate, unreadable"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.kinds.fields",
+    "events.kinds.sequence",
+    "events.kinds.finished_detail",
+    "events.kinds.rejected_kinds",
+    "events.kinds.duplicate_of",
+]
+covers = [
+    "event:load.received",
+    "event:load.finished",
+    "event:load.duplicate",
+    "event:load.unreadable",
+    "event:record.rejected",
+]
+supersedes = ["tests/events.rs"]
+
+[[capability]]
+id = "events.walk"
+summary = "/api/events: oldest first, cursor walk, source/kind/family/since filters, a cursor that never moves back, invalid_query refusals"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.walk.empty_log",
+    "events.walk.oldest_first",
+    "events.walk.paged_equals_whole",
+    "events.walk.source_filter",
+    "events.walk.family_filter",
+    "events.walk.kinds_filter",
+    "events.walk.exact_kind",
+    "events.walk.since",
+    "events.walk.cursor_holds",
+    "events.walk.empty_filter_moves",
+    "events.walk.resumes_after_cursor",
+    "events.walk.refused",
+  "events.walk.refusal_not_echoed",
+]
+covers = ["route:GET /api/events"]
+supersedes = ["tests/events.rs"]
+
+[[capability]]
+id = "events.stats.local_days"
+summary = "/stats counts by local day in tz (fake clock), echoes the zone's spelling, shows a skipped date as empty; refuses an unknown zone"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.stats.today",
+    "events.stats.utc_days",
+    "events.stats.zone_days",
+    "events.stats.skipped_date_empty",
+    "events.stats.unknown_tz",
+    "events.stats.unknown_source",
+    "events.stats.tz_twice_plain",
+]
+covers = ["route:GET /api/sources/{id}/stats"]
+
+[[capability]]
+id = "events.failures"
+summary = "/failures: distinct rejected records per local-day window (DST-aware), last 24h, coverage and completeness, refusals"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.failures.utc_windows",
+    "events.failures.last_24h",
+    "events.failures.coverage",
+    "events.failures.zone_windows",
+    "events.failures.plus_sign_zone",
+    "events.failures.short_day",
+    "events.failures.long_day",
+    "events.failures.distinct",
+    "events.failures.refused",
+]
+covers = ["route:GET /api/sources/{id}/failures"]
+
+[[capability]]
+id = "events.retention"
+summary = "Purge at start (fake clock, history 1d): old events, alerts and checks go; enabled rule alerts, open outages and the highest id stay; loads, ids and hie_alerts_total never go back"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.retention.highest_is_rule_less",
+    "events.retention.alerts_kept",
+    "events.retention.events_purged",
+    "events.retention.cursor_valid",
+    "events.retention.check_purged",
+    "events.retention.loads_kept",
+    "events.retention.alerts_total_kept",
+    "events.retention.covered_from",
+    "events.retention.check_id_not_reused",
+    "events.retention.alert_id_not_reused",
+]
+
+[[capability]]
+id = "events.retention.hourly"
+summary = "The purge runs again an hour of real time after the start (elapsed tier)"
+profiles = ["elapsed"]
+assertions = [
+    "events.retention.nothing_at_start",
+    "events.retention.hourly_purge",
+]
+
+[[capability]]
+id = "events.checks"
+summary = "check-now answers 202 with Location; checks read found (paged, duplicates), nothing_new, pending, failed (paused); 404/400/invalid_query; no-store"
+profiles = ["sqlite", "postgres"]
+assertions = [
+    "events.checks.accepted",
+    "events.checks.found",
+    "events.checks.found_files",
+    "events.checks.times",
+    "events.checks.paged",
+    "events.checks.no_store",
+    "events.checks.nothing_new",
+    "events.checks.pending",
+    "events.checks.answered_in_turn",
+    "events.checks.failed_paused",
+    "events.checks.unknown_404",
+    "events.checks.non_integer_400",
+    "events.checks.refused",
+]
+covers = [
+    "route:POST /api/sources/{id}/check-now",
+    "route:GET /api/checks/{id}",
+]
+supersedes = ["tests/check_outcome.rs"]
+
+# ==== end group: alerts-events ====
+
+# ==== group: api-cli ====
+# Declarations to cover: route:{GET,POST /api/sources; GET,PUT,DELETE /api/sources/{id};
+# POST /api/sources/{id}/pause; POST /api/sources/{id}/resume; GET /api/monitoring/status;
+# GET /metrics; GET /api/sources/{id}/files; GET /api/sources/{id}/loads; GET /api/loads;
+# GET /api/loads/{file_id}}, metric:{hie_records,hie_source_paused,
+# hie_source_last_received_timestamp_seconds}, cli:{run,check},
+# env:{HIE_CONFIG,HIE_LOG,HIE_RUNTIME_DIR,HIE_RUNTIME_URL,HIE_INSTANCE_ID}.
+
+[[capability]]
+id = "api.sources.crud"
+summary = "Sources CRUD (GET/POST /api/sources, GET/PUT/DELETE /api/sources/{id}): creation, YAML persistence, conflicts, replacements, kind-change refusal, deletion keeping history"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.sources.empty_list",
+  "api.sources.get_missing_404",
+  "api.sources.invalid_refused",
+  "api.sources.created_201",
+  "api.sources.yaml_written",
+  "api.sources.duplicate_409",
+  "api.sources.get_matches_list",
+  "api.sources.replace_200",
+  "api.sources.replace_id_mismatch_400",
+  "api.sources.replace_kind_change_400",
+  "api.sources.delete_204",
+  "api.sources.history_kept",
+]
+covers = [
+  "route:GET /api/sources",
+  "route:POST /api/sources",
+  "route:GET /api/sources/{id}",
+  "route:PUT /api/sources/{id}",
+  "route:DELETE /api/sources/{id}",
+]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.sources.contact"
+summary = "Source contact field: file loading (plain, numeric, blank, legacy hidden chars), API validation table, persistence across replace, clearing"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.contact.file_loaded",
+  "api.contact.valid_cases",
+  "api.contact.invalid_cases_refused",
+  "api.contact.kept_on_replace",
+  "api.contact.cleared_variants",
+  "api.contact.visible_in_monitoring",
+]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.sources.operations"
+summary = "Per-source pause, resume and connection test (POST /api/sources/{id}/pause, /resume, /api/sources/test)"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.ops.test_folder_empty",
+  "api.ops.test_folder_with_file",
+  "api.ops.test_folder_missing",
+  "api.ops.test_manifest_not_supported",
+  "api.ops.pause_sets_state",
+  "api.ops.paused_ignores_drop",
+  "api.ops.resume_processes_drop",
+  "api.ops.unknown_source_404",
+]
+covers = [
+  "route:POST /api/sources/{id}/pause",
+  "route:POST /api/sources/{id}/resume",
+]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.loads.listing"
+summary = "Global and per-source loads listing (GET /api/loads, /api/sources/{id}/loads and /files alias): ordering, filters, filtered vs failing, query validation, and keyset paging while the set changes"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.loads.files_alias_matches_loads",
+  "api.loads.global_matches_per_source",
+  "api.loads.status_and_source_filters",
+  "api.loads.filtered_not_failing",
+  "api.loads.deleted_source_keeps_name_null_method",
+  "api.loads.query_refusals",
+  "api.loads.paging_stable_on_insert",
+  "api.loads.paging_failed_while_mutating",
+]
+covers = [
+  "route:GET /api/sources/{id}/files",
+  "route:GET /api/sources/{id}/loads",
+  "route:GET /api/loads",
+]
+supersedes = ["tests/loads.rs"]
+
+[[capability]]
+id = "api.loads.detail_retry"
+summary = "Load detail (GET /api/loads/{file_id}) with grouped failures, samples cap, transform_sha256, filtered group, and retry shapes (by reason, all, 404, 409 not_retryable on manifest)"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.loads.detail_shape",
+  "api.loads.detail_grouped_failures",
+  "api.loads.detail_samples_capped_at_3",
+  "api.loads.detail_transform_sha256",
+  "api.loads.detail_missing_404",
+  "api.loads.retry_by_reason_202",
+  "api.loads.retry_all_202",
+  "api.loads.retry_missing_404",
+  "api.loads.retry_manifest_409",
+]
+covers = ["route:GET /api/loads/{file_id}"]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.monitoring.status"
+summary = "Monitoring status (GET /api/monitoring/status) and per-source reports (/stats and /failures): needs_you, last_24h, by_source_type, destination, daily buckets"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.monitoring.initial_all_receiving",
+  "api.monitoring.needs_you_failing_and_paused",
+  "api.monitoring.last_24h_and_by_source_type",
+  "api.monitoring.destination_reachable",
+  "api.monitoring.source_stats_shape",
+  "api.monitoring.source_failures_shape",
+  "api.monitoring.unregistered_type_after_delete",
+]
+covers = ["route:GET /api/monitoring/status"]
+supersedes = ["tests/api.rs"]
+
+[[capability]]
+id = "api.metrics"
+summary = "Prometheus /metrics endpoint consistent with API state: hie_records, hie_source_paused, hie_source_last_received_timestamp_seconds"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.metrics.content_type_and_headers",
+  "api.metrics.records_match_api",
+  "api.metrics.last_received_matches_api",
+  "api.metrics.paused_toggle_matches_api",
+]
+covers = [
+  "route:GET /metrics",
+  "metric:hie_records",
+  "metric:hie_source_paused",
+  "metric:hie_source_last_received_timestamp_seconds",
+]
+
+[[capability]]
+id = "api.routing.errors"
+summary = "Router HTTP error contract: wrong methods on every route return 405 with empty body; unknown paths return 404 with empty body"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.routing.wrong_methods_405_empty",
+  "api.routing.unknown_paths_404_empty",
+]
+
+[[capability]]
+id = "api.store_busy"
+summary = "Store lock contention returns 503 store_busy with Retry-After: 1 and leaves no partial side effects; retrying after release succeeds"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.store_busy.create_503_retry_after",
+  "api.store_busy.check_now_503_retry_after",
+  "api.store_busy.delete_503_retry_after",
+  "api.store_busy.succeeds_after_unlock",
+]
+
+[[capability]]
+id = "cli.run"
+summary = "CLI --help, --version, unknown subcommand refusal, and explicit vs implicit run subcommand"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "cli.help.lists_subcommands",
+  "cli.version.matches_semver",
+  "cli.unknown_subcommand_refused",
+  "cli.run.explicit_serves",
+  "cli.run.implicit_serves_and_delivers",
+]
+covers = ["cli:run"]
+
+[[capability]]
+id = "cli.check"
+summary = "CLI check subcommand: exit codes, summary output, source listing with/without contact, skipped files on no-secrets, and invalid-config/duplicate-id refusals"
+profiles = ["sqlite", "no-secrets"]
+assertions = [
+  "cli.check.valid_exit_0",
+  "cli.check.output_lists_sources_and_contacts",
+  "cli.check.skipped_behavior",
+  "cli.check.missing_config_nonzero",
+  "cli.check.missing_transform_nonzero",
+  "cli.check.duplicate_source_id_nonzero",
+]
+covers = ["cli:check"]
+supersedes = ["tests/check.rs"]
+
+[[capability]]
+id = "cli.config.refusals"
+summary = "Table-driven config refusals: retention, worker, destination probe, delivery keys, misplaced stamp_source, invalid contacts, malformed alerts without leaking URL/secret, manifest and S3 rules"
+profiles = ["sqlite", "no-secrets"]
+assertions = [
+  "cli.config.refusals_all_rejected",
+  "cli.config.alerts_no_canary_leak",
+  "cli.config.valid_alerts_not_printed",
+]
+supersedes = ["tests/check.rs"]
+
+[[capability]]
+id = "cli.retired_runtime"
+summary = "Retired runtime: key in hie.yaml and non-empty (or non-UTF-8) HIE_RUNTIME_URL are refused; unset or blank HIE_RUNTIME_URL is accepted"
+profiles = ["sqlite"]
+assertions = [
+  "cli.retired.yaml_key_refused",
+  "cli.retired.env_url_refused",
+  "cli.retired.env_non_utf8_refused",
+  "cli.retired.env_blank_accepted",
+]
+covers = ["env:HIE_RUNTIME_URL"]
+supersedes = ["tests/check.rs"]
+
+[[capability]]
+id = "cli.env_precedence"
+summary = "Environment variable precedence: HIE_CONFIG vs --config, HIE_DATABASE_URL, HIE_RUNTIME_DIR, HIE_TERMINOLOGY_SERVER/TOKEN, HIE_ALERT_WEBHOOK_URL/SECRET, HIE_INSTANCE_ID, HIE_LOG"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "cli.env.config_vs_flag",
+  "cli.env.database_url_overrides_yaml",
+  "cli.env.runtime_dir_used",
+  "cli.env.terminology_overrides_yaml",
+  "cli.env.instance_id_reflected",
+  "cli.env.log_filter_respected",
+]
+covers = [
+  "env:HIE_CONFIG",
+  "env:HIE_LOG",
+  "env:HIE_RUNTIME_DIR",
+  "env:HIE_INSTANCE_ID",
+]
+
+[[capability]]
+id = "cli.busy_listen"
+summary = "Startup refuses to serve when the configured listen address is already bound"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "cli.busy_listen.exits_nonzero",
+  "cli.busy_listen.reports_bind_error",
+]
+
+[[capability]]
+id = "cli.shipped_examples"
+summary = "Every shipped sources/*.yaml and sources/*.yaml.example passes hie check"
+profiles = ["sqlite", "no-secrets"]
+assertions = [
+  "cli.examples.all_found",
+  "cli.examples.check_exit_0",
+]
+
+# ==== end group: api-cli ====
+
+# ==== group: auth-secrets ====
+# Declarations to cover: scope:{hie/read,hie/manage,hie/transforms,hie/*},
+# env:HIE_AUTH_{ENABLED,JWKS_URL,ISSUER,AUDIENCE,ALGORITHMS,JWKS_MIN_REFRESH_INTERVAL},
+# env:HIE_FHIR_{TOKEN_URL,CLIENT_ID,CLIENT_SECRET,SCOPE}, env:HIE_SECRET_KEY{,_FILE},
+# alert_kind:{credential,definition}, route:{GET,POST /api/secrets; GET,PUT,DELETE /api/secrets/{id}}.
+
+[[capability]]
+id = "auth.off"
+summary = "auth off (HIE_AUTH_ENABLED not true/1) logs a warning and leaves /api open; other values do not switch it on"
+profiles = ["sqlite", "postgres", "no-secrets"]
+assertions = ["auth.off.warning", "auth.off.api_open", "auth.off.only_true_enables"]
+covers = ["env:HIE_AUTH_ENABLED"]
+
+[[capability]]
+id = "auth.bearer.required"
+summary = "with auth on, every /api route answers 401 + WWW-Authenticate: Bearer without a bearer token; /health and /metrics stay open"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.bearer.on_logged", "auth.bearer.routes_found", "auth.bearer.missing_401", "auth.bearer.not_a_bearer_401", "auth.bearer.probes_open", "auth.bearer.valid_token_200"]
+covers = ["env:HIE_AUTH_ENABLED", "env:HIE_AUTH_JWKS_URL", "env:HIE_AUTH_ISSUER"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.scope.matrix"
+summary = "every /api route x every scope: read for reads, transforms for PUT /api/transforms/*, manage for the rest and all of /api/secrets; hie/* grants all; refusals are 403 with required"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.scope.refused_403_required", "auth.scope.granted_passes"]
+covers = ["scope:hie/read", "scope:hie/manage", "scope:hie/transforms", "scope:hie/*"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.scope.no_side_effects"
+summary = "a 403 changes nothing: sources, transforms, alert rules, credentials and files are the same after every refusal"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.scope.setup_secret", "auth.scope.refusals_change_nothing"]
+covers = []
+
+[[capability]]
+id = "auth.scope.claims"
+summary = "scopes come from scope, scp (string or array) and roles, merged; values that are not strings are ignored"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.scope.claims_read", "auth.scope.non_strings_ignored"]
+covers = []
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.token.checks"
+summary = "issuer, audience (only when HIE_AUTH_AUDIENCE is set), expiry, not-before, kid and signature are checked; any failure is 401"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.token.valid_accepted", "auth.token.invalid_401", "auth.token.audience_optional"]
+covers = ["env:HIE_AUTH_ISSUER", "env:HIE_AUTH_AUDIENCE"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.token.algorithms"
+summary = "RS256/RS384/ES256/ES384 by default; HIE_AUTH_ALGORITHMS narrows the list"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.token.default_algorithms", "auth.token.algorithms_narrowed"]
+covers = ["env:HIE_AUTH_ALGORITHMS"]
+
+[[capability]]
+id = "auth.jwks.rotation"
+summary = "the JWKS is fetched at start and again for an unknown kid; a rotated-in key works, a retired one is refused"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.jwks.fetched_at_start", "auth.jwks.old_key_works", "auth.jwks.new_key_after_refresh", "auth.jwks.refetched_on_unknown_kid", "auth.jwks.unknown_kid_401", "auth.jwks.retired_key_401", "auth.jwks.next_key_still_works"]
+covers = ["env:HIE_AUTH_JWKS_URL"]
+
+[[capability]]
+id = "auth.jwks.min_refresh"
+summary = "unknown kids do not refetch the JWKS more often than HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.jwks.rate_limited_401", "auth.jwks.no_refetch_within_interval", "auth.jwks.cached_key_still_works"]
+covers = ["env:HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL"]
+
+[[capability]]
+id = "auth.jwks.refresh"
+summary = "the JWKS is refreshed in the background before its max-age runs out"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.jwks.background_refresh", "auth.jwks.rotated_in_background"]
+covers = []
+
+[[capability]]
+id = "auth.startup"
+summary = "auth on with a missing JWKS URL or issuer, an empty algorithm list or an unreachable JWKS refuses the start"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.startup.refused"]
+covers = ["env:HIE_AUTH_JWKS_URL", "env:HIE_AUTH_ISSUER", "env:HIE_AUTH_ALGORITHMS"]
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.pause.subject"
+summary = "a pause records the token's subject unless the body names who paused"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.pause.subject_recorded", "auth.pause.body_wins", "auth.pause.resume_needs_token"]
+covers = []
+supersedes = ["tests/auth.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.settings"
+summary = "HIE_FHIR_TOKEN_URL/CLIENT_ID/CLIENT_SECRET set in part (or blank) refuse the start, naming what is missing"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.partial_refused"]
+covers = ["env:HIE_FHIR_TOKEN_URL", "env:HIE_FHIR_CLIENT_ID", "env:HIE_FHIR_CLIENT_SECRET"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.startup"
+summary = "the engine fetches a token at start and refuses to start when it is refused or unreachable; without the settings it calls HFS anonymously and says so"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.wrong_secret_refused", "auth.hfs_identity.unreachable_refused", "auth.hfs_identity.anonymous_warned", "auth.hfs_identity.anonymous_no_authorization", "auth.hfs_identity.echo_not_in_refusal"]
+covers = ["env:HIE_FHIR_TOKEN_URL", "env:HIE_FHIR_CLIENT_ID", "env:HIE_FHIR_CLIENT_SECRET"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.caching"
+summary = "one client-credentials token (with HIE_FHIR_SCOPE) is reused while it has more than a minute left"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.token_form", "auth.hfs_identity.one_token", "auth.hfs_identity.token_reused"]
+covers = ["env:HIE_FHIR_SCOPE"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.renewal"
+summary = "a token close to expiry is renewed before use; without HIE_FHIR_SCOPE no scope is asked for"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.renewed_before_expiry", "auth.hfs_identity.no_scope_when_unset"]
+covers = ["env:HIE_FHIR_SCOPE"]
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.discard"
+summary = "HFS answering 401 or 403 discards the cached token; the retry uses a fresh one and nothing is lost"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.refused_token_discarded", "auth.hfs_identity.fresh_token_used", "auth.hfs_identity.all_delivered"]
+covers = []
+supersedes = ["tests/hfs_credentials.rs"]
+
+[[capability]]
+id = "auth.hfs_identity.outage"
+summary = "a token endpoint outage holds the data, retries and alerts; when it is back the data goes out with issued tokens and the alert clears"
+profiles = ["sqlite", "postgres"]
+assertions = ["auth.hfs_identity.outage_alert", "auth.hfs_identity.outage_retried", "auth.hfs_identity.nothing_without_token", "auth.hfs_identity.data_waits", "auth.hfs_identity.delivered_after_outage", "auth.hfs_identity.outage_cleared", "auth.hfs_identity.batches_carry_issued_tokens", "auth.hfs_identity.echo_not_logged"]
+covers = []
+
+[[capability]]
+id = "secrets.crud"
+summary = "credentials are created (201), listed by name, read, replaced (a new revision) and deleted (204); answers carry metadata and a hint, never the value"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.crud.created_201", "secrets.crud.no_value", "secrets.crud.id_shape", "secrets.crud.meta", "secrets.crud.listed_by_name", "secrets.crud.get_equals_created", "secrets.crud.replace_new_revision", "secrets.crud.short_hint", "secrets.crud.unknown_404", "secrets.crud.deleted_204", "secrets.crud.gone_404"]
+covers = ["route:GET /api/secrets", "route:POST /api/secrets", "route:GET /api/secrets/{id}", "route:PUT /api/secrets/{id}", "route:DELETE /api/secrets/{id}"]
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.bodies"
+summary = "strict bodies: unknown members, missing or ill-typed fields and broken value rules are 400 invalid_body with fixed sentences that never repeat the input"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.bodies.refused_400", "secrets.bodies.nothing_stored", "secrets.bodies.replace_refused_400", "secrets.bodies.replace_left_revision"]
+covers = ["route:POST /api/secrets", "route:PUT /api/secrets/{id}"]
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.names"
+summary = "names are 1-64 characters, unique, trimmed, without control characters or the sec_ prefix; a credential reference is an id when it starts with sec_"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.names.accepted", "secrets.names.refused", "secrets.names.reference_by_name", "secrets.names.unknown_id_refused"]
+covers = []
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.used_by"
+summary = "used_by lists the sources naming a credential, across instances on one store; deleting it is 409 secret_in_use until they let go; a missing credential refuses a definition"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.used_by.missing_refused", "secrets.used_by.listed", "secrets.used_by.delete_409", "secrets.used_by.shared_store_lists", "secrets.used_by.other_instance_409", "secrets.used_by.released_on_replace", "secrets.used_by.deletable_after_release"]
+covers = ["route:DELETE /api/secrets/{id}"]
+supersedes = ["tests/secret_refs.rs", "tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.revision"
+summary = "a replaced credential is used from the source's next pass, or at once with check-now"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.revision.first_used", "secrets.revision.new_used_from_next_pass", "secrets.revision.check_now_uses_new"]
+covers = []
+
+[[capability]]
+id = "secrets.key.sources"
+summary = "the key comes from HIE_SECRET_KEY (any base64 spelling) or a key file (HIE_SECRET_KEY_FILE, secrets.key_file); /health shows its one-way id"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.key.health_key_id", "secrets.key.same_key_any_spelling", "secrets.key.file_key_id", "secrets.key.credentials_survive_restart"]
+covers = ["env:HIE_SECRET_KEY", "env:HIE_SECRET_KEY_FILE"]
+supersedes = ["tests/secrets.rs"]
+
+[[capability]]
+id = "secrets.key.auto"
+summary = "a SQLite file store with no key gets data/hie-secrets.key (0600) at the first start and uses it again"
+profiles = ["sqlite"]
+assertions = ["secrets.key.auto_mode_0600", "secrets.key.auto_is_a_key_line", "secrets.key.auto_key_id", "secrets.key.auto_reused", "secrets.key.auto_unchanged"]
+covers = []
+
+[[capability]]
+id = "secrets.key.refusals"
+summary = "a key set in more than one place, or an automatic key file that is a link or readable by others, refuses the start without the key"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.key.ambiguous_refused"]
+covers = ["env:HIE_SECRET_KEY", "env:HIE_SECRET_KEY_FILE"]
+
+[[capability]]
+id = "secrets.sealing"
+summary = "a sealed store refuses another, no, a malformed or an unreadable key, naming both key ids and never the key; the right key opens it"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.sealing.refused_with_ids", "secrets.sealing.key_not_logged", "secrets.sealing.another_key_sentence", "secrets.sealing.right_key_opens"]
+covers = ["env:HIE_SECRET_KEY"]
+
+[[capability]]
+id = "secrets.degraded"
+summary = "an unsealed store without a usable key starts degraded: 503 secrets_unavailable and a credential alert, cleared once the key and credential exist"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.degraded.health", "secrets.degraded.answers_503", "secrets.degraded.credential_alert", "secrets.degraded.recovered", "secrets.degraded.alert_cleared", "secrets.degraded.credential_used_after_fix"]
+covers = ["alert_kind:credential"]
+
+[[capability]]
+id = "secrets.no_backend.api"
+summary = "a build without a secret backend: /health backend none, credential routes 503, credential definitions refused, key variables ignored with a warning"
+profiles = ["no-secrets"]
+assertions = ["secrets.no_backend.health", "secrets.no_backend.routes_503", "secrets.no_backend.definition_refused", "secrets.no_backend.test_503", "secrets.no_backend.anonymous_allowed"]
+covers = []
+supersedes = ["tests/no_backend_startup.rs"]
+
+[[capability]]
+id = "secrets.no_backend.skipped"
+summary = "a build without a secret backend skips credential files: hie check lists them, each instance raises a definition alert, cleared on a clean start"
+profiles = ["no-secrets"]
+assertions = ["secrets.no_backend.check_lists_skipped", "secrets.no_backend.others_start", "secrets.no_backend.definition_alert", "secrets.no_backend.one_alert_per_instance", "secrets.no_backend.cleared_on_clean_start", "secrets.no_backend.one_alert_each", "secrets.no_backend.only_own_cleared"]
+covers = ["alert_kind:definition"]
+supersedes = ["tests/no_backend_startup.rs"]
+
+[[capability]]
+id = "secrets.canary"
+summary = "at trace, a credential's value and the store key reach no answer, log, source file or store byte"
+profiles = ["sqlite", "postgres"]
+assertions = ["secrets.canary.log_at_trace", "secrets.canary.revision_logged", "secrets.canary.key_not_logged", "secrets.canary.swept"]
+covers = []
+supersedes = ["tests/secrets_canary.rs"]
+
+# ==== end group: auth-secrets ====
+
+# ==== group: runtime ====
+# Declarations to cover: route:{GET /api/transforms; GET,PUT /api/transforms/{name};
+# POST /api/transforms/{name}/try; GET /api/records; GET /api/records/{id};
+# POST /api/records/{id}/reprocess; POST /api/loads/{file_id}/retry},
+# event:{load.retried,record.retried}, env:{HIE_TERMINOLOGY_SERVER,HIE_TERMINOLOGY_TOKEN,
+# HIE_DATABASE_URL,HIE_TEST_DATABASE_URL}.
+
+[[capability]]
+id = "ingest.outcomes"
+summary = "Intake outcomes: all six rejection kinds (parse, data, validation, filtered, transform, server) with their reasons, grouped by kind, reason and code with up to three samples; filtered rows rejected but not failing"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.outcomes.load_counts", "ingest.outcomes.kinds_by_line", "ingest.outcomes.reasons", "ingest.outcomes.grouped_with_samples", "ingest.outcomes.filtered_group", "ingest.outcomes.group_code", "ingest.outcomes.rejected_events", "ingest.outcomes.finished_event", "ingest.outcomes.stats_filtered_apart"]
+covers = ["route:GET /api/records", "route:GET /api/records/{id}"]
+
+[[capability]]
+id = "ingest.outcomes_quiet"
+summary = "A load whose rows were all filtered does not fail; a header-only file is a done load with no rows"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.outcomes.filtered_not_failing", "ingest.outcomes.zero_rows", "ingest.outcomes.not_listed_failed", "ingest.outcomes.stats_quiet", "ingest.outcomes.nothing_delivered"]
+
+[[capability]]
+id = "ingest.retry"
+summary = "Retry of a load's rejected rows by reason and in full, with load.retried and record.retried, each row delivered once"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.retry.first_finish", "ingest.retry.by_reason_answer", "ingest.retry.by_reason_effect", "ingest.retry.code_per_row", "ingest.retry.all_answer", "ingest.retry.all_effect", "ingest.retry.nothing_left", "ingest.retry.load_events", "ingest.retry.record_events", "ingest.retry.finished_each_time", "ingest.retry.unknown_load", "ingest.retry.delivered_once_each"]
+covers = ["route:POST /api/loads/{file_id}/retry", "event:load.retried", "event:record.retried"]
+
+[[capability]]
+id = "ingest.reprocess"
+summary = "Reprocess of one record with a corrected raw (the original kept) and without (a sent record run again)"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.reprocess.corrected_answer", "ingest.reprocess.original_kept", "ingest.reprocess.plain_answer", "ingest.reprocess.plain_rerun", "ingest.reprocess.events", "ingest.reprocess.unknown_record"]
+covers = ["route:POST /api/records/{id}/reprocess"]
+
+[[capability]]
+id = "ingest.transform_code"
+summary = "Each record names the SHA-256 of the code that settled it; failure groups split by code after a fix; transforms listed, read and saved through the API"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.code.created", "ingest.code.sha_of_saved_code", "ingest.code.groups_split_by_code", "ingest.code.parse_names_no_code", "ingest.code.listed", "ingest.code.read_back"]
+covers = ["route:GET /api/transforms", "route:GET /api/transforms/{name}", "route:PUT /api/transforms/{name}"]
+
+[[capability]]
+id = "ingest.duplicates"
+summary = "The same bytes twice in one source are a duplicate with no rows; another source takes them; records keep file, file hash, line and original input"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.duplicates.recorded", "ingest.duplicates.other_source_takes_it", "ingest.duplicates.event", "ingest.duplicates.archived", "ingest.duplicates.record_provenance"]
+
+[[capability]]
+id = "ingest.history"
+summary = "A deleted source keeps its loads and events under its id and name; the id created again takes them over, dedupe included"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.history.deleted", "ingest.history.source_gone", "ingest.history.loads_kept", "ingest.history.events_kept", "ingest.history.recreated", "ingest.history.reused_id_lists_them", "ingest.history.counts_carried", "ingest.history.dedupe_across_ids", "ingest.history.new_name", "ingest.history.old_name_kept"]
+
+[[capability]]
+id = "ingest.ack_folder"
+summary = "A folder file is stored before it is archived: a SIGKILL right after it leaves the inbox loses nothing"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.one_load", "ingest.ack.rows_kept", "ingest.ack.archived", "ingest.ack.delivered"]
+
+[[capability]]
+id = "ingest.ack_folder_early"
+summary = "A SIGKILL right after a load is stored: after a restart nothing is lost or loaded twice"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.early_one_load", "ingest.ack.early_duplicates_only", "ingest.ack.early_rows", "ingest.ack.early_delivered"]
+
+[[capability]]
+id = "ingest.ack_mllp"
+summary = "An MLLP message answered AA is stored: a SIGKILL right after the ACK loses nothing"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.mllp_aa", "ingest.ack.mllp_stored", "ingest.ack.mllp_delivered"]
+
+[[capability]]
+id = "ingest.ack_sqs"
+summary = "An SQS message is the acknowledgement of its object: deleted only once the object is stored and archived; a SIGKILL before the archive or the delete brings the object back as a duplicate or the message back to be deleted, never a second load; after the delete nothing comes back"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack_sqs.stored_before_delete", "ingest.ack_sqs.stored_before_archive", "ingest.ack_sqs.stored_before_deleted", "ingest.ack_sqs.no_double_load", "ingest.ack_sqs.rows_delivered_once", "ingest.ack_sqs.redelivered_then_deleted", "ingest.ack_sqs.archived_once_listed", "ingest.ack_sqs.not_redelivered"]
+
+[[capability]]
+id = "ingest.ack_cursor"
+summary = "A database source's cursor moves only once rows are stored: a SIGKILL mid-pass loses no row"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.ack.cursor_no_row_lost", "ingest.ack.cursor_rows_once_or_dup", "ingest.ack.cursor_ledger"]
+
+[[capability]]
+id = "ingest.store_url"
+summary = "HIE_DATABASE_URL puts the store in PostgreSQL, whatever hie.yaml's database says"
+profiles = ["postgres"]
+assertions = ["ingest.store.no_sqlite_file", "ingest.store.rows_in_postgres"]
+covers = ["env:HIE_DATABASE_URL"]
+
+[[capability]]
+id = "ingest.store_selection"
+summary = "A binary configured with a SQLite file keeps it when HIE_TEST_DATABASE_URL is set: a released build does not read that variable"
+profiles = ["postgres"]
+assertions = ["ingest.store_selection.sqlite_file_used", "ingest.store_selection.no_test_schema"]
+covers = ["env:HIE_TEST_DATABASE_URL"]
+
+[[capability]]
+id = "ingest.reopen"
+summary = "A store written by one run of the candidate is read by the next: loads, rows, dedupe and Retry; a $bulk-submit left open settles and records left unsubmitted are submitted"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.reopen.load_kept", "ingest.reopen.rows_kept", "ingest.reopen.dedupe_across", "ingest.reopen.new_load", "ingest.reopen.retry_answer", "ingest.reopen.retry_effect", "ingest.reopen.delivered", "ingest.reopen.bulk_open_settled", "ingest.reopen.bulk_pending_submitted", "ingest.reopen.bulk_new_after", "ingest.reopen.bulk_resources_shown", "ingest.reopen.bulk_one_submission_each"]
+
+[[capability]]
+id = "ingest.upgrade"
+summary = "A store written by an older binary (cargo verify upgrade --from <ref>) is read by the candidate: loads, rows, dedupe and Retry; a $bulk-submit the older binary left open settles, records it left unsubmitted are submitted, and the API shows their resources"
+profiles = ["sqlite", "postgres"]
+assertions = ["ingest.upgrade.load_kept", "ingest.upgrade.rows_kept", "ingest.upgrade.dedupe_across", "ingest.upgrade.new_load", "ingest.upgrade.retry_answer", "ingest.upgrade.retry_effect", "ingest.upgrade.delivered", "ingest.upgrade.bulk_open_settled", "ingest.upgrade.bulk_pending_submitted", "ingest.upgrade.bulk_new_after", "ingest.upgrade.bulk_resources_shown", "ingest.upgrade.bulk_one_submission_each"]
+judged_by = "upgrade"
+
+[[capability]]
+id = "transforms.return_shapes"
+summary = "A transform returns a dict, a list, None or []; DataError, missing identity and exceptions with their traceback tail are rejected with their kind"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.shapes.dict_one", "transforms.shapes.list_many", "transforms.shapes.none_and_empty_filtered", "transforms.errors.data_error", "transforms.errors.missing_identity", "transforms.errors.traceback_tail", "transforms.shapes.delivered"]
+
+[[capability]]
+id = "transforms.bundled"
+summary = "The four bundled transforms (lab_results, fhir_passthrough, hl7_adt_patient, sql_lab_results) on synthetic data, with their rejections"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.bundled.lab_counts", "transforms.bundled.lab_rejections", "transforms.bundled.lab_local_code", "transforms.bundled.passthrough_counts", "transforms.bundled.passthrough_by_id", "transforms.bundled.adt_counts", "transforms.bundled.adt_patients", "transforms.bundled.sql_lab"]
+
+[[capability]]
+id = "transforms.deadline"
+summary = "A record past request_seconds is rejected alone and not retried; its worker and the worker's children are killed; the next record gets a fresh worker"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.limits.deadline_rejected", "transforms.limits.only_that_record", "transforms.limits.fresh_worker", "transforms.limits.group_killed", "transforms.limits.not_retried"]
+
+[[capability]]
+id = "transforms.limits"
+summary = "Memory, file-size and open-file limits end only their record; the rows after them are delivered"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.limits.memory", "transforms.limits.file_size", "transforms.limits.open_files", "transforms.limits.rest_delivered"]
+
+[[capability]]
+id = "transforms.crash"
+summary = "A worker that exits, is killed or cannot write its reply rejects only that record; each next record gets a fresh worker"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.crash.messages", "transforms.crash.fresh_workers", "transforms.crash.only_those"]
+
+[[capability]]
+id = "transforms.startup"
+summary = "A missing interpreter keeps records received and logged; once it exists they are done"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.records_wait", "transforms.startup.recovered"]
+
+[[capability]]
+id = "transforms.startup_import"
+summary = "A transform that cannot be imported keeps its records received; a saved fix sends them"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.import_waits", "transforms.startup.import_recovered"]
+
+[[capability]]
+id = "transforms.startup_pin"
+summary = "A launcher that does not match its pin starts no worker; put back, the records are done"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.pin_refused", "transforms.startup.pin_recovered"]
+
+[[capability]]
+id = "transforms.startup_deadline"
+summary = "A worker not ready within startup_seconds keeps its records received; a faster import sends them"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.startup.handshake_reason", "transforms.startup.handshake_waits", "transforms.startup.handshake_recovered"]
+
+[[capability]]
+id = "transforms.save_in_flight"
+summary = "A transform saved while a record runs: that record keeps the code it ran with, the next runs the new code, each row once"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.save.codes", "transforms.save.ran_once"]
+
+[[capability]]
+id = "transforms.try"
+summary = "/try answers per record (resources, rejections, validation) without a load, delivery, event or tag; at most 100 records; unknown transform 404"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.try.name", "transforms.try.per_record", "transforms.try.no_tag", "transforms.try.over_100", "transforms.try.at_100", "transforms.try.unknown", "transforms.try.ran_in_worker", "transforms.try.nothing_kept"]
+covers = ["route:POST /api/transforms/{name}/try"]
+
+[[capability]]
+id = "transforms.try_cap"
+summary = "At most four tries run at once; a fifth that cannot start within 10 s answers 503 busy"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.try.busy_503", "transforms.try.held_answered"]
+
+[[capability]]
+id = "transforms.environment"
+summary = "The worker's environment is its allowlist: PATH, locale, thread counts of 1 and the terminology variables; nothing else of the engine's"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.env.only_allowlist", "transforms.env.threads_one", "transforms.env.terminology", "transforms.env.no_engine_vars"]
+
+[[capability]]
+id = "transforms.isolation"
+summary = "The worker runs with -I -B -X utf8 in its own process group and empty work directory; writes to stdout by the transform or its children never break the protocol"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.isolation.noise_harmless", "transforms.isolation.flags", "transforms.isolation.work_dir", "transforms.isolation.no_bytecode_written"]
+
+[[capability]]
+id = "transforms.terminology"
+summary = "lookup and translate against a terminology server with its bearer token: display from $lookup, local codes through $translate, unknown codes rejected, answers cached per worker"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.terminology.counts", "transforms.terminology.lookup_display", "transforms.terminology.translated", "transforms.terminology.unknown_rejected", "transforms.terminology.cached", "transforms.terminology.token"]
+covers = ["env:HIE_TERMINOLOGY_TOKEN"]
+
+[[capability]]
+id = "transforms.terminology_transient"
+summary = "A terminology server that cannot be used makes the row wait (transient, one attempt_failed event), and the row is sent once it is back"
+profiles = ["sqlite", "postgres"]
+assertions = ["transforms.terminology.row_waits", "transforms.terminology.one_event", "transforms.terminology.recovered", "transforms.terminology.no_rejection"]
+covers = ["env:HIE_TERMINOLOGY_SERVER"]
+
+[[capability]]
+id = "lifecycle.clean_stop"
+summary = "SIGTERM and SIGINT while a record runs: exit 0 within 10 s, workers and run directories gone, the record kept and done after a restart"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.stop.exit_clean", "lifecycle.stop.no_processes", "lifecycle.stop.run_dirs_removed", "lifecycle.stop.record_kept", "lifecycle.stop.done_after_restart", "lifecycle.stop.ran_again"]
+
+[[capability]]
+id = "lifecycle.kill_recovery"
+summary = "SIGKILL while HFS holds a batch: after a restart every row is delivered and each resource created once"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill.no_loss", "lifecycle.kill.created_once"]
+
+[[capability]]
+id = "lifecycle.kill_bulk"
+summary = "SIGKILL at each step of a $bulk-submit (kick-off taken by HFS or not, status URL asked for, status poll): after a restart HFS ingests the drop once under one submissionId and the load settles from the receipts"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill_bulk.taken_before_kill", "lifecycle.kill_bulk.accepted_before_kill", "lifecycle.kill_bulk.settled", "lifecycle.kill_bulk.same_submission", "lifecycle.kill_bulk.ingested_once", "lifecycle.kill_bulk.resent_after_restart", "lifecycle.kill_bulk.poll_resumed"]
+
+[[capability]]
+id = "lifecycle.kill_manifest"
+summary = "SIGKILL while HFS has taken a manifest kick-off: the load stays unlisted and a retry with its request_id is in progress until twice the kick-off timeout; then its source lists it, confirms it at HFS and settles it, and the retry answers that load; nothing is sent twice"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill_manifest.no_answer", "lifecycle.kill_manifest.unlisted_in_send_window", "lifecycle.kill_manifest.retry_in_progress", "lifecycle.kill_manifest.confirmed", "lifecycle.kill_manifest.retry_answers_load", "lifecycle.kill_manifest.sent_once"]
+
+[[capability]]
+id = "lifecycle.kill_manifest_lost"
+summary = "SIGKILL while a manifest kick-off is held unread: after twice the kick-off timeout its source lists the load, HFS does not know it, and it ends unreadable as not received, with nothing sent again"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.kill_manifest_lost.no_answer", "lifecycle.kill_manifest_lost.unlisted_in_send_window", "lifecycle.kill_manifest_lost.not_received", "lifecycle.kill_manifest_lost.nothing_sent_again"]
+
+[[capability]]
+id = "lifecycle.pause"
+summary = "A paused source takes nothing and fails its checks; resumed, it loads what waited"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.pause.check_fails", "lifecycle.pause.nothing_taken", "lifecycle.pause.resumed"]
+
+[[capability]]
+id = "lifecycle.handover"
+summary = "A source replaced twice while a record runs: the old runner finishes it, the newest definition takes the rest, each row once"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.handover.replace_answers", "lifecycle.handover.all_sent", "lifecycle.handover.once_each", "lifecycle.handover.newest_definition"]
+
+[[capability]]
+id = "lifecycle.recreate"
+summary = "A source deleted and created again while a record runs: the record keeps its outcome, the new runner takes the rest, each row once"
+profiles = ["sqlite", "postgres"]
+assertions = ["lifecycle.recreate.deleted", "lifecycle.recreate.created", "lifecycle.recreate.all_sent", "lifecycle.recreate.once_each", "lifecycle.recreate.held_outcome_kept"]
+
+[[capability]]
+id = "lifecycle.lease"
+summary = "Two instances on one store: one holds a source, the other stands by; a check sent to the standby is answered by the holder; the standby takes over after the holder stops"
+profiles = ["postgres"]
+assertions = ["lifecycle.lease.standby", "lifecycle.lease.standby_check_answered", "lifecycle.lease.loaded_once", "lifecycle.lease.standby_never_takes", "lifecycle.lease.holder_stopped", "lifecycle.lease.taken_after_stop", "lifecycle.lease.new_holder_loads", "lifecycle.lease.released_on_clean_stop"]
+
+[[capability]]
+id = "lifecycle.takeover"
+summary = "After the holder is killed its lease lapses and the standby takes over with the cursor, pause state and rules it left"
+profiles = ["postgres"]
+assertions = ["lifecycle.takeover.rule_made", "lifecycle.takeover.holder", "lifecycle.takeover.cursor_kept", "lifecycle.takeover.pause_kept", "lifecycle.takeover.rules_kept"]
+supersedes = ["tests/leases.rs"]
+
+[[capability]]
+id = "lifecycle.shared_alerts"
+summary = "Two instances with the alert webhook post each alert event once"
+profiles = ["postgres"]
+assertions = ["lifecycle.shared_alerts.once"]
+
+[[capability]]
+id = "lifecycle.schema_race"
+summary = "Two instances started at once on an empty PostgreSQL database both come up and share one store"
+profiles = ["postgres"]
+assertions = ["lifecycle.schema_race.both_up", "lifecycle.schema_race.one_store", "lifecycle.schema_race.finished_once"]
+# ==== end group: runtime ====
+
+# ==== group: real-services ====
+# The interoperability lane (profile `real-services`, `--tier real-services`,
+# scheduled): the binary against the pinned services of verify/services/
+# instead of the stand-ins, with results read back from those services.
+# Declarations to cover: none. The deterministic groups cover every
+# declaration; this lane proves the same contracts against real peers.
+
+[[capability]]
+id = "real.hfs.rest"
+summary = "REST batches to a real HFS: the lab CSV stored as Observations found by FHIR search, its identity kept, a changed row updating the same resource"
+profiles = ["real-services"]
+assertions = ["real.hfs.rest.load_done", "real.hfs.rest.read_back", "real.hfs.rest.identity", "real.hfs.rest.update_done", "real.hfs.rest.same_identity"]
+
+[[capability]]
+id = "real.hfs.bulk_transformed"
+summary = "$bulk-submit with bulk_from transformed to a real HFS: HFS fetches the engine's NDJSON from its public_url and stores each resource under the id derived from its identifier; the submission settles from HFS's receipts"
+profiles = ["real-services"]
+assertions = ["real.hfs.bulk_transformed.load_done", "real.hfs.bulk_transformed.derived_ids", "real.hfs.bulk_transformed.read_back", "real.hfs.bulk_transformed.submission_settled"]
+
+[[capability]]
+id = "real.hfs.bulk_source_objects"
+summary = "$bulk-submit with bulk_from source_objects to a real HFS: HFS fetches the dropped NDJSON from the engine's /bulk/{token}/files/{n}, a line without id is refused before the hand-over, the file is archived after the receipts"
+profiles = ["real-services"]
+assertions = ["real.hfs.bulk_source_objects.load_done", "real.hfs.bulk_source_objects.read_back", "real.hfs.bulk_source_objects.archived"]
+
+[[capability]]
+id = "real.hfs.manifest"
+summary = "an uploaded provider manifest: a real HFS fetches it from the engine and the NDJSON from the provider (a public MinIO bucket); the load settles from the receipts with its counts by type"
+profiles = ["real-services"]
+assertions = ["real.hfs.manifest.accepted", "real.hfs.manifest.settled", "real.hfs.manifest.read_back"]
+
+[[capability]]
+id = "real.s3.credentialed"
+summary = "an S3 source on MinIO with a stored credential (SigV4): connection test, listing, reading, delivery, the object moved under archive_prefix, the credential's used_by"
+profiles = ["real-services"]
+assertions = ["real.s3.credentialed.test", "real.s3.credentialed.load_done", "real.s3.credentialed.read_back", "real.s3.credentialed.archived", "real.s3.credentialed.used_by"]
+
+[[capability]]
+id = "real.s3.presigned_bulk"
+summary = "bulk_from source_objects from a credentialed MinIO bucket: a real HFS fetches the objects through the engine's pre-signed URLs; the objects are archived after the receipts"
+profiles = ["real-services"]
+assertions = ["real.s3.presigned_bulk.load_done", "real.s3.presigned_bulk.read_back", "real.s3.presigned_bulk.archived"]
+
+[[capability]]
+id = "real.s3.anonymous"
+summary = "a public MinIO bucket read anonymously and read-only: a real HFS fetches the objects by their public path-style URLs, the bucket is never written, a later pass takes nothing again"
+profiles = ["real-services"]
+assertions = ["real.s3.anonymous.load_done", "real.s3.anonymous.read_back", "real.s3.anonymous.taken_once", "real.s3.anonymous.no_writes"]
+
+[[capability]]
+id = "real.sqs.notifications"
+summary = "an S3 source with an SQS queue on ElasticMQ: the bucket listed at start, raw and SNS-wrapped ObjectCreated events bringing their objects in, test and foreign events consumed, every message deleted once stored"
+profiles = ["real-services"]
+assertions = ["real.sqs.listed_at_start", "real.sqs.raw_event", "real.sqs.sns_event", "real.sqs.read_back", "real.sqs.deleted_after_store"]
+
+[[capability]]
+id = "real.db.postgres"
+summary = "a database source on a real PostgreSQL: typed rows past a cursor over max_runs delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.postgres.rows_delivered", "real.db.postgres.typed_values", "real.db.postgres.read_back", "real.db.postgres.cursor_moves", "real.db.postgres.connection_test"]
+
+[[capability]]
+id = "real.db.mysql"
+summary = "a database source on a real MySQL: typed rows past a cursor over max_runs delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.mysql.rows_delivered", "real.db.mysql.typed_values", "real.db.mysql.read_back", "real.db.mysql.cursor_moves", "real.db.mysql.connection_test"]
+
+[[capability]]
+id = "real.db.mariadb"
+summary = "a database source on a real MariaDB: typed rows past a cursor over max_runs delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.mariadb.rows_delivered", "real.db.mariadb.typed_values", "real.db.mariadb.read_back", "real.db.mariadb.cursor_moves", "real.db.mariadb.connection_test"]
+
+[[capability]]
+id = "real.db.mssql"
+summary = "a database source on a real SQL Server (TOP n, the @P1 placeholder, trust_cert): typed rows (DECIMAL, DATETIME2, DATETIMEOFFSET, BIT, NULL) past a cursor delivered and read back, only new rows on the next pass, the connection test with a right and a wrong password"
+profiles = ["real-services"]
+assertions = ["real.db.mssql.rows_delivered", "real.db.mssql.typed_values", "real.db.mssql.read_back", "real.db.mssql.cursor_moves", "real.db.mssql.connection_test"]
+supersedes = ["tests/mssql_source.rs"]
+
+[[capability]]
+id = "real.auth.api_tokens"
+summary = "the API behind real Keycloak tokens: 401 with WWW-Authenticate without one, the hie/read, hie/manage and hie/* clients' scopes, 403 with required and no side effect, a token for another audience refused, a pause recording the token's subject"
+profiles = ["real-services"]
+assertions = ["real.auth.api.no_token_401", "real.auth.api.read_scope", "real.auth.api.manage_refused_403", "real.auth.api.no_side_effect", "real.auth.api.manage_allowed", "real.auth.api.transforms_scope", "real.auth.api.secrets_scope", "real.auth.api.foreign_audience_401", "real.auth.api.pause_subject"]
+
+[[capability]]
+id = "real.auth.engine_identity"
+summary = "the engine's client-credentials identity at a real Keycloak towards an HFS that requires tokens: delivery and read-back, HFS refusing anonymous reads, a wrong secret refused at start"
+profiles = ["real-services"]
+assertions = ["real.auth.engine.hfs_requires_token", "real.auth.engine.delivered", "real.auth.engine.read_back", "real.auth.engine.wrong_secret_refused"]
+
+[[capability]]
+id = "real.hts.terminology"
+summary = "transforms asking a real terminology server (HAPI) holding a synthetic CodeSystem and ConceptMap: $lookup display, $translate of a local code, an unknown code a data error; the Observations read back from HFS"
+profiles = ["real-services"]
+assertions = ["real.hts.load_counts", "real.hts.unknown_code_rejected", "real.hts.lookup_and_translate"]
+
+# ==== end group: real-services ====

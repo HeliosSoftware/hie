@@ -1,0 +1,16 @@
+# mutation: pass a refused kick-off through without X-HIE-Refused-By
+# scenario: delivery.manifest.refusals
+# profile: sqlite
+diff --git a/src/api/manifests.rs b/src/api/manifests.rs
+index fa0df40..09bde3b 100644
+--- a/src/api/manifests.rs
++++ b/src/api/manifests.rs
+@@ -337,7 +337,7 @@ async fn refused(
+             if let Some(v) = retry_after {
+                 h.insert(header::RETRY_AFTER, v);
+             }
+-            h.insert(REFUSED_BY, HeaderValue::from_static("destination"));
++            let _ = REFUSED_BY;
+             response
+         }
+         Kickoff::TooLarge { status } => ApiError::new(

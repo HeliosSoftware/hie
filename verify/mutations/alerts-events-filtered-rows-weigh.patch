@@ -1,0 +1,15 @@
+# mutation: rejected_share weighs filtered rows as kept
+# scenario: alerts.rejected_share.kept_rows
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1820,7 +1820,7 @@
+             // clears on the next load within the limit. A load that kept no row
+             // (all filtered out, or none at all, as a zip of entries) says nothing
+             // either way.
+-            let kept = f.total - filtered;
++            let kept = f.total;
+             if kept <= 0 {
+                 continue;
+             }

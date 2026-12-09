@@ -1,0 +1,9 @@
+# Confirmed engine bugs, kept as strict expected failures: each scenario must
+# fail at exactly the named assertion (its first failure) on the listed
+# profiles. A pass, or a failure at another assertion, fails the run; so does
+# any further failure not listed in `also` (the oracles the same bug trips).
+#
+# Fields: id, scenario, assertion, profiles, review_date (YYYY-MM-DD),
+# summary, engine_refs (`src/<file>.rs:<line>[-<line>]`), also.
+#
+# No entry today: every scenario passes on the current engine.

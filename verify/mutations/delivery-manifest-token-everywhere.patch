@@ -1,0 +1,16 @@
+# mutation: send the engine's token to every origin a manifest's receipts name
+# scenario: delivery.manifest.credential_origin
+# profile: sqlite
+diff --git a/src/manifest.rs b/src/manifest.rs
+index 1bfbec3..dc951b4 100644
+--- a/src/manifest.rs
++++ b/src/manifest.rs
+@@ -771,7 +771,7 @@ impl Client {
+         let Some(target) = origin(url) else {
+             return false;
+         };
+-        origin(&self.fhir_base).as_deref() == Some(target.as_str())
++        !target.is_empty()
+             || origin(status_url).as_deref() == Some(target.as_str())
+     }
+ 

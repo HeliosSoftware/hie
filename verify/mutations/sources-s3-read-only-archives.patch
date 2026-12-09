@@ -1,0 +1,16 @@
+# mutation: a read-only S3 source archives what it took
+# scenario: sources.s3.read_only
+# profile: sqlite
+diff --git a/src/source.rs b/src/source.rs
+index 9b6f9bd..f798026 100644
+--- a/src/source.rs
++++ b/src/source.rs
+@@ -803,7 +803,7 @@ impl ObjectSource {
+     }
+ 
+     async fn acknowledge(&self, key: &str, archived_name: &str) -> Result<String> {
+-        if self.read_only {
++        if false && self.read_only {
+             return Ok(key.to_string());
+         }
+         let to = object_path(&format!("{}/{archived_name}", self.archive))?;
