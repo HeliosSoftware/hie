@@ -186,6 +186,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("files", "archived", "INTEGER NOT NULL DEFAULT 0"),
     ("files", "origin", "TEXT"),
     ("files", "source_name", "TEXT"),
+    // The `max_whole_object_mib` in force when the object was refused for its
+    // size: such a file does not count as taken once the limit is raised.
+    ("files", "refused_over_mib", "INTEGER"),
     // The failing rows (rejected, not `filtered`) of the file's last finish: a
     // load's alert is raised again only when more rows fail than that.
     // `rejected_reported` counted filtered rows too; it is kept up to date for
@@ -563,7 +566,9 @@ fn storable_name(name: &str) -> Option<&str> {
 fn taken_sql(same: Option<&dyn Fn(&str) -> bool>) -> String {
     // A manifest load's hash is of its URL or manifest, never content a
     // file source took.
-    let sql = "SELECT id, name FROM files WHERE feed_id = $1 AND sha256 = $2 AND status <> 'duplicate' AND manifest IS NULL ORDER BY id";
+    // An object refused for its size is not taken: the limit may be raised.
+    // One still being admitted is not taken either: it may yet fail.
+    let sql = "SELECT id, name FROM files WHERE feed_id = $1 AND sha256 = $2 AND status NOT IN ('duplicate', 'admitting') AND manifest IS NULL AND refused_over_mib IS NULL ORDER BY id";
     match same {
         Some(_) => sql.to_string(),
         None => format!("{sql} LIMIT 1"),
@@ -597,6 +602,22 @@ pub enum Admission {
     Admitted(i64),
     /// Its content was already taken, into this file: nothing was written.
     AlreadyTaken(i64),
+}
+
+/// The lease a chunked admission keeps while it goes on: renewed for `ttl_ms`
+/// in every chunk's transaction, unless another owner has taken it.
+#[derive(Debug, Clone, Copy)]
+pub struct Fence<'a> {
+    pub owner: &'a str,
+    pub ttl_ms: i64,
+}
+
+/// What beginning a chunked admission (`Db::begin_admission`) came to.
+enum Begun {
+    /// The content was already taken, into this file.
+    Taken(i64),
+    /// The file is recorded, `admitting`, with this id.
+    Open(i64),
 }
 
 /// What one admission transaction (`Db::admit_read`) came to.
@@ -755,6 +776,48 @@ const WEBHOOK_UNBLOCKED: &str = "NOT (alert_webhooks.event = 'cleared' AND EXIST
 
 /// Rows per multi-row statement: well under both engines' parameter limits.
 const INSERT_ROWS_PER_STATEMENT: usize = 200;
+
+/// Records removed per statement when an `admitting` file is discarded.
+const REMOVE_ROWS_PER_STATEMENT: usize = 5_000;
+
+/// Makes the admissions of a source take turns (on PostgreSQL; SQLite's one
+/// write lock already does).
+fn admit_lock(tx: &mut Tx, feed: &str) -> Result<()> {
+    if tx.postgres {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('hie.admit'), hashtext(current_schema() || ':' || $1))",
+            &params![feed],
+        )?;
+    }
+    Ok(())
+}
+
+/// Within a transaction of a chunked admission: renews the lease when there is
+/// a `fence` and it is still ours or free, and checks that the file is still
+/// `admitting` (whoever takes the source over removes it). An error ends the
+/// transaction unwritten.
+fn hold_admission(tx: &mut Tx, file_id: i64, feed: &str, fence: Option<Fence>) -> Result<()> {
+    if let Some(fence) = fence {
+        let now = now_ms();
+        // Another owner's lease is not taken from it: the admission goes on, and
+        // its content is looked up again when it ends.
+        tx.execute(
+            "INSERT INTO source_leases (feed_id, owner, until) VALUES ($1, $2, $3)
+             ON CONFLICT(feed_id) DO UPDATE SET owner = excluded.owner, until = excluded.until
+             WHERE source_leases.owner = excluded.owner OR source_leases.until < $4",
+            &params![feed, fence.owner, now + fence.ttl_ms, now],
+        )?;
+    }
+    let sql = format!(
+        "SELECT 1 FROM files WHERE id = $1 AND status = 'admitting'{}",
+        tx.for_update()
+    );
+    anyhow::ensure!(
+        tx.query_one(&sql, &params![file_id])?.is_some(),
+        "the file being admitted was removed"
+    );
+    Ok(())
+}
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -1719,10 +1782,49 @@ impl Db {
     pub fn has_file(&self, feed: &str, name: &str, size: u64) -> Result<bool> {
         Ok(self
             .query_one(
-                "SELECT 1 FROM files WHERE feed_id = $1 AND name = $2 AND size = $3 AND status <> 'duplicate' AND manifest IS NULL LIMIT 1",
+                "SELECT 1 FROM files WHERE feed_id = $1 AND name = $2 AND size = $3 AND status NOT IN ('duplicate', 'admitting') AND manifest IS NULL AND refused_over_mib IS NULL LIMIT 1",
                 &params![feed, name, size],
             )?
             .is_some())
+    }
+
+    /// Whether an object of this name and size was refused for its size under a
+    /// limit of at least `limit_mib`: it is not downloaded again until the
+    /// limit is raised past what refused it.
+    pub fn refused_for_size(
+        &self,
+        feed: &str,
+        name: &str,
+        size: u64,
+        limit_mib: u64,
+    ) -> Result<bool> {
+        Ok(self
+            .query_one(
+                "SELECT 1 FROM files WHERE feed_id = $1 AND name = $2 AND size = $3 AND refused_over_mib >= $4 LIMIT 1",
+                &params![feed, name, size, limit_mib],
+            )?
+            .is_some())
+    }
+
+    /// Records that a file was refused for its size under `limit_mib`, so that
+    /// it stays out of what counts as taken (`refused_over`).
+    pub fn mark_refused(&self, file_id: i64, limit_mib: u64) -> Result<()> {
+        self.execute(
+            "UPDATE files SET refused_over_mib = $2 WHERE id = $1",
+            &params![file_id, limit_mib],
+        )?;
+        Ok(())
+    }
+
+    /// The limit, in MiB, that refused this file for its size; `None` for a
+    /// file that was not.
+    pub fn refused_over(&self, file_id: i64) -> Result<Option<u64>> {
+        Ok(self
+            .query_one(
+                "SELECT refused_over_mib FROM files WHERE id = $1 AND refused_over_mib IS NOT NULL",
+                &params![file_id],
+            )?
+            .map(|r| r.i64(0) as u64))
     }
 
     /// The first file of the source that took this content (not as a
@@ -1929,24 +2031,259 @@ impl Db {
     /// never all held at once. `next` gives the following rows, `None` at the
     /// end, and is not called when the content was already taken.
     ///
-    /// The whole file still goes in one transaction. When `next` fails, that
-    /// transaction is rolled back and the file is recorded as unreadable, with
-    /// no records, in another; its reason comes back with the admission.
+    /// See `admit_chunked`; this one has no lease to renew.
     pub fn admit_file_chunked(
         &self,
         file: &NewFile,
         next: &mut dyn FnMut() -> std::result::Result<Option<Vec<ReadRow>>, String>,
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<(Admission, Option<String>)> {
-        match self.admit_read(file, Ok(next), same)? {
-            AdmitRead::Stands(admission) => Ok((admission, None)),
-            AdmitRead::Failed(reason) => {
-                let admission = self.admit_file(file, Err(&reason), same)?;
-                // Taken meanwhile: a duplicate, not an unreadable file.
-                let reason = matches!(admission, Admission::Admitted(_)).then_some(reason);
-                Ok((admission, reason))
+        self.admit_chunked(file, next, same, None)
+    }
+
+    /// A file read a chunk at a time and stored a chunk at a time, in
+    /// transactions of their own: the store is let go between two, so a large
+    /// object does not hold it for the whole admission.
+    ///
+    /// The file is `admitting` and unlisted until its last chunk is in: no
+    /// record of it is worked on, counted or shown before. A reader that fails
+    /// removes the records already stored and leaves the file unreadable, as
+    /// when the whole file went in one transaction; a crash leaves it
+    /// `admitting`, for `discard_unfinished` to remove. The reason of a read
+    /// that failed comes back with the admission.
+    ///
+    /// The admissions of a source take turns (on PostgreSQL, a lock per source)
+    /// when they begin and end, and the content is looked up again then: an
+    /// instance that took the source over after a lease lapsed may be reading
+    /// the same object. When the content was taken meanwhile the file it went
+    /// into comes back, to be handled as a duplicate.
+    ///
+    /// With a `fence`, each chunk renews the source's lease in its own
+    /// transaction. An admission another instance discards (when it takes the
+    /// source over) stops at its next chunk, and its error is returned.
+    pub fn admit_chunked(
+        &self,
+        file: &NewFile,
+        next: &mut dyn FnMut() -> std::result::Result<Option<Vec<ReadRow>>, String>,
+        same: Option<&dyn Fn(&str) -> bool>,
+        fence: Option<Fence>,
+    ) -> Result<(Admission, Option<String>)> {
+        let file_id = match self.begin_admission(file, same)? {
+            Begun::Taken(original) => return Ok((Admission::AlreadyTaken(original), None)),
+            Begun::Open(id) => id,
+        };
+        let mut records = 0usize;
+        let mut failed = None;
+        loop {
+            match next() {
+                Ok(None) => break,
+                Err(reason) => {
+                    failed = Some(reason);
+                    break;
+                }
+                Ok(Some(chunk)) => {
+                    records += chunk.len();
+                    if let Err(e) = self.admit_chunk(file_id, file.feed, &chunk, fence) {
+                        let _ = self.discard_admission(file_id);
+                        return Err(e);
+                    }
+                }
+            }
+            pause_point!(self, "admit:between");
+            // The mutex is not fair: unlocked and locked again at once, it
+            // would stay this thread's. A moment off it lets a caller waiting
+            // for it in.
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        let done = match &failed {
+            None => self.finish_admission(file, file_id, records, same, fence),
+            Some(reason) => self.abort_admission(file, file_id, reason, same),
+        };
+        match done {
+            Ok(Some(original)) => {
+                self.discard_admission(file_id)?;
+                Ok((Admission::AlreadyTaken(original), None))
+            }
+            Ok(None) => Ok((Admission::Admitted(file_id), failed)),
+            Err(e) => {
+                let _ = self.discard_admission(file_id);
+                Err(e)
             }
         }
+    }
+
+    /// Records a file as `admitting` and unlisted, with no record yet; or the
+    /// file that already took its content.
+    fn begin_admission(
+        &self,
+        file: &NewFile,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Begun> {
+        self.transaction(|tx| {
+            admit_lock(tx, file.feed)?;
+            let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
+            if let Some(original) = first_taken(rows, same) {
+                tx.rollback = true;
+                return Ok(Begun::Taken(original));
+            }
+            let id = tx
+                .query_one(
+                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at, source_key, origin, source_name, listed)
+                     VALUES ($1, $2, $3, $4, 'admitting', $5, $6, $7, $8, 0) RETURNING id",
+                    &params![
+                        file.feed,
+                        file.name,
+                        file.sha,
+                        file.size,
+                        now_ms(),
+                        file.source_key,
+                        file.origin,
+                        storable_name(file.source_name)
+                    ],
+                )?
+                .map(|r| r.i64(0))
+                .context("INSERT returned no id")?;
+            Ok(Begun::Open(id))
+        })
+    }
+
+    /// Stores one chunk of an `admitting` file, if the file is still there and
+    /// the source still ours.
+    fn admit_chunk(
+        &self,
+        file_id: i64,
+        feed: &str,
+        rows: &[ReadRow],
+        fence: Option<Fence>,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            hold_admission(tx, file_id, feed, fence)?;
+            insert_record_rows(tx, file_id, feed, rows)
+        })
+    }
+
+    /// Lists a file whose last chunk is in, with `load.received` and the reason
+    /// of each rejected row. When the content was taken meanwhile nothing is
+    /// changed and the file it went into comes back.
+    fn finish_admission(
+        &self,
+        file: &NewFile,
+        file_id: i64,
+        records: usize,
+        same: Option<&dyn Fn(&str) -> bool>,
+        fence: Option<Fence>,
+    ) -> Result<Option<i64>> {
+        self.transaction(|tx| {
+            admit_lock(tx, file.feed)?;
+            hold_admission(tx, file_id, file.feed, fence)?;
+            let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
+            if let Some(original) = first_taken(rows, same) {
+                tx.rollback = true;
+                return Ok(Some(original));
+            }
+            tx.execute(
+                "UPDATE files SET status = 'processing', listed = 1 WHERE id = $1",
+                &params![file_id],
+            )?;
+            tx.insert_events(&[Event::new("load.received", file.feed)
+                .load(file_id)
+                .detail(json!({"name": file.name, "size": file.size, "records": records}))])?;
+            // Each rejected row's own reason, read back a page at a time: a
+            // file of bad lines is not held to log them.
+            let mut after = 0;
+            loop {
+                let page = tx.query(
+                    "SELECT id, error FROM records
+                     WHERE file_id = $1 AND id > $2 AND status = 'rejected'
+                     ORDER BY id LIMIT $3",
+                    &params![file_id, after, INSERT_ROWS_PER_STATEMENT],
+                )?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.i64(0);
+                tx.insert_each(&page, |r| {
+                    Event::new("record.rejected", file.feed)
+                        .load(file_id)
+                        .record(r.i64(0))
+                        .error_kind("parse")
+                        .reason(&r.string(1))
+                })?;
+            }
+            Ok(None)
+        })
+    }
+
+    /// Removes the records of an `admitting` file that could not be read and
+    /// leaves it unreadable, listed, with no record; or, when its content was
+    /// taken meanwhile, the file it went into.
+    fn abort_admission(
+        &self,
+        file: &NewFile,
+        file_id: i64,
+        reason: &str,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Option<i64>> {
+        self.remove_records(file_id)?;
+        self.transaction(|tx| {
+            admit_lock(tx, file.feed)?;
+            let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
+            if let Some(original) = first_taken(rows, same) {
+                tx.rollback = true;
+                return Ok(Some(original));
+            }
+            let changed = tx.execute(
+                "UPDATE files SET status = 'unreadable', error = $2, finished_at = $3, listed = 1
+                 WHERE id = $1 AND status = 'admitting'",
+                &params![file_id, reason, now_ms()],
+            )?;
+            anyhow::ensure!(changed > 0, "the file was removed while it was read");
+            tx.insert_events(&[Event::new("load.unreadable", file.feed)
+                .load(file_id)
+                .reason(reason)
+                .detail(json!({"name": file.name, "size": file.size}))])?;
+            Ok(None)
+        })
+    }
+
+    /// Removes an `admitting` file and its records, a batch at a time.
+    fn discard_admission(&self, file_id: i64) -> Result<()> {
+        self.remove_records(file_id)?;
+        self.execute(
+            "DELETE FROM files WHERE id = $1 AND status = 'admitting'",
+            &params![file_id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes the records of a file in batches, each in a call of its own, so
+    /// the store is not held for all of them.
+    fn remove_records(&self, file_id: i64) -> Result<()> {
+        loop {
+            let removed = self.execute(
+                "DELETE FROM records WHERE id IN (SELECT id FROM records WHERE file_id = $1 LIMIT $2)",
+                &params![file_id, REMOVE_ROWS_PER_STATEMENT],
+            )?;
+            if removed == 0 {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+
+    /// Removes the files of a source that were left `admitting` by an
+    /// admission that never finished (the engine stopped or crashed), with
+    /// their records, so that the objects are taken again from the start. To
+    /// be called holding the source, with no admission of it running.
+    pub fn discard_unfinished(&self, feed: &str) -> Result<usize> {
+        let ids = self.query(
+            "SELECT id FROM files WHERE feed_id = $1 AND status = 'admitting' ORDER BY id",
+            &params![feed],
+        )?;
+        for r in &ids {
+            self.discard_admission(r.i64(0))?;
+        }
+        Ok(ids.len())
     }
 
     /// One admission transaction, of a file's rows or of why it is unreadable.
@@ -2306,7 +2643,8 @@ impl Db {
         self.work_items(
             "SELECT r.id, r.file_id, r.line, f.name, r.raw, r.resources, r.attempts, r.revision
              FROM records r JOIN files f ON f.id = r.file_id
-             WHERE r.feed_id = $1 AND r.status = 'received' ORDER BY r.id LIMIT $2",
+             WHERE r.feed_id = $1 AND r.status = 'received' AND f.status <> 'admitting'
+             ORDER BY r.id LIMIT $2",
             &params![feed, limit],
         )
     }
@@ -2316,6 +2654,7 @@ impl Db {
             "SELECT r.id, r.file_id, r.line, f.name, r.raw, r.resources, r.attempts, r.revision
              FROM records r JOIN files f ON f.id = r.file_id
              WHERE r.feed_id = $1 AND r.status = 'pending' AND r.next_attempt_at <= $2
+               AND f.status <> 'admitting'
              ORDER BY r.id LIMIT $3",
             &params![feed, now_ms(), limit],
         )
@@ -2616,6 +2955,7 @@ impl Db {
             "SELECT r.file_id, f.name, f.source_key, COUNT(*), f.origin, f.sha256
              FROM records r JOIN files f ON f.id = r.file_id
              WHERE r.feed_id = $1 AND r.status = 'pending' AND r.submission IS NULL
+               AND f.status <> 'admitting'
              GROUP BY r.file_id, f.name, f.source_key, f.origin, f.sha256
              ORDER BY r.file_id LIMIT $2",
             &params![feed, limit],
@@ -5458,6 +5798,141 @@ mod tests {
         rule.tz = None;
         assert!(db.update_rule(rule.id, &rule).unwrap());
         assert_eq!(db.rule(rule.id).unwrap().unwrap().tz, None);
+    }
+
+    /// Between two chunks the store's connection is free, and nothing of the
+    /// file is worked on, counted or taken before its last chunk is in.
+    #[cfg(feature = "secrets-native")]
+    #[test]
+    fn the_store_is_free_between_chunks_and_a_file_shows_only_when_whole() {
+        let db = std::sync::Arc::new(Db::in_memory().unwrap());
+        let other = db.clone();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let probes = std::sync::Arc::new(probes);
+        db.on_pause(std::sync::Arc::new(move |at| {
+            if at != "admit:between" {
+                return;
+            }
+            let (writer, probes) = (other.clone(), probes.clone());
+            let (done, landed) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                writer
+                    .execute_for_test(
+                        "INSERT INTO store_meta (key, value) VALUES ($1, '1')",
+                        &params![format!(
+                            "probe{}",
+                            probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        )],
+                    )
+                    .unwrap();
+                done.send(()).unwrap();
+            });
+            landed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("another caller got the connection between two chunks");
+            log.lock().unwrap().push((
+                other.received_records("src", 100).unwrap().len(),
+                other.due_records("src", 100).unwrap().len(),
+                other.submittable_files("src", 100).unwrap().len(),
+                other.has_file("src", "a.ndjson", 10).unwrap(),
+                other.find_file_by_hash("src", "sha", None).unwrap(),
+                other.last_received_at("src").unwrap(),
+                other
+                    .query_one("SELECT status FROM files", &[])
+                    .unwrap()
+                    .unwrap()
+                    .string(0),
+            ));
+        }));
+        let (admission, unreadable) = admit_chunks(
+            &db,
+            &new_file("a.ndjson", "sha"),
+            vec![
+                Ok(vec![row(1, None), row(2, None)]),
+                Ok(vec![row(3, None)]),
+                Ok(vec![row(4, Some("bad"))]),
+            ],
+        );
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_eq!(unreadable, None);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for step in seen.iter() {
+            assert_eq!(*step, (0, 0, 0, false, None, None, "admitting".to_string()));
+        }
+        // Whole, it is worked on and counted.
+        assert_eq!(db.received_records("src", 100).unwrap().len(), 3);
+        assert!(db.last_received_at("src").unwrap().is_some());
+        assert!(db.find_file_by_hash("src", "sha", None).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_half_admitted_file_is_discarded_and_the_object_taken_again() {
+        let db = Db::in_memory().unwrap();
+        let file = new_file("a.ndjson", "sha");
+        // An admission that stopped after its first chunk.
+        let Begun::Open(id) = db.begin_admission(&file, None).unwrap() else {
+            panic!("begins");
+        };
+        db.admit_chunk(id, "src", &[row(1, None), row(2, None)], None)
+            .unwrap();
+        assert_eq!(count(&db, "records"), 2);
+        assert_eq!(db.find_file_by_hash("src", "sha", None).unwrap(), None);
+        // Another source's half admission is not this one's to remove.
+        assert_eq!(db.discard_unfinished("other").unwrap(), 0);
+        assert_eq!(db.discard_unfinished("src").unwrap(), 1);
+        assert_eq!(count(&db, "files"), 0);
+        assert_eq!(count(&db, "records"), 0);
+        let (admission, unreadable) =
+            admit_chunks(&db, &file, vec![Ok(vec![row(1, None), row(2, None)])]);
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_eq!(unreadable, None);
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 2);
+        assert_eq!(db.discard_unfinished("src").unwrap(), 0);
+        assert_eq!(count(&db, "records"), 2);
+    }
+
+    #[test]
+    fn an_admission_renews_the_lease_and_stops_when_it_is_discarded() {
+        let db = Db::in_memory().unwrap();
+        let fence = Fence {
+            owner: "me",
+            ttl_ms: 60_000,
+        };
+        assert!(db.acquire_lease("src", "me", 1_000).unwrap());
+        let mut reads = vec![Ok(vec![row(1, None)])].into_iter();
+        let (admission, _) = db
+            .admit_chunked(
+                &new_file("a.ndjson", "sha"),
+                &mut || reads.next().transpose(),
+                None,
+                Some(fence),
+            )
+            .unwrap();
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert!(db.lease("src").unwrap().unwrap().until > now_ms() + 30_000);
+
+        // Whoever takes the source over discards what is half admitted: the
+        // admission ends at its next chunk, leaving nothing.
+        let mut step = 0;
+        let result = db.admit_chunked(
+            &new_file("b.ndjson", "other"),
+            &mut || {
+                step += 1;
+                if step == 2 {
+                    assert_eq!(db.discard_unfinished("src").unwrap(), 1);
+                }
+                Ok(Some(vec![row(step, None)]))
+            },
+            None,
+            Some(fence),
+        );
+        assert!(result.is_err());
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 1);
     }
 
     #[test]

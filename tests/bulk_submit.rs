@@ -2102,3 +2102,51 @@ async fn a_transformed_submission_written_to_the_store_carries_the_source_tag() 
     assert_eq!(consumer.submissions.lock().unwrap().len(), 1);
     settle_until_sent(&runner, &db, "drops", 1).await;
 }
+
+/// Receipts for far more resources than one batch are kept in a file, not in
+/// memory, and answer the same lookups as a set would: every reference named
+/// is found, and one that was never named is not.
+#[tokio::test]
+async fn many_receipts_are_kept_on_disk_and_looked_up() {
+    const N: usize = 12_000;
+    let (listener, base) = bind().await;
+    let manifest = json!({
+        "output": [{"url": format!("{base}/output")}],
+        "outcome": [],
+    });
+    let output: String = (0..N)
+        .map(|i| format!("{{\"reference\":\"Observation/o{i}\"}}\n"))
+        .collect();
+    let app = Router::new()
+        .route(
+            "/status",
+            get(move || async move { Json(manifest.clone()) }),
+        )
+        .route("/output", get(move || async move { output.clone() }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let bulk = hie::bulk::BulkSubmitter::new(&base, "http://engine.test");
+    let polled = bulk
+        .poll_in(&format!("{base}/status"), &dir.path().join("references"))
+        .await
+        .unwrap();
+    let hie::bulk::Poll::Done {
+        references, errors, ..
+    } = polled
+    else {
+        panic!("{polled:?}");
+    };
+    assert_eq!(errors, 0);
+    let asked: Vec<String> = (0..N + 5).map(|i| format!("Observation/o{i}")).collect();
+    let found = references.contains_many(&asked).unwrap();
+    assert_eq!(found.len(), N);
+    assert!(found.contains("Observation/o0") && found.contains(&format!("Observation/o{}", N - 1)));
+    assert!(!references.contains("Observation/o12000").unwrap());
+    drop(references);
+    // The file goes with the poll.
+    let left = std::fs::read_dir(dir.path().join("references"))
+        .unwrap()
+        .count();
+    assert_eq!(left, 0);
+}

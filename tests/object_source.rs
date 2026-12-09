@@ -266,6 +266,64 @@ async fn an_object_larger_than_a_chunk_is_one_load_with_every_record() {
     );
 }
 
+/// An admission that stopped part way (the process died) is removed by the
+/// next scan, and the object is read again from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admission_left_half_done_is_discarded_and_the_object_taken_again() {
+    use hie::db::NewFile;
+    let store = Arc::new(InMemory::new());
+    let body = many_patients();
+    put(&store, "in/many.ndjson", body.clone()).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+
+    let sha = hie::reader::sha256_hex(&body);
+    let file = NewFile {
+        feed: "chunked",
+        source_name: "Chunked",
+        name: "many.ndjson",
+        sha: &sha,
+        size: body.len() as u64,
+        source_key: None,
+        origin: None,
+    };
+    let mut reads = 0;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.admit_file_chunked(
+            &file,
+            &mut || {
+                reads += 1;
+                if reads > 2 {
+                    panic!("the process died");
+                }
+                Ok(Some(vec![(
+                    reads,
+                    json!({"resourceType": "Patient"}),
+                    None,
+                )]))
+            },
+            None,
+        )
+    }));
+    assert!(crashed.is_err());
+    let left = rows(&db, "SELECT status, listed FROM files");
+    assert_eq!(
+        (&left[0]["status"], &left[0]["listed"]),
+        (&json!("admitting"), &json!(0))
+    );
+    assert_eq!(rows(&db, "SELECT id FROM records").len(), 2);
+
+    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
+    let _ = runner.tick().await;
+
+    let files = rows(&db, "SELECT status, listed FROM files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["listed"], 1);
+    assert_ne!(files[0]["status"], "admitting");
+    let records = rows(&db, "SELECT COUNT(*) AS n FROM records");
+    assert_eq!(records[0]["n"], 5_000);
+}
+
 #[tokio::test]
 async fn a_spooled_object_taken_before_is_a_duplicate_by_hash() {
     let store = Arc::new(InMemory::new());
@@ -339,7 +397,13 @@ async fn an_object_read_whole_is_refused_over_the_limit() {
     let bulk = tempfile::tempdir().unwrap();
 
     let limited = "  max_whole_object_mib: 1\n";
-    let runner = receiving_runner_with(store, db.clone(), bulk.path(), limited, SOURCE_OBJECTS);
+    let runner = receiving_runner_with(
+        store.clone(),
+        db.clone(),
+        bulk.path(),
+        limited,
+        SOURCE_OBJECTS,
+    );
     let _ = runner.tick().await;
 
     let files = rows(&db, "SELECT name, status, error FROM files ORDER BY name");
@@ -350,6 +414,41 @@ async fn an_object_read_whole_is_refused_over_the_limit() {
     assert!(error.contains("max_whole_object_mib"), "{error}");
     let alerts = rows(&db, "SELECT kind FROM alerts");
     assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+    // Refused for its size, it stays at its source and is not looked at again.
+    assert!(
+        store
+            .head(&ObjectPath::from("in/whole.ndjson"))
+            .await
+            .is_ok()
+    );
+    let _ = runner.tick().await;
+    assert_eq!(
+        rows(&db, "SELECT id FROM files WHERE name = 'whole.ndjson'").len(),
+        1
+    );
+
+    // A raised limit takes it: a load of its own, not a duplicate.
+    let raised = "  max_whole_object_mib: 8\n";
+    let runner = receiving_runner_with(
+        store.clone(),
+        db.clone(),
+        bulk.path(),
+        raised,
+        SOURCE_OBJECTS,
+    );
+    let _ = runner.tick().await;
+    let files = rows(
+        &db,
+        "SELECT status FROM files WHERE name = 'whole.ndjson' ORDER BY id",
+    );
+    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files[0]["status"], "unreadable");
+    assert_ne!(files[1]["status"], "unreadable");
+    assert_ne!(files[1]["status"], "duplicate");
+    assert_eq!(
+        rows(&db, "SELECT id FROM records WHERE file_id = (SELECT MAX(id) FROM files WHERE name = 'whole.ndjson')").len(),
+        30_000
+    );
 }
 
 #[tokio::test]
@@ -379,36 +478,140 @@ async fn a_spool_that_cannot_be_written_raises_an_alert_until_it_can() {
     assert_eq!(rows(&db, open).len(), 0);
 }
 
-/// The files of a zip are held together, so the limit is on what they unpack to,
-/// not on any one of them or on the zip itself.
+/// The limit is on each file of a zip read whole, not on what they unpack to
+/// together: every file is unpacked to disk, one at a time. A zip that holds a
+/// file over the limit is refused, stays at its source, and is taken again when
+/// the limit is raised.
 #[tokio::test]
-async fn a_zip_that_unpacks_over_the_limit_is_refused() {
+async fn a_zip_is_limited_by_each_entry_not_by_their_total() {
+    let zip_of = |entries: &[(&str, Vec<u8>)]| {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, body) in entries {
+            zip.start_file(*name, options).unwrap();
+            std::io::Write::write_all(&mut zip, body).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    // UTF-8 NDJSON streams, so it is never read whole: 3 MiB in all, over the
+    // limit of 1 MiB, still loads.
+    let patients = many_patients();
+    let streamed = zip_of(&[
+        ("a.ndjson", patients.repeat(3)),
+        ("b.ndjson", patients.repeat(3)),
+    ]);
+    assert!(patients.len() * 6 > 1 << 20);
+    let store = Arc::new(InMemory::new());
+    put(&store, "in/streamed.zip", streamed).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let bulk = tempfile::tempdir().unwrap();
+    let limited = "  max_whole_object_mib: 1\n";
+    let runner = receiving_runner_with(
+        store.clone(),
+        db.clone(),
+        bulk.path(),
+        limited,
+        SOURCE_OBJECTS,
+    );
+    let _ = runner.tick().await;
+    let files = rows(&db, "SELECT name, status FROM files ORDER BY name");
+    assert!(
+        files.iter().all(|f| f["status"] != "unreadable"),
+        "{files:?}"
+    );
+    assert_eq!(files.len(), 3, "the zip and its two entries: {files:?}");
+    assert_eq!(spooled_files(bulk.path()), 0, "no entry is left on disk");
+    assert!(
+        store
+            .head(&ObjectPath::from("in/streamed.zip"))
+            .await
+            .is_err()
+    );
+
+    // An entry read whole (UTF-16) over the limit is refused with its zip.
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(patients.repeat(6).iter().flat_map(|b| [*b, 0]))
+        .collect();
+    let store = Arc::new(InMemory::new());
+    put(&store, "in/whole.zip", zip_of(&[("w.ndjson", utf16)])).await;
+    let db = Arc::new(Db::in_memory().unwrap());
+    let runner = receiving_runner_with(
+        store.clone(),
+        db.clone(),
+        bulk.path(),
+        limited,
+        SOURCE_OBJECTS,
+    );
+    let _ = runner.tick().await;
+    // Refused for its size, the zip stays at its source.
+    assert!(store.head(&ObjectPath::from("in/whole.zip")).await.is_ok());
+    let files = rows(&db, "SELECT name, status, error FROM files ORDER BY id");
+    let entry = files.iter().find(|f| f["name"] == "whole.zip!/w.ndjson");
+    let entry = entry.unwrap_or_else(|| panic!("{files:?}"));
+    assert_eq!(entry["status"], "unreadable");
+    assert!(
+        entry["error"]
+            .as_str()
+            .unwrap()
+            .contains("max_whole_object_mib")
+    );
+    let alerts = rows(&db, "SELECT kind FROM alerts");
+    assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+
+    // A raised limit takes the entry.
+    let raised = "  max_whole_object_mib: 8\n";
+    let runner = receiving_runner_with(
+        store.clone(),
+        db.clone(),
+        bulk.path(),
+        raised,
+        SOURCE_OBJECTS,
+    );
+    let _ = runner.tick().await;
+    assert_eq!(
+        rows(&db, "SELECT id FROM records").len(),
+        30_000,
+        "{:?}",
+        rows(&db, "SELECT name, status FROM files")
+    );
+    assert!(store.head(&ObjectPath::from("in/whole.zip")).await.is_err());
+}
+
+/// A zip that unpacks to far more than it is worth is refused before it fills
+/// the disk: by what it declares, before anything is unpacked.
+#[tokio::test]
+async fn a_zip_bomb_is_refused_before_it_is_unpacked() {
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();
-    for name in ["a.ndjson", "b.ndjson"] {
-        zip.start_file(name, options).unwrap();
-        // 600 KiB each, of blank lines: under 1 MiB alone, over it together.
-        std::io::Write::write_all(&mut zip, &vec![b'\n'; 600 << 10]).unwrap();
+    zip.start_file("bomb.ndjson", options).unwrap();
+    // 100 MiB of blank lines, a few KiB zipped: over 64 times the 1 MiB limit.
+    let block = vec![b'\n'; 1 << 20];
+    for _ in 0..100 {
+        std::io::Write::write_all(&mut zip, &block).unwrap();
     }
     let zip = zip.finish().unwrap().into_inner();
     assert!(zip.len() < 1 << 20);
     let store = Arc::new(InMemory::new());
-    put(&store, "in/drop.zip", zip).await;
+    put(&store, "in/bomb.zip", zip).await;
     let db = Arc::new(Db::in_memory().unwrap());
     let bulk = tempfile::tempdir().unwrap();
-
     let limited = "  max_whole_object_mib: 1\n";
-    let runner = receiving_runner_with(store, db.clone(), bulk.path(), limited, SOURCE_OBJECTS);
+    let runner = receiving_runner_with(
+        store.clone(),
+        db.clone(),
+        bulk.path(),
+        limited,
+        SOURCE_OBJECTS,
+    );
     let _ = runner.tick().await;
-
+    assert!(store.head(&ObjectPath::from("in/bomb.zip")).await.is_ok());
     let files = rows(&db, "SELECT name, status, error FROM files");
     assert_eq!(files.len(), 1, "no entry becomes a load: {files:?}");
     assert_eq!(files[0]["status"], "unreadable");
     let error = files[0]["error"].as_str().unwrap();
     assert!(error.contains("max_whole_object_mib"), "{error}");
-    assert_eq!(rows(&db, "SELECT id FROM records").len(), 0);
-    let alerts = rows(&db, "SELECT kind FROM alerts");
-    assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+    assert_eq!(spooled_files(bulk.path()), 0);
 }
 
 /// What an `On` store does before a read, with the key read.

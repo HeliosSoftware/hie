@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,34 +61,99 @@ fn clear_spool(dir: &Path) {
     }
 }
 
-/// The files of a zip, each read whole, without folders and macOS metadata.
-/// They are held together, so they may unpack to `limit` bytes at most.
-fn zip_entries(reader: impl Read + Seek, limit: u64) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut archive = zip::ZipArchive::new(reader)?;
+/// What a zip is read from: the spooled file, or the bytes of a folder source.
+trait ZipInput: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ZipInput for T {}
+
+/// How many times `max_whole_object_mib` a zip may unpack to in all. Entries are
+/// unpacked to disk one at a time and removed once admitted, so this bounds the
+/// work a zip bomb can cause, not memory.
+const ZIP_UNPACK_FACTOR: u64 = 64;
+
+/// The files of a zip, without folders and macOS metadata, as (index, path,
+/// size the zip declares).
+fn zip_listing(
+    archive: &mut zip::ZipArchive<Box<dyn ZipInput>>,
+) -> Result<Vec<(usize, String, u64)>> {
     let mut out = Vec::new();
-    let mut left = limit;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
         let path = entry.name().to_string();
-        let base = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let base = path.rsplit('/').next().unwrap_or(&path);
         if base.starts_with('.') || path.starts_with("__MACOSX") {
             continue;
         }
-        // The size the zip declares is not trusted: the read is bounded too.
-        let mut data = Vec::with_capacity(entry.size().min(left) as usize);
-        (&mut entry)
-            .take(left.saturating_add(1))
-            .read_to_end(&mut data)?;
-        left = left
-            .checked_sub(data.len() as u64)
-            .with_context(|| format!("its files unpack to {}", over_limit(limit)))?;
-        out.push((path, data));
+        out.push((i, path, entry.size()));
     }
     Ok(out)
 }
+
+/// A zip entry unpacked to a file of its own in the spool.
+struct Unpacked {
+    file: NamedTempFile,
+    sha: String,
+    size: u64,
+}
+
+/// Unpacks one entry to a new file in `dir`, hashing it as it is written. The
+/// size the zip declares is not trusted: `left`, what the zip may still unpack
+/// to, bounds what is written.
+fn unpack_entry(
+    archive: &mut zip::ZipArchive<Box<dyn ZipInput>>,
+    index: usize,
+    dir: &Path,
+    left: &mut u64,
+    total: u64,
+) -> Result<Unpacked> {
+    use sha2::{Digest, Sha256};
+    let mut entry = archive.by_index(index)?;
+    let mut file = NamedTempFile::new_in(dir)
+        .map_err(|e| anyhow::Error::new(SpoolError::new(dir, &e.to_string())))?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    let mut size = 0u64;
+    let mut input = (&mut entry).take(left.saturating_add(1));
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > *left {
+            return Err(ZipOverLimit(total).into());
+        }
+        hash.update(&buf[..n]);
+        file.write_all(&buf[..n])
+            .map_err(|e| anyhow::Error::new(SpoolError::new(dir, &e.to_string())))?;
+    }
+    file.flush()?;
+    *left -= size;
+    Ok(Unpacked {
+        file,
+        sha: hex::encode(hash.finalize()),
+        size,
+    })
+}
+
+/// A zip whose files unpack to more than `ZIP_UNPACK_FACTOR` times the source's
+/// limit: refused for its size, so it is retried when the limit is raised.
+#[derive(Debug)]
+struct ZipOverLimit(u64);
+
+impl std::fmt::Display for ZipOverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "its files unpack to more than {} MiB, {ZIP_UNPACK_FACTOR} times max_whole_object_mib",
+            self.0 >> 20
+        )
+    }
+}
+
+impl std::error::Error for ZipOverLimit {}
 
 fn over_limit(limit: u64) -> String {
     format!(
@@ -691,6 +756,14 @@ impl FeedRunner {
             .await
             .map_err(|e| ScanError(Listing, e))?;
         let leased = self.leased.load(Ordering::Acquire);
+        // What an earlier run left half admitted is taken again from the start.
+        let discarded = self
+            .db
+            .discard_unfinished(&self.feed.id)
+            .map_err(|e| ScanError(Listing, e))?;
+        if discarded > 0 {
+            tracing::warn!(feed = %self.feed.id, files = discarded, "files left half admitted were discarded");
+        }
         // The objects this pass dealt with: taken, already taken, or gone.
         let mut done = HashSet::new();
         // The first object this pass could not fetch.
@@ -732,6 +805,22 @@ impl FeedRunner {
             {
                 done.insert(key);
                 continue;
+            }
+            // Refused for its size under a limit this large, it stays where it
+            // is and is not downloaded again; a raised limit takes it.
+            if let Some(mib) = self.whole_limit_mib().filter(|_| size > 0) {
+                let known = self
+                    .db
+                    .refused_for_size(&self.feed.id, &name, size, mib)
+                    .map_err(|e| ScanError(Taking, e))?;
+                if !known && self.refused_by_listing(&name, size, mib) {
+                    self.refuse_by_listing(&name, size, mib)
+                        .map_err(|e| ScanError(Taking, e))?;
+                }
+                if known || self.refused_by_listing(&name, size, mib) {
+                    done.insert(key);
+                    continue;
+                }
             }
             // Under the lease, it is renewed before each download: a pass over
             // large objects outlives it, and another instance would take the
@@ -863,6 +952,51 @@ impl FeedRunner {
         }
     }
 
+    /// The source's limit in MiB, `None` where there is none (`whole_limit`).
+    fn whole_limit_mib(&self) -> Option<u64> {
+        match &self.feed.source {
+            SourceConfig::S3 {
+                max_whole_object_mib,
+                ..
+            } => Some(*max_whole_object_mib),
+            _ => None,
+        }
+    }
+
+    /// Whether an object of this name and size, as the listing gives it, is
+    /// certain to be refused for its size without being downloaded: it is read
+    /// whole whatever it holds. UTF-8 NDJSON streams and a zip is measured by
+    /// what it unpacks to, so neither can be told from the listing.
+    fn refused_by_listing(&self, name: &str, size: u64, mib: u64) -> bool {
+        size > mib.saturating_mul(1 << 20)
+            && !name.to_ascii_lowercase().ends_with(".zip")
+            && self
+                .feed
+                .format
+                .reader_for(name)
+                .is_some_and(|f| f != Format::Ndjson)
+    }
+
+    /// Records an object refused for its size, from its listing alone: it is
+    /// left where it is, and not looked at again until the limit is raised.
+    fn refuse_by_listing(&self, name: &str, size: u64, mib: u64) -> Result<()> {
+        let sha = reader::sha256_hex(format!("refused:{name}:{size}").as_bytes());
+        let file = NewFile {
+            feed: &self.feed.id,
+            source_name: &self.feed.name,
+            name,
+            sha: &sha,
+            size,
+            source_key: None,
+            origin: None,
+        };
+        let why = anyhow::anyhow!("the object is {}", over_limit(mib << 20));
+        if let (Admission::Admitted(id), _) = self.admit(&file, Err(why))? {
+            self.db.mark_refused(id, mib)?;
+        }
+        Ok(())
+    }
+
     /// Transforms and delivers at the same time: HFS takes each transformed
     /// batch while Python works on the next, instead of after the whole file.
     async fn transform_and_deliver(&self) -> Result<()> {
@@ -937,6 +1071,11 @@ impl FeedRunner {
             }
         };
         if keep && readable {
+            return Ok(());
+        }
+        // Refused for its size: it stays at its source, to be taken when the
+        // limit is raised.
+        if !readable && self.db.refused_over(file_id)?.is_some() {
             return Ok(());
         }
         let archived = self
@@ -1057,7 +1196,11 @@ impl FeedRunner {
         let limit = self.whole_limit();
         if file.size > limit {
             let why = anyhow::anyhow!("the object is {}", over_limit(limit));
-            return self.admit(file, Err(why));
+            let (admission, readable) = self.admit(file, Err(why))?;
+            if let (Admission::Admitted(id), Some(mib)) = (admission, self.whole_limit_mib()) {
+                self.db.mark_refused(id, mib)?;
+            }
+            return Ok((admission, readable));
         }
         let mut bytes = Vec::with_capacity(file.size as usize);
         rewound(spooled)?
@@ -1078,7 +1221,16 @@ impl FeedRunner {
         let same = self.same_reader(name);
         let mut chunks = reader::NdjsonChunks::new(body);
         let mut records = 0usize;
-        let (admission, unreadable) = self.db.admit_file_chunked(
+        // Under the lease, each chunk renews it: an admission of a large
+        // object outlives it, and one that lost the source stops.
+        let fence = self
+            .leased
+            .load(Ordering::Acquire)
+            .then(|| crate::db::Fence {
+                owner: &self.instance,
+                ttl_ms: self.lease_ttl_ms(),
+            });
+        let (admission, unreadable) = self.db.admit_chunked(
             file,
             &mut || {
                 let chunk = chunks
@@ -1093,6 +1245,7 @@ impl FeedRunner {
                 }))
             },
             same.as_deref(),
+            fence,
         )?;
         if let Admission::Admitted(_) = admission {
             match &unreadable {
@@ -1119,9 +1272,9 @@ impl FeedRunner {
     async fn unpack(&self, key: &str, name: &str, sha: &str, size: u64, body: Body) -> Result<()> {
         let feed = &self.feed.id;
         // Opened first: a spool that cannot be read leaves no container behind.
-        let (spooled, bytes) = match body {
-            Body::Memory(bytes) => (None, bytes),
-            Body::Spooled(file) => (Some((rewound(&file)?, file)), Vec::new()),
+        let input: Box<dyn ZipInput> = match &body {
+            Body::Memory(bytes) => Box::new(std::io::Cursor::new(bytes.clone())),
+            Body::Spooled(file) => Box::new(BufReader::new(rewound(file)?)),
         };
         let container = self
             .db
@@ -1134,32 +1287,38 @@ impl FeedRunner {
             // By its reader, below.
             Format::Fhir => &[][..],
         };
+        // Each entry is unpacked to a file of its own, one at a time, and the
+        // file goes once the entry is admitted. The limit is on each entry read
+        // whole (`admit_spooled`); a zip may unpack to a multiple of it in all.
         let limit = self.whole_limit();
-        let entries = match tokio::task::spawn_blocking(move || match spooled {
-            // `_file` is held so the spooled zip stays until it is read.
-            Some((reader, _file)) => zip_entries(BufReader::new(reader), limit),
-            None => zip_entries(std::io::Cursor::new(bytes), limit),
+        let total = limit.saturating_mul(ZIP_UNPACK_FACTOR);
+        let dir = self.bulk_dir.join("spool").join(feed);
+        let listed = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut archive = zip::ZipArchive::new(input)?;
+            let listing = zip_listing(&mut archive)?;
+            Ok((archive, listing))
         })
         .await?
-        {
-            Ok(entries) => entries,
-            Err(e) => {
-                self.db.fail_file(container, &format!("{e:#}"))?;
-                self.alerts.raise(
-                    Some(feed),
-                    "unreadable_file",
-                    &format!("{}: cannot open {name}: {e:#}", self.feed.name),
-                )?;
-                let archived = self
-                    .source()
-                    .acknowledge(key, &format!("{container}-{name}"))
-                    .await?;
-                return self.db.mark_file_archived(container, &archived);
+        .and_then(|(archive, listing)| {
+            // The declared sizes are not trusted, but a zip declaring too much
+            // is refused before anything is unpacked.
+            let declared = listing.iter().fold(0u64, |n, e| n.saturating_add(e.2));
+            if declared > total {
+                return Err(ZipOverLimit(total).into());
             }
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| anyhow::Error::new(SpoolError::new(&dir, &e.to_string())))?;
+            Ok((archive, listing))
+        });
+        let (mut archive, listing) = match listed {
+            Ok(ok) => ok,
+            Err(e) => return self.zip_failed(key, name, container, e).await,
         };
+        let mut left = total;
+        let mut refused = false;
         let mut taken = 0;
         let mut stage_count = 0usize;
-        for (path, data) in entries {
+        for (index, path, _) in listing {
             let extension = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
             let reader = self.feed.format.reader_for(&path);
             let fits = match self.feed.format {
@@ -1170,10 +1329,37 @@ impl FeedRunner {
                 tracing::debug!(feed, file = %name, entry = %path, "entry skipped: not a {} file", self.feed.format.as_str());
                 continue;
             }
+            let (back, unpacked) = {
+                let dir = dir.clone();
+                let mut remaining = left;
+                tokio::task::spawn_blocking(move || {
+                    let r = unpack_entry(&mut archive, index, &dir, &mut remaining, total);
+                    (archive, r.map(|u| (u, remaining)))
+                })
+                .await?
+            };
+            archive = back;
+            let (entry, remaining) = match unpacked {
+                Ok(ok) => ok,
+                Err(e) => return self.zip_failed(key, name, container, e).await,
+            };
+            left = remaining;
+            let Unpacked {
+                file: spooled,
+                sha: entry_sha,
+                size: entry_size,
+            } = entry;
             // A `.json` entry is read first: a manifest is not a load at all.
             let mut read = None;
-            if self.feed.format == Format::Fhir && reader == Some(Format::FhirBundle) {
-                let early = self.read(&path, &data);
+            if self.feed.format == Format::Fhir
+                && reader == Some(Format::FhirBundle)
+                && entry_size <= limit
+            {
+                let mut bytes = Vec::with_capacity(entry_size as usize);
+                rewound(&spooled)?
+                    .read_to_end(&mut bytes)
+                    .context("reading the unpacked entry")?;
+                let early = self.read(&path, &bytes);
                 if matches!(early, Ok(None)) {
                     tracing::debug!(feed, file = %name, entry = %path, "entry skipped: a bulk export manifest");
                     continue;
@@ -1181,7 +1367,6 @@ impl FeedRunner {
                 read = Some(early);
             }
             let entry_name = format!("{name}!/{path}");
-            let entry_sha = reader::sha256_hex(&data);
             let found = self.db.find_file_by_hash(
                 feed,
                 &entry_sha,
@@ -1193,7 +1378,7 @@ impl FeedRunner {
                     &self.feed.name,
                     &entry_name,
                     &entry_sha,
-                    data.len() as u64,
+                    entry_size,
                     original,
                 )?;
                 continue;
@@ -1205,14 +1390,18 @@ impl FeedRunner {
                 // turned out to be taken already.
                 stage_count += 1;
                 let base = format!("{stage_count}.ndjson");
-                match self.source().put_unpacked(container, &base, &data).await? {
+                match self
+                    .source()
+                    .put_unpacked(container, &base, spooled.path())
+                    .await?
+                {
                     Some(key) => Some((key, "store")),
                     None => {
                         let dir = self.bulk_dir.join("unpacked").join(container.to_string());
                         std::fs::create_dir_all(&dir)
                             .with_context(|| format!("creating {}", dir.display()))?;
                         let local = dir.join(&base);
-                        std::fs::write(&local, &data)
+                        std::fs::copy(spooled.path(), &local)
                             .with_context(|| format!("writing {}", local.display()))?;
                         Some((local.to_string_lossy().into_owned(), "staged"))
                     }
@@ -1222,38 +1411,89 @@ impl FeedRunner {
             };
             // Each entry is admitted in a transaction of its own; one that fails
             // part way leaves the container recognised by its hash next time.
-            let (admission, _) = self.admit(
-                &NewFile {
-                    feed,
-                    source_name: &self.feed.name,
-                    name: &entry_name,
-                    sha: &entry_sha,
-                    size: data.len() as u64,
-                    source_key: staged.as_ref().map(|(key, _)| key.as_str()),
-                    origin: staged.as_ref().map(|(_, origin)| *origin),
-                },
-                read.unwrap_or_else(|| self.read(&path, &data)),
-            )?;
-            if let Admission::AlreadyTaken(original) = admission {
-                // Taken meanwhile: a duplicate. A copy staged on disk goes; one
-                // staged in the store stays where it was written (the source has
-                // no way to remove a single object), under a name not used again.
-                if let Some((path, "staged")) = &staged {
+            let file = NewFile {
+                feed,
+                source_name: &self.feed.name,
+                name: &entry_name,
+                sha: &entry_sha,
+                size: entry_size,
+                source_key: staged.as_ref().map(|(key, _)| key.as_str()),
+                origin: staged.as_ref().map(|(_, origin)| *origin),
+            };
+            let (admission, readable) = match read {
+                Some(read) => self.admit(&file, read)?,
+                None => blocking(|| self.admit_spooled(&file, &spooled))?,
+            };
+            let unstage = |staged: &Option<(String, &str)>| {
+                // A copy staged on disk goes; one staged in the store stays where
+                // it was written (the source has no way to remove a single
+                // object), under a name not used again.
+                if let Some((path, "staged")) = staged {
                     let _ = std::fs::remove_file(path);
                 }
-                self.db.insert_duplicate(
-                    feed,
-                    &self.feed.name,
-                    &entry_name,
-                    &entry_sha,
-                    data.len() as u64,
-                    original,
-                )?;
-                continue;
+            };
+            match admission {
+                Admission::AlreadyTaken(original) => {
+                    // Taken meanwhile: a duplicate.
+                    unstage(&staged);
+                    self.db.insert_duplicate(
+                        feed,
+                        &self.feed.name,
+                        &entry_name,
+                        &entry_sha,
+                        entry_size,
+                        original,
+                    )?;
+                }
+                Admission::Admitted(id) => {
+                    if !readable && self.db.refused_over(id)?.is_some() {
+                        // Too large to read whole: the zip is taken again, and
+                        // this entry with it, when the limit is raised.
+                        refused = true;
+                        unstage(&staged);
+                    }
+                    taken += 1;
+                }
             }
-            taken += 1;
         }
         tracing::info!(feed, file = %name, entries = taken, "unpacked");
+        if let (true, Some(mib)) = (refused, self.whole_limit_mib()) {
+            // It stays at its source, to be taken when the limit is raised.
+            return self.db.mark_refused(container, mib);
+        }
+        let archived = self
+            .source()
+            .acknowledge(key, &format!("{container}-{name}"))
+            .await?;
+        self.db.mark_file_archived(container, &archived)
+    }
+
+    /// A zip that cannot be unpacked: unreadable. Refused for its size, or for
+    /// a spool that could not be written, it stays at its source to be taken
+    /// again; any other is archived.
+    async fn zip_failed(
+        &self,
+        key: &str,
+        name: &str,
+        container: i64,
+        e: anyhow::Error,
+    ) -> Result<()> {
+        let feed = &self.feed.id;
+        self.db.fail_file(container, &format!("{e:#}"))?;
+        self.alerts.raise(
+            Some(feed),
+            "unreadable_file",
+            &format!("{}: cannot open {name}: {e:#}", self.feed.name),
+        )?;
+        if e.downcast_ref::<ZipOverLimit>().is_some() {
+            if let Some(mib) = self.whole_limit_mib() {
+                return self.db.mark_refused(container, mib);
+            }
+        } else if e.downcast_ref::<SpoolError>().is_some() {
+            // Not the zip's fault: taken again by a later pass (a limit of 0 is
+            // never reached by the source's).
+            return self.db.mark_refused(container, 0);
+        }
         let archived = self
             .source()
             .acknowledge(key, &format!("{container}-{name}"))
@@ -1556,7 +1796,7 @@ impl FeedRunner {
                 }
                 _ => match sub.status_url.as_deref() {
                     None => Ok(Some(("kickoff", None))),
-                    Some(url) => match bulk.poll(url).await {
+                    Some(url) => match bulk.poll_in(url, &self.bulk_dir.join(&sub.token)).await {
                         Ok(Poll::InProgress) => Ok(None),
                         Ok(Poll::Done {
                             references,
@@ -1564,7 +1804,7 @@ impl FeedRunner {
                             first_error,
                         }) => {
                             if self
-                                .settle(&sub.token, claim, &references, errors, first_error)
+                                .settle(&sub.token, claim, references, errors, first_error)
                                 .await?
                             {
                                 Ok(Some(("done", None)))
@@ -1663,7 +1903,7 @@ impl FeedRunner {
         &self,
         token: &str,
         claim: crate::db::Claim,
-        references: &std::collections::HashSet<String>,
+        references: bulk::references::References,
         errors: usize,
         first_error: Option<String>,
     ) -> Result<bool> {
@@ -1687,13 +1927,20 @@ impl FeedRunner {
             }
             let mut sent = Vec::with_capacity(page.len());
             let mut missing = Vec::new();
-            for (record_id, _, resources) in &page {
-                let reference = resources
-                    .get(0)
-                    .and_then(|r| transform::check_resource(r).ok())
-                    .map(|key| fhir::request_url(&key));
+            let wanted: Vec<Option<String>> = page
+                .iter()
+                .map(|(_, _, resources)| {
+                    resources
+                        .get(0)
+                        .and_then(|r| transform::check_resource(r).ok())
+                        .map(|key| fhir::request_url(&key))
+                })
+                .collect();
+            let candidates: Vec<String> = wanted.iter().flatten().cloned().collect();
+            let found = references.contains_many(&candidates)?;
+            for ((record_id, _, _), reference) in page.iter().zip(wanted) {
                 match reference {
-                    Some(r) if references.contains(&r) => {
+                    Some(r) if found.contains(&r) => {
                         sent.push((*record_id, json!([{"reference": r, "via": "$bulk-submit"}])))
                     }
                     _ => missing.push(*record_id),

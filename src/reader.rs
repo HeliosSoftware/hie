@@ -211,11 +211,14 @@ fn ndjson_record(line_no: i64, line: &str) -> Option<SourceRecord> {
 const CHUNK_BYTES: usize = 8 << 20;
 /// The longest line `NdjsonChunks` reads: a line is held, and parsed, whole.
 const MAX_LINE_BYTES: usize = 64 << 20;
+/// How much of a line over the limit is kept, as the text of its rejected record.
+const REJECTED_PREFIX_BYTES: usize = 256;
 
 /// Reads NDJSON from a stream a chunk at a time, giving the same records as
 /// `read_ndjson` over the decoded file while holding only one chunk of them,
-/// bounded in records and in bytes. A line over `MAX_LINE_BYTES` makes the file
-/// unreadable, and so does UTF-16 text: that is read whole, by `read`, within a
+/// bounded in records and in bytes. A line over `MAX_LINE_BYTES` is dropped
+/// without being held, and is a rejected record with its first bytes as text;
+/// the rest of the file is read. UTF-16 text makes the file unreadable: that is read whole, by `read`, within a
 /// limit the caller sets.
 pub struct NdjsonChunks<R> {
     input: R,
@@ -256,6 +259,27 @@ impl<R: BufRead> NdjsonChunks<R> {
         Ok((!chunk.is_empty()).then_some(chunk))
     }
 
+    /// Drops the rest of the current line, up to and including its line feed,
+    /// without keeping any of it.
+    fn skip_line(&mut self) -> Result<()> {
+        loop {
+            let buf = self.input.fill_buf().context("reading NDJSON")?;
+            if buf.is_empty() {
+                return Ok(());
+            }
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    self.input.consume(i + 1);
+                    return Ok(());
+                }
+                None => {
+                    let n = buf.len();
+                    self.input.consume(n);
+                }
+            }
+        }
+    }
+
     /// Reads one line into `chunk`; returns the bytes its record came from.
     fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<usize> {
         self.line.clear();
@@ -282,11 +306,23 @@ impl<R: BufRead> NdjsonChunks<R> {
             line = rest.strip_suffix(b"\r").unwrap_or(rest);
         }
         if line.len() > self.max_line {
-            bail!(
+            // Too long to hold: this line alone is rejected, the file goes on.
+            let complete = self.line.ends_with(b"\n");
+            let shown = &self.line[..self.line.len().min(REJECTED_PREFIX_BYTES)];
+            let prefix = String::from_utf8_lossy(shown).into_owned();
+            let message = format!(
                 "line {} is longer than {} bytes",
-                self.line_no,
-                self.max_line
+                self.line_no, self.max_line
             );
+            if !complete {
+                self.skip_line()?;
+            }
+            chunk.push(SourceRecord {
+                line: self.line_no,
+                raw: json!({ "_text": prefix }),
+                parse_error: Some(message),
+            });
+            return Ok(read);
         }
         // A line feed is never part of a longer UTF-8 sequence, so checking
         // line by line accepts exactly what checking the whole file does.
@@ -525,16 +561,43 @@ mod tests {
     }
 
     #[test]
-    fn a_line_over_the_limit_makes_the_file_unreadable() {
-        let read = |file: &str| NdjsonChunks::with_limits(file.as_bytes(), 100, 7).next_chunk(10);
+    fn a_line_over_the_limit_is_one_rejected_record() {
+        let read = |file: &str| {
+            NdjsonChunks::with_limits(file.as_bytes(), 100, 7)
+                .next_chunk(10)
+                .unwrap()
+                .unwrap()
+        };
         // Seven bytes, with and without what is not part of the line.
         for file in ["{\"a\":1}", "{\"a\":1}\r\n", "\u{feff}{\"a\":1}\r\n"] {
-            assert_eq!(read(file).unwrap().unwrap().len(), 1, "{file:?}");
+            let records = read(file);
+            assert_eq!(records.len(), 1, "{file:?}");
+            assert!(records[0].parse_error.is_none(), "{file:?}");
         }
-        for file in ["{\"a\":12}\n", "{}\n{\"a\":\"a much longer line\"}\n"] {
-            let error = read(file).unwrap_err().to_string();
-            assert!(error.contains("is longer than 7 bytes"), "{error}");
+        // Over the limit: that line alone is rejected, with or without a final
+        // line feed, and the lines around it are read.
+        for file in [
+            "{}\n{\"a\":\"a much longer line\"}\n{\"b\":1}\n",
+            "{}\n{\"a\":\"a much longer line\"}\n{\"b\":1}",
+            "{}\n{\"a\":12}\n{\"b\":1}\n",
+        ] {
+            let records = read(file);
+            let lines: Vec<_> = records.iter().map(|r| r.line).collect();
+            assert_eq!(lines, [1, 2, 3], "{file:?}");
+            assert!(records[0].parse_error.is_none() && records[2].parse_error.is_none());
+            let error = records[1].parse_error.as_deref().unwrap();
+            assert!(error.contains("line 2 is longer than 7 bytes"), "{error}");
+            assert!(
+                records[1].raw["_text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("{\"a\":")
+            );
         }
+        // A last line over the limit, without a line feed, ends the file.
+        let records = read("{}\n{\"a\":\"a much longer line\"}");
+        assert_eq!(records.len(), 2);
+        assert!(records[1].parse_error.is_some());
     }
 
     #[test]

@@ -6,7 +6,6 @@
 //! are therefore mapped to records by `Type/id`, which every pass-through record
 //! carries.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +15,8 @@ use crate::credentials::Credentials;
 use crate::destination::Destination;
 use crate::fhir::{self, SendError};
 use crate::manifest::{LINE_MAX, origin};
+
+pub mod references;
 
 /// Whether `path` lies inside `dir`, as the filesystem resolves both (symbolic
 /// links and `..` included). A path that cannot be resolved, because it is missing
@@ -192,18 +193,37 @@ fn redirected_to(response: &reqwest::Response, from: &str) -> Option<String> {
 }
 
 /// What a status poll found.
-#[derive(Debug)]
 pub enum Poll {
     InProgress,
     Done {
-        /// `Type/id` of every resource HFS stored.
-        references: HashSet<String>,
+        /// `Type/id` of every resource HFS stored, kept on disk.
+        references: references::References,
         /// How many outcomes HFS gave about lines it could not store.
         errors: usize,
         /// The first of them.
         first_error: Option<String>,
     },
 }
+
+impl std::fmt::Debug for Poll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Poll::InProgress => f.write_str("InProgress"),
+            Poll::Done {
+                errors,
+                first_error,
+                ..
+            } => f
+                .debug_struct("Done")
+                .field("errors", errors)
+                .field("first_error", first_error)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// How many receipt references are collected before they go to the file.
+const REFERENCE_BATCH: usize = 5_000;
 
 /// The most of a refusal's body kept: an OperationOutcome is far smaller,
 /// and a longer body (a proxy's page) is drained but not kept.
@@ -513,7 +533,18 @@ impl BulkSubmitter {
     /// One poll of the status URL. Done means every page of the status manifest and
     /// every receipt file were read.
     pub async fn poll(&self, status_url: &str) -> Result<Poll, SendError> {
-        let mut references = HashSet::new();
+        self.poll_in(status_url, &std::env::temp_dir().join("hie-bulk"))
+            .await
+    }
+
+    /// `poll`, keeping the references of the receipts in a temporary file
+    /// inside `dir`: they grow with the submission, so they are not held in
+    /// memory. The file goes with the `Poll` that holds it.
+    pub async fn poll_in(&self, status_url: &str, dir: &Path) -> Result<Poll, SendError> {
+        let mut references = references::References::new(dir)
+            .map_err(|e| SendError::Transient(format!("receipt references: {e:#}")))?;
+        let mut batch: Vec<String> = Vec::new();
+        let mut store_error: Option<String> = None;
         let mut errors = 0;
         let mut first_error = None;
         let mut next = Some(status_url.to_string());
@@ -559,7 +590,13 @@ impl BulkSubmitter {
                             .and_then(|l| l.get("reference"))
                             .and_then(Value::as_str)
                         {
-                            references.insert(reference.to_string());
+                            batch.push(reference.to_string());
+                            if batch.len() >= REFERENCE_BATCH {
+                                if let Err(e) = references.insert_batch(&batch) {
+                                    store_error.get_or_insert(format!("{e:#}"));
+                                }
+                                batch.clear();
+                            }
                         }
                     })
                     .await?;
@@ -584,6 +621,12 @@ impl BulkSubmitter {
                 .find(|l| l["relation"] == "next")
                 .and_then(|l| l["url"].as_str())
                 .map(str::to_string);
+        }
+        if let Err(e) = references.insert_batch(&batch) {
+            store_error.get_or_insert(format!("{e:#}"));
+        }
+        if let Some(e) = store_error {
+            return Err(SendError::Transient(format!("receipt references: {e}")));
         }
         Ok(Poll::Done {
             references,
@@ -757,6 +800,7 @@ pub fn token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     /// The token goes by origin: scheme, host and port all count, the path does not.
     #[test]
@@ -876,7 +920,11 @@ mod tests {
         else {
             panic!("{polled:?}");
         };
-        assert_eq!(references, HashSet::from(["Patient/a".to_string()]));
+        let both = ["Patient/a".to_string(), "Patient/b".to_string()];
+        assert_eq!(
+            references.contains_many(&both).unwrap(),
+            HashSet::from(["Patient/a".to_string()])
+        );
         assert_eq!(errors, 2);
         let first_error = first_error.unwrap();
         assert!(first_error.contains("longer than"), "{first_error}");

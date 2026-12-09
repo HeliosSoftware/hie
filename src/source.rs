@@ -61,6 +61,12 @@ pub enum Fetched {
 #[derive(Debug)]
 pub struct SpoolError(String);
 
+impl SpoolError {
+    pub fn new(dir: &Path, why: &str) -> Self {
+        SpoolError(format!("unpacking to {}: {why}", dir.display()))
+    }
+}
+
 impl std::fmt::Display for SpoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -1135,15 +1141,15 @@ impl Source {
         Ok(Some(key))
     }
 
-    /// Writes an entry unpacked from a zip next to the archive, so HFS can fetch
-    /// it by a pre-signed URL on the `source_objects` bulk path. `None` when the
-    /// store cannot be written or cannot sign: the engine then keeps the entry
-    /// itself and serves it.
+    /// Writes an entry unpacked from a zip, kept in a file, next to the archive,
+    /// so HFS can fetch it by a pre-signed URL on the `source_objects` bulk path.
+    /// `None` when the store cannot be written or cannot sign: the engine then
+    /// keeps the entry itself and serves it. The file is streamed, not held.
     pub async fn put_unpacked(
         &self,
         container: i64,
         name: &str,
-        bytes: &[u8],
+        file: &Path,
     ) -> Result<Option<String>> {
         let Source::Object(o) = self else {
             return Ok(None);
@@ -1152,10 +1158,19 @@ impl Source {
             return Ok(None);
         }
         let key = format!("{}/unpacked/{container}/{name}", o.archive);
-        o.store
-            .put(&object_path(&key)?, bytes.to_vec().into())
+        let mut from = tokio::fs::File::open(file)
             .await
-            .with_context(|| format!("writing {key}"))?;
+            .with_context(|| format!("reading {}", file.display()))?;
+        let mut to = object_store::buffered::BufWriter::new(o.store.clone(), object_path(&key)?);
+        let copied = tokio::io::copy(&mut from, &mut to).await;
+        let done = match copied {
+            Ok(_) => tokio::io::AsyncWriteExt::shutdown(&mut to).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            let _ = to.abort().await;
+            return Err(anyhow::Error::new(e)).with_context(|| format!("writing {key}"));
+        }
         Ok(Some(key))
     }
 
