@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 # GitHub-hosted runners, unlike ci.yml: these jobs need a local Docker and no
-# secrets, so they also run on pull requests from forks.
+# secrets, so they also run on pull requests from forks and from Dependabot.
 jobs:
   trivy-config:
     name: Dockerfile check (Trivy)
@@ -93,8 +93,9 @@ jobs:
               | "| " + join(" | ") + " |"' audit.json
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # The smoke test can fail the job; the Trivy scan only reports.
   trivy-image:
-    name: Container image (Trivy, report only)
+    name: Container image (smoke test, Trivy report only)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -109,6 +110,9 @@ jobs:
           # would report findings that a new build no longer has.
           pull: true
           tags: hie:scan
+      # The same check as ci.yml's image job, which those pull requests skip.
+      - name: Smoke test
+        run: .github/scripts/image-smoke.sh hie:scan "scan-${{ github.run_id }}"
       - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
