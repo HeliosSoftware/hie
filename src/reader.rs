@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufRead, Read};
 
 use anyhow::{Context, Result, bail};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -56,6 +58,479 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
         Ok(s) => Ok(s),
         Err(_) => bail!(NOT_TEXT),
     }
+}
+
+/// Encoding detected while streaming a source object's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamedEncoding {
+    Utf8 { skip_bom: bool },
+    Utf16Le,
+    Utf16Be,
+}
+
+/// Incremental UTF-8/BOM validator matching `decode_text`'s encoding rules and
+/// error messages without buffering the whole file in memory.
+#[derive(Debug, Default)]
+pub struct Utf8StreamValidator {
+    header: Vec<u8>,
+    header_done: bool,
+    encoding: Option<StreamedEncoding>,
+    carry: [u8; 4],
+    carry_len: usize,
+    offset_after_bom: usize,
+    error: Option<String>,
+}
+
+impl Utf8StreamValidator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, mut chunk: &[u8]) {
+        if self.error.is_some() || chunk.is_empty() {
+            return;
+        }
+        if !self.header_done {
+            let need = 3 - self.header.len();
+            let take = need.min(chunk.len());
+            self.header.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+            if self.header.len() < 3 {
+                return;
+            }
+            self.resolve_header();
+        }
+        self.push_body(chunk);
+    }
+
+    pub fn finish(mut self) -> std::result::Result<StreamedEncoding, String> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        if !self.header_done {
+            self.resolve_header();
+        }
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        let enc = self
+            .encoding
+            .unwrap_or(StreamedEncoding::Utf8 { skip_bom: false });
+        if let StreamedEncoding::Utf8 { skip_bom } = enc
+            && self.carry_len > 0
+        {
+            return Err(if skip_bom {
+                format!(
+                    "incomplete utf-8 byte sequence from index {}",
+                    self.offset_after_bom
+                )
+            } else {
+                "file is not UTF-8 or UTF-16 with a byte-order mark".to_string()
+            });
+        }
+        Ok(enc)
+    }
+
+    fn resolve_header(&mut self) {
+        self.header_done = true;
+        if self.header.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            self.encoding = Some(StreamedEncoding::Utf8 { skip_bom: true });
+            return;
+        }
+        if self.header.starts_with(&[0xFF, 0xFE]) {
+            self.encoding = Some(StreamedEncoding::Utf16Le);
+            return;
+        }
+        if self.header.starts_with(&[0xFE, 0xFF]) {
+            self.encoding = Some(StreamedEncoding::Utf16Be);
+            return;
+        }
+        self.encoding = Some(StreamedEncoding::Utf8 { skip_bom: false });
+        let prefix = std::mem::take(&mut self.header);
+        self.push_body(&prefix);
+    }
+
+    fn push_body(&mut self, mut chunk: &[u8]) {
+        if self.error.is_some() || chunk.is_empty() {
+            return;
+        }
+        let Some(StreamedEncoding::Utf8 { skip_bom }) = self.encoding else {
+            return;
+        };
+        if self.carry_len > 0 {
+            let mut combined = [0u8; 8];
+            combined[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
+            let take = (4 - self.carry_len).min(chunk.len());
+            combined[self.carry_len..self.carry_len + take].copy_from_slice(&chunk[..take]);
+            let total = self.carry_len + take;
+            match std::str::from_utf8(&combined[..total]) {
+                Ok(_) => {
+                    self.offset_after_bom += total;
+                    self.carry_len = 0;
+                    chunk = &chunk[take..];
+                }
+                Err(e) => {
+                    if e.valid_up_to() > 0 {
+                        let consumed_from_chunk = e.valid_up_to().saturating_sub(self.carry_len);
+                        self.offset_after_bom += e.valid_up_to();
+                        self.carry_len = 0;
+                        chunk = &chunk[consumed_from_chunk..];
+                    } else if let Some(len) = e.error_len() {
+                        self.record_utf8_err(skip_bom, Some(len), self.offset_after_bom);
+                        return;
+                    } else {
+                        // Still incomplete (chunk was tiny); keep combined bytes in carry.
+                        self.carry[..total].copy_from_slice(&combined[..total]);
+                        self.carry_len = total;
+                        return;
+                    }
+                }
+            }
+        }
+        match std::str::from_utf8(chunk) {
+            Ok(_) => {
+                self.offset_after_bom += chunk.len();
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                self.offset_after_bom += valid;
+                if let Some(len) = e.error_len() {
+                    self.record_utf8_err(skip_bom, Some(len), self.offset_after_bom);
+                } else {
+                    let rem = &chunk[valid..];
+                    self.carry[..rem.len()].copy_from_slice(rem);
+                    self.carry_len = rem.len();
+                }
+            }
+        }
+    }
+
+    fn record_utf8_err(&mut self, skip_bom: bool, error_len: Option<usize>, index: usize) {
+        self.error = Some(if skip_bom {
+            match error_len {
+                Some(len) => format!("invalid utf-8 sequence of {len} bytes from index {index}"),
+                None => format!("incomplete utf-8 byte sequence from index {index}"),
+            }
+        } else {
+            "file is not UTF-8 or UTF-16 with a byte-order mark".to_string()
+        });
+    }
+}
+
+/// Outcome of streaming NDJSON ingest + inline `$bulk-submit` passthrough preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassthroughLine {
+    /// Valid FHIR JSON object with non-empty `resourceType` and `id`.
+    Ready { raw: String, resource_ref: String },
+    /// Invalid JSON or non-object JSON (`error_kind = "parse"`).
+    ParseRejected { raw: String, error: String },
+    /// Valid JSON object missing `resourceType` or `id` (`error_kind = "validation"`).
+    ValidationRejected { raw: String, error: String },
+}
+
+/// Zero-copy JSON string (borrows when unescaped, allocates only on escapes).
+pub(crate) struct StrCow<'de>(pub(crate) Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for StrCow<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrCow<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON string")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(StrCow(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(StrCow(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(StrCow(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+/// Zero-allocation JSON validator driving `deserialize_any` so skipped values
+/// enforce the exact same string escape/surrogate, `f64` overflow, and
+/// recursion-depth checks as `serde_json::Value`.
+pub(crate) struct ValidatingAny;
+
+impl<'de> Deserialize<'de> for ValidatingAny {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ValidatingAny;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_borrowed_str<E>(self, _: &'de str) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_string<E>(self, _: String) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ValidatingAny)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(ValidatingAny)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<StrCow<'de>, ValidatingAny>()?.is_some() {}
+                Ok(ValidatingAny)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Extracts an optional string value while validating and ignoring any other JSON type.
+pub(crate) struct OptString(pub(crate) Option<String>);
+
+impl<'de> Deserialize<'de> for OptString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptString;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(Some(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(Some(v)))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map.next_entry::<StrCow<'de>, ValidatingAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+enum ProbeOutcome {
+    Object {
+        resource_type: Option<String>,
+        id: Option<String>,
+    },
+    NotObject,
+}
+
+impl<'de> Deserialize<'de> for ProbeOutcome {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ProbeOutcome;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(ProbeOutcome::NotObject)
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut resource_type = None;
+                let mut id = None;
+                while let Some(key) = map.next_key::<StrCow<'de>>()? {
+                    match key.0.as_ref() {
+                        "resourceType" => resource_type = map.next_value::<OptString>()?.0,
+                        "id" => id = map.next_value::<OptString>()?.0,
+                        _ => {
+                            let _ = map.next_value::<ValidatingAny>()?;
+                        }
+                    }
+                }
+                Ok(ProbeOutcome::Object { resource_type, id })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// `Read` adapter that hashes and counts bytes read so a live local file can
+/// be verified unchanged between its pre-check pass and its admission pass.
+pub struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    bytes_read: u64,
+}
+
+impl<R> HashingReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_read: 0,
+        }
+    }
+
+    pub fn finish(self) -> (String, u64) {
+        (hex::encode(self.hasher.finalize()), self.bytes_read)
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read += n as u64;
+        }
+        Ok(n)
+    }
+}
+
+/// Validates one non-empty NDJSON line for the passthrough `$bulk-submit` path
+/// without allocating a `serde_json::Value` DOM on valid lines. Any rejected
+/// line falls back to the exact `Value` + `check_resource` path so error text
+/// and stored `raw` stay byte-for-byte identical.
+pub fn analyze_passthrough_ndjson_line(line: &str) -> PassthroughLine {
+    if let Ok(ProbeOutcome::Object {
+        resource_type: Some(rt),
+        id: Some(id),
+    }) = serde_json::from_str::<ProbeOutcome>(line)
+        && !rt.is_empty()
+        && !id.is_empty()
+    {
+        let key = crate::fhir::DeliveryKey::Id {
+            resource_type: rt,
+            id,
+        };
+        return PassthroughLine::Ready {
+            raw: line.trim().to_string(),
+            resource_ref: crate::fhir::request_url(&key),
+        };
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(v @ Value::Object(_)) => match crate::transform::check_resource(&v) {
+            Ok(key @ crate::fhir::DeliveryKey::Id { .. }) => PassthroughLine::Ready {
+                raw: line.trim().to_string(),
+                resource_ref: crate::fhir::request_url(&key),
+            },
+            Ok(crate::fhir::DeliveryKey::Identifier { resource_type, .. }) => {
+                PassthroughLine::ValidationRejected {
+                    raw: v.to_string(),
+                    error: format!(
+                        "{resource_type} has no id; $bulk-submit stores resources by id"
+                    ),
+                }
+            }
+            Err(msg) => PassthroughLine::ValidationRejected {
+                raw: v.to_string(),
+                error: msg,
+            },
+        },
+        Ok(_) => PassthroughLine::ParseRejected {
+            raw: json!({ "_text": line }).to_string(),
+            error: "line is not a JSON object".into(),
+        },
+        Err(e) => PassthroughLine::ParseRejected {
+            raw: json!({ "_text": line }).to_string(),
+            error: format!("invalid JSON: {e}"),
+        },
+    }
+}
+
+/// Streams UTF-8 NDJSON lines from `reader`, skipping blank lines while
+/// preserving 1-based physical line numbers matching `str::lines().enumerate()`.
+/// The lines are cut by `NdjsonChunks`, with its limits: a line it cannot take
+/// (over `MAX_LINE_BYTES`, not UTF-8, or UTF-16 text) fails the whole stream.
+pub fn stream_passthrough_ndjson<R: BufRead>(
+    reader: R,
+    mut on_row: impl FnMut(i64, PassthroughLine) -> Result<()>,
+) -> Result<usize> {
+    let mut lines = NdjsonChunks::new(reader);
+    let mut count = 0usize;
+    while let Some((line_no, line, _)) = lines.next_line()? {
+        count += 1;
+        on_row(line_no, analyze_passthrough_ndjson_line(line))?;
+    }
+    Ok(count)
 }
 
 /// Cuts a source object into records according to the feed's format.
@@ -216,10 +691,12 @@ const MAX_LINE_BYTES: usize = 64 << 20;
 /// `read_ndjson` over the decoded file while holding only one chunk of them,
 /// bounded in records and in bytes. A line over `MAX_LINE_BYTES` makes the file
 /// unreadable, and so does UTF-16 text: that is read whole, by `read`, within a
-/// limit the caller sets.
+/// limit the caller sets. The lines it cuts are also what
+/// `stream_passthrough_ndjson` preflights.
 pub struct NdjsonChunks<R> {
     input: R,
-    line: Vec<u8>,
+    /// The last line read, whole: its terminator and, on the first, a byte-order mark.
+    line: String,
     line_no: i64,
     done: bool,
     chunk_bytes: usize,
@@ -236,7 +713,7 @@ impl<R: BufRead> NdjsonChunks<R> {
             chunk_bytes,
             max_line,
             input,
-            line: Vec::new(),
+            line: String::new(),
             line_no: 0,
             done: false,
         }
@@ -250,50 +727,71 @@ impl<R: BufRead> NdjsonChunks<R> {
         let max = max.max(1);
         let mut chunk = Vec::new();
         let mut bytes = 0;
-        while chunk.len() < max && bytes < self.chunk_bytes && !self.done {
-            bytes += self.read_line(&mut chunk)?;
+        while chunk.len() < max && bytes < self.chunk_bytes {
+            let Some((line_no, text, read)) = self.next_line()? else {
+                break;
+            };
+            chunk.extend(ndjson_record(line_no, text));
+            bytes += read;
         }
         Ok((!chunk.is_empty()).then_some(chunk))
     }
 
-    /// Reads one line into `chunk`; returns the bytes its record came from.
-    fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<usize> {
-        self.line.clear();
-        // Room for a byte-order mark and the terminator past the longest line.
-        let read = (&mut self.input)
-            .take(self.max_line as u64 + 5)
-            .read_until(b'\n', &mut self.line)
-            .context("reading NDJSON")?;
-        if read == 0 {
-            self.done = true;
-            return Ok(0);
-        }
-        self.line_no += 1;
-        let mut line = self.line.as_slice();
-        if self.line_no == 1 {
-            if line.starts_with(&[0xFF, 0xFE]) || line.starts_with(&[0xFE, 0xFF]) {
-                bail!("UTF-16 text is not read a chunk at a time");
+    /// The next line that is not blank: its number in the file, its text
+    /// without its terminator, and the bytes it took in the file; `None` at the
+    /// end. An error means the whole file is unreadable.
+    pub fn next_line(&mut self) -> Result<Option<(i64, &str, usize)>> {
+        let (start, end, read) = loop {
+            if self.done {
+                return Ok(None);
             }
-            line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
-        }
-        // As `str::lines`: a carriage return belongs to the terminator only
-        // before a line feed.
-        if let Some(rest) = line.strip_suffix(b"\n") {
-            line = rest.strip_suffix(b"\r").unwrap_or(rest);
-        }
-        if line.len() > self.max_line {
-            bail!(
-                "line {} is longer than {} bytes",
-                self.line_no,
-                self.max_line
-            );
-        }
-        // A line feed is never part of a longer UTF-8 sequence, so checking
-        // line by line accepts exactly what checking the whole file does.
-        let text = std::str::from_utf8(line).map_err(|_| anyhow::anyhow!(NOT_TEXT))?;
-        let before = chunk.len();
-        chunk.extend(ndjson_record(self.line_no, text));
-        Ok(if chunk.len() > before { read } else { 0 })
+            let mut line = std::mem::take(&mut self.line).into_bytes();
+            line.clear();
+            // Room for a byte-order mark and the terminator past the longest line.
+            let read = (&mut self.input)
+                .take(self.max_line as u64 + 5)
+                .read_until(b'\n', &mut line)
+                .context("reading NDJSON")?;
+            if read == 0 {
+                self.done = true;
+                return Ok(None);
+            }
+            self.line_no += 1;
+            let mut start = 0;
+            if self.line_no == 1 {
+                if line.starts_with(&[0xFF, 0xFE]) || line.starts_with(&[0xFE, 0xFF]) {
+                    bail!("UTF-16 text is not read a chunk at a time");
+                }
+                if line.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    start = 3;
+                }
+            }
+            // As `str::lines`: a carriage return belongs to the terminator only
+            // before a line feed.
+            let mut end = line.len();
+            if line[start..end].ends_with(b"\n") {
+                end -= 1;
+                if line[start..end].ends_with(b"\r") {
+                    end -= 1;
+                }
+            }
+            if end - start > self.max_line {
+                bail!(
+                    "line {} is longer than {} bytes",
+                    self.line_no,
+                    self.max_line
+                );
+            }
+            // A line feed is never part of a longer UTF-8 sequence, so checking
+            // line by line accepts exactly what checking the whole file does.
+            let line = String::from_utf8(line).map_err(|_| anyhow::anyhow!(NOT_TEXT))?;
+            let blank = line[start..end].trim().is_empty();
+            self.line = line;
+            if !blank {
+                break (start, end, read);
+            }
+        };
+        Ok(Some((self.line_no, &self.line[start..end], read)))
     }
 }
 
@@ -545,5 +1043,176 @@ mod tests {
         assert_eq!(error.to_string(), NOT_TEXT);
         assert!(chunks_of(b"\xEF\xBB\xBF\xC3\x28", 2).is_err());
         assert!(chunks_of(&[0xFF, 0xFE, 0x41], 2).is_err());
+    }
+
+    #[test]
+    fn utf8_stream_validator_matches_decode_text_across_chunk_sizes() {
+        let utf16le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("a,b".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let utf16be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("a,b".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("ascii", b"{\"resourceType\":\"Patient\",\"id\":\"1\"}\n"),
+            (
+                "multibyte",
+                "{\"name\":\"Jos\u{00E9} \u{1F600}\"}\n".as_bytes(),
+            ),
+            ("utf8 bom valid", b"\xEF\xBB\xBFhello \xC3\xA9"),
+            ("utf8 bom invalid byte", b"\xEF\xBB\xBFhello \xFF world"),
+            ("utf8 bom truncated", b"\xEF\xBB\xBFhello \xE2\x82"),
+            ("no bom invalid byte", b"hello \xC3\x28 world"),
+            ("no bom truncated", b"hello \xF0\x9F\x98"),
+            ("utf16le", &utf16le),
+            ("utf16be", &utf16be),
+        ];
+        for (label, data) in cases {
+            let expected = decode_text(data);
+            for chunk_size in [1, 2, 3, 4, 5, 7, 16, 64] {
+                let mut v = Utf8StreamValidator::new();
+                for chunk in data.chunks(chunk_size) {
+                    v.push(chunk);
+                }
+                let got = v.finish();
+                match (&expected, &got) {
+                    (Ok(_), Ok(StreamedEncoding::Utf8 { skip_bom })) => {
+                        assert_eq!(*skip_bom, data.starts_with(&[0xEF, 0xBB, 0xBF]), "{label}");
+                    }
+                    (Ok(_), Ok(StreamedEncoding::Utf16Le)) => {
+                        assert!(data.starts_with(&[0xFF, 0xFE]), "{label}");
+                    }
+                    (Ok(_), Ok(StreamedEncoding::Utf16Be)) => {
+                        assert!(data.starts_with(&[0xFE, 0xFF]), "{label}");
+                    }
+                    (Err(exp_err), Err(got_err)) => {
+                        assert_eq!(
+                            got_err,
+                            &format!("{exp_err:#}"),
+                            "{label} (chunk_size={chunk_size})"
+                        );
+                    }
+                    _ => panic!(
+                        "{label} (chunk_size={chunk_size}): expected {expected:?}, got {got:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passthrough_line_analysis_matches_read_ndjson_and_check_resource() {
+        let deep = format!(
+            "{{\"resourceType\":\"Patient\",\"id\":\"deep\",\"x\":{}{}}}\n",
+            "[".repeat(130),
+            "]".repeat(130)
+        );
+        let input = format!(
+            concat!(
+                "{{\"resourceType\":\"Patient\",\"id\":\"p1\",\"name\":[{{\"family\":\"O'Brien\"}}]}}\r\n",
+                "   \n",
+                "  {{\"resourceType\":\"Observation\",\"id\":\"o/1\",\"id\":\"o/2\",\"nested\":{{\"a\":[1,2,true,null]}}}}  \n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":null}}\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":42}}\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"bad-num\",\"x\":1e400}}\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"bad-surr\",\"x\":\"\\udc00x\"}}\n",
+                "{deep}",
+                "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\",\"value\":\"v\"}}]}}\n",
+                "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\"}}]}}\n",
+                "{{\"resourceType\":\"Observation\"}}\n",
+                "{{\"id\":\"no-type\"}}\n",
+                "{{\"resourceType\":\"\",\"id\":\"empty-type\"}}\n",
+                "{{\"resourceType\":123,\"id\":\"num-type\"}}\n",
+                "[1,2,3]\n",
+                "\"just a string\"\n",
+                "42\n",
+                "null\n",
+                "   not json at all\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"p1\"}} trailing\n",
+                "{{\"resourceType\":\"Patient\",\"id\":\"truncated\"\r",
+            ),
+            deep = deep
+        );
+
+        let mut streamed = Vec::new();
+        let count = stream_passthrough_ndjson(std::io::Cursor::new(input.as_bytes()), |line, r| {
+            streamed.push((line, r));
+            Ok(())
+        })
+        .unwrap();
+
+        let old = read_ndjson(&input);
+        assert_eq!(count, old.len());
+        assert_eq!(streamed.len(), old.len());
+
+        for ((line_no, got), rec) in streamed.into_iter().zip(old) {
+            assert_eq!(line_no, rec.line);
+            if let Some(parse_err) = rec.parse_error {
+                match got {
+                    PassthroughLine::ParseRejected { raw, error } => {
+                        assert_eq!(error, parse_err, "line {line_no}");
+                        assert_eq!(
+                            serde_json::from_str::<Value>(&raw).unwrap(),
+                            rec.raw,
+                            "line {line_no}"
+                        );
+                    }
+                    other => panic!("line {line_no}: expected ParseRejected, got {other:?}"),
+                }
+            } else {
+                match crate::transform::check_resource(&rec.raw) {
+                    Ok(key @ crate::fhir::DeliveryKey::Id { .. }) => match got {
+                        PassthroughLine::Ready { raw, resource_ref } => {
+                            assert_eq!(
+                                resource_ref,
+                                crate::fhir::request_url(&key),
+                                "line {line_no}"
+                            );
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&raw).unwrap(),
+                                rec.raw,
+                                "line {line_no}"
+                            );
+                        }
+                        other => panic!("line {line_no}: expected Ready, got {other:?}"),
+                    },
+                    Ok(crate::fhir::DeliveryKey::Identifier { resource_type, .. }) => match got {
+                        PassthroughLine::ValidationRejected { raw, error } => {
+                            assert_eq!(
+                                error,
+                                format!(
+                                    "{resource_type} has no id; $bulk-submit stores resources by id"
+                                ),
+                                "line {line_no}"
+                            );
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&raw).unwrap(),
+                                rec.raw,
+                                "line {line_no}"
+                            );
+                        }
+                        other => {
+                            panic!("line {line_no}: expected ValidationRejected, got {other:?}")
+                        }
+                    },
+                    Err(msg) => match got {
+                        PassthroughLine::ValidationRejected { raw, error } => {
+                            assert_eq!(error, msg, "line {line_no}");
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&raw).unwrap(),
+                                rec.raw,
+                                "line {line_no}"
+                            );
+                        }
+                        other => {
+                            panic!("line {line_no}: expected ValidationRejected, got {other:?}")
+                        }
+                    },
+                }
+            }
+        }
     }
 }

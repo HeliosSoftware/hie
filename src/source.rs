@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -21,6 +21,7 @@ use crate::config::{FeedConfig, RemoteAuth, SourceConfig, glob_match};
 use crate::credentials::{CredentialSettings, Credentials, TokenSource};
 use crate::database::DatabaseSource;
 use crate::db::Db;
+use crate::reader::{StreamedEncoding, Utf8StreamValidator};
 use crate::secrets::Revealed;
 use crate::sqs::SqsQueue;
 
@@ -46,20 +47,38 @@ pub struct Spooled {
     /// SHA-256 of the body in hex, as `reader::sha256_hex` gives it.
     pub sha: String,
     pub size: u64,
+    /// Its text encoding, checked while it was written, or why it is not text
+    /// (the reason `reader::decode_text` gives).
+    pub encoding: std::result::Result<StreamedEncoding, String>,
 }
 
-/// What `Source::fetch_to` hands back.
+/// A local file to be read where it lies instead of copied into memory: hashed
+/// and its encoding checked in a first pass. It may change before it is read
+/// again, so whoever reads it hashes what it reads and compares.
+pub struct InPlace {
+    pub key: String,
+    pub name: String,
+    /// Open on the file, at its start.
+    pub file: std::fs::File,
+    pub sha: String,
+    pub size: u64,
+    pub encoding: std::result::Result<StreamedEncoding, String>,
+}
+
+/// What `Source::fetch_to` and `Source::fetch_in_place` hand back.
 pub enum Fetched {
     /// A source that holds the whole object in memory anyway.
     Memory(Incoming),
     Spooled(Spooled),
+    InPlace(InPlace),
 }
 
 /// The body could not be written to the spool directory: a local failure, not
-/// the store's. It keeps no `source`, so that a local "permission denied" is
-/// not taken for the store refusing the object.
+/// the store's. It keeps no `source` (no `io::Error`), so that `scan()` never
+/// takes a local "not found" or "permission denied" for the store refusing the
+/// object or the object having vanished.
 #[derive(Debug)]
-pub struct SpoolError(String);
+pub struct SpoolError(pub(crate) String);
 
 impl std::fmt::Display for SpoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -350,6 +369,15 @@ impl Source {
         match self {
             Source::Object(o) => o.fetch_to(key, spool_dir).await.map(Fetched::Spooled),
             _ => self.fetch(key).await.map(Fetched::Memory),
+        }
+    }
+
+    /// Like `fetch_to`, but a folder's file is not read into memory either: it
+    /// is hashed where it lies, and read again from there.
+    pub async fn fetch_in_place(&self, key: &str, spool_dir: &Path) -> Result<Fetched> {
+        match self {
+            Source::Folder(f) => f.fetch_in_place(key).map(Fetched::InPlace),
+            _ => self.fetch_to(key, spool_dir).await,
         }
     }
 
@@ -791,6 +819,40 @@ impl FolderSource {
         })
     }
 
+    fn fetch_in_place(&self, key: &str) -> Result<InPlace> {
+        let path = Path::new(key);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mut file = std::fs::File::open(path).with_context(|| format!("reading {key}"))?;
+        let mut hasher = Sha256::new();
+        let mut validator = Utf8StreamValidator::new();
+        let mut size = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {key}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            validator.push(&buf[..n]);
+            size += n as u64;
+        }
+        file.rewind().with_context(|| format!("rewinding {key}"))?;
+        Ok(InPlace {
+            key: key.to_string(),
+            name,
+            file,
+            sha: hex::encode(hasher.finalize()),
+            size,
+            encoding: validator.finish(),
+        })
+    }
+
     fn acknowledge(&self, key: &str, archived_name: &str) -> Result<String> {
         std::fs::create_dir_all(&self.archive)?;
         let target = self.archive.join(archived_name);
@@ -1062,22 +1124,27 @@ impl ObjectSource {
             SpoolError(format!("spooling {key} to {}: {e}", spool_dir.display()))
         };
         std::fs::create_dir_all(spool_dir).map_err(spooling)?;
-        let mut file = NamedTempFile::new_in(spool_dir).map_err(spooling)?;
+        let file = NamedTempFile::new_in(spool_dir).map_err(spooling)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new();
+        let mut validator = Utf8StreamValidator::new();
         let mut size = 0u64;
         let mut body = got.into_stream();
         while let Some(chunk) = body.next().await {
             let chunk = chunk.with_context(|| format!("fetching {key}"))?;
-            file.write_all(&chunk).map_err(spooling)?;
+            writer.write_all(&chunk).map_err(spooling)?;
             hasher.update(&chunk);
+            validator.push(&chunk);
             size += chunk.len() as u64;
         }
+        let file = writer.into_inner().map_err(|e| spooling(e.into_error()))?;
         Ok(Spooled {
             key: key.to_string(),
             name: path.filename().unwrap_or("object").to_string(),
             file,
             sha: hex::encode(hasher.finalize()),
             size,
+            encoding: validator.finish(),
         })
     }
 

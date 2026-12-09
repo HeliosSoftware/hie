@@ -551,15 +551,25 @@ impl BulkSubmitter {
                     e.without_url()
                 ))
             })?;
+            let hinted: usize = manifest["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["count"].as_u64())
+                .fold(0usize, |acc, n| {
+                    acc.saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+                })
+                .min(500_000);
+            references.reserve(hinted);
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
                     self.lines(file_url, status_url, |line| {
-                        if let Some(reference) = line
-                            .as_ref()
-                            .and_then(|l| l.get("reference"))
-                            .and_then(Value::as_str)
+                        if let Some(line) = line
+                            && let Ok(ReceiptLine {
+                                reference: Some(reference),
+                            }) = serde_json::from_str::<ReceiptLine>(line)
                         {
-                            references.insert(reference.to_string());
+                            references.insert(reference);
                         }
                     })
                     .await?;
@@ -568,8 +578,16 @@ impl BulkSubmitter {
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
                     self.lines(file_url, status_url, |line| {
+                        let outcome = match line {
+                            // A line that is not JSON is no outcome.
+                            Some(line) => match serde_json::from_str::<Value>(line) {
+                                Ok(outcome) => Some(outcome),
+                                Err(_) => return,
+                            },
+                            None => None,
+                        };
                         errors += 1;
-                        first_error.get_or_insert_with(|| match &line {
+                        first_error.get_or_insert_with(|| match &outcome {
                             Some(outcome) => fhir::outcome_text(outcome),
                             None => format!("an outcome longer than {LINE_MAX} bytes"),
                         });
@@ -592,15 +610,15 @@ impl BulkSubmitter {
         })
     }
 
-    /// Reads a receipt file as it arrives, giving each line that is JSON to
-    /// `each`: a submission's receipts name every resource, so the file is
-    /// never held whole. A line over `LINE_MAX` is dropped as it arrives, and
-    /// given as `None`.
+    /// Reads a receipt file as it arrives, giving each line that is not blank
+    /// to `each` as text: a submission's receipts name every resource, so the
+    /// file is never held whole. A line over `LINE_MAX` is dropped as it
+    /// arrives, and given as `None`.
     async fn lines(
         &self,
         url: &str,
         status_url: &str,
-        mut each: impl FnMut(Option<Value>),
+        mut each: impl FnMut(Option<&str>),
     ) -> Result<(), SendError> {
         let mut response = self
             .get(
@@ -614,31 +632,23 @@ impl BulkSubmitter {
             .map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
             })?;
-        let mut lines = Lines::new(LINE_MAX);
-        let mut json = |line: Line| -> Result<(), SendError> {
-            match line {
-                Line::Text(line) => {
-                    let line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
-                    if let Ok(value) = serde_json::from_slice(line) {
-                        each(Some(value));
-                    }
-                }
-                Line::TooLong => {
-                    tracing::warn!(
-                        "a receipt line at {} is longer than {LINE_MAX} bytes; dropped",
-                        shown(url)
-                    );
-                    each(None);
-                }
+        let mut each = |line: Option<&str>| {
+            if line.is_none() {
+                tracing::warn!(
+                    "a receipt line at {} is longer than {LINE_MAX} bytes; dropped",
+                    shown(url)
+                );
             }
-            Ok(())
+            each(line);
         };
+        let mut splitter = NdjsonChunkSplitter::default();
         while let Some(chunk) = response.chunk().await.map_err(|e| {
             SendError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
         })? {
-            lines.push(&chunk, &mut json)?;
+            splitter.push(&chunk, &mut each);
         }
-        lines.end(&mut json)
+        splitter.finish(&mut each);
+        Ok(())
     }
 }
 
@@ -715,6 +725,123 @@ impl Lines {
         };
         self.line.clear();
         told
+    }
+}
+
+struct ReceiptLine {
+    reference: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for ReceiptLine {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use crate::reader::{OptString, StrCow, ValidatingAny};
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ReceiptLine;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a receipt JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<ValidatingAny>()?.is_some() {}
+                Ok(ReceiptLine { reference: None })
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut reference = None;
+                while let Some(key) = map.next_key::<StrCow<'de>>()? {
+                    if key.0.as_ref() == "reference" {
+                        reference = map.next_value::<OptString>()?.0;
+                    } else {
+                        let _ = map.next_value::<ValidatingAny>()?;
+                    }
+                }
+                Ok(ReceiptLine { reference })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Splits arbitrarily chunked HTTP response bytes into non-empty NDJSON lines
+/// without buffering the whole receipt file in memory: the lines `Lines` cuts
+/// (at most `LINE_MAX` bytes), as text, without a carriage return before the
+/// line feed or a byte-order mark before the first. A line too long is given
+/// as `None`.
+struct NdjsonChunkSplitter {
+    lines: Lines,
+    first_line: bool,
+}
+
+impl Default for NdjsonChunkSplitter {
+    fn default() -> Self {
+        Self {
+            lines: Lines::new(LINE_MAX),
+            first_line: true,
+        }
+    }
+}
+
+impl NdjsonChunkSplitter {
+    fn push(&mut self, rest: &[u8], on_line: &mut impl FnMut(Option<&str>)) {
+        let first_line = &mut self.first_line;
+        let _ = self.lines.push(rest, &mut |line| {
+            Self::emit(first_line, line, on_line);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    fn finish(self, on_line: &mut impl FnMut(Option<&str>)) {
+        let mut first_line = self.first_line;
+        let _ = self.lines.end(&mut |line| {
+            Self::emit(&mut first_line, line, on_line);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    fn emit(first_line: &mut bool, line: Line, on_line: &mut impl FnMut(Option<&str>)) {
+        let first = std::mem::take(first_line);
+        let Line::Text(raw) = line else {
+            on_line(None);
+            return;
+        };
+        let mut slice = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if first {
+            slice = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+        }
+        let text = String::from_utf8_lossy(slice);
+        if !text.trim().is_empty() {
+            on_line(Some(&text));
+        }
     }
 }
 
@@ -1085,5 +1212,50 @@ mod tests {
         assert_eq!(m["output"][0]["count"], 3);
         assert_eq!(m["requiresAccessToken"], false);
         assert_eq!(s.manifest_url("t"), "http://hie/bulk/t/manifest.json");
+    }
+
+    #[test]
+    fn streaming_receipt_splitter_handles_arbitrary_chunk_boundaries() {
+        let body = concat!(
+            "\u{FEFF}{\"reference\":\"Patient/p-1\",\"extra\":{\"nested\":[1,2]}}\r\n",
+            "   \n",
+            "{\"reference\":\"Observation/obs-\u{00E9}-\u{1F600}\"}\n",
+            "{\"reference\":\"Patient/dup-1\",\"reference\":\"Patient/dup-2\"}\n",
+            "[\"Patient/array-ignored\"]\n",
+            "{\"reference\":\"Patient/bad-num\",\"x\":1e400}\n",
+            "{\"reference\":123}\n",
+            "not json\n",
+            "{\"reference\":\"Encounter/e-last\"}",
+        );
+        for chunk_size in [1, 2, 3, 5, 11, 32, 1024] {
+            let mut splitter = NdjsonChunkSplitter::default();
+            let mut refs = Vec::new();
+            for chunk in body.as_bytes().chunks(chunk_size) {
+                splitter.push(chunk, &mut |line| {
+                    if let Ok(ReceiptLine { reference: Some(r) }) =
+                        serde_json::from_str::<ReceiptLine>(line.unwrap())
+                    {
+                        refs.push(r);
+                    }
+                });
+            }
+            splitter.finish(&mut |line| {
+                if let Ok(ReceiptLine { reference: Some(r) }) =
+                    serde_json::from_str::<ReceiptLine>(line.unwrap())
+                {
+                    refs.push(r);
+                }
+            });
+            assert_eq!(
+                refs,
+                [
+                    "Patient/p-1",
+                    "Observation/obs-\u{00E9}-\u{1F600}",
+                    "Patient/dup-2",
+                    "Encounter/e-last",
+                ],
+                "chunk_size={chunk_size}"
+            );
+        }
     }
 }

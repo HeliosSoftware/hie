@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use crate::db::{Admission, CheckFailure, Db, Delivery, NewFile, Rule, WorkItem, 
 use crate::fhir::{self, DeliveryKey, EntryResult, FhirClient, SendError};
 use crate::reader;
 use crate::secrets::Secrets;
-use crate::source::{Fetched, Incoming, Source, SpoolError, Unshareable};
+use crate::source::{Fetched, InPlace, Incoming, Source, SpoolError, Spooled, Unshareable};
 use crate::transform::{self, Outcome, Transformer};
 use crate::worker::WorkerLimits;
 use tempfile::NamedTempFile;
@@ -27,25 +27,40 @@ mod manifest;
 const TRANSFORM_CHUNK: usize = 200;
 /// Records of a spooled NDJSON object held in memory at a time while it is admitted.
 const ADMIT_CHUNK: usize = 1_000;
+/// Records preflighted per batch on the passthrough bulk path.
+const PREFLIGHT_CHUNK: usize = 5_000;
 /// Records settled per page when a submission's receipts come back.
 const SETTLE_PAGE: usize = 5_000;
 
 /// Where the content of a fetched object is.
 enum Body {
     Memory(Vec<u8>),
-    /// On disk; the file goes when this is dropped.
-    Spooled(NamedTempFile),
+    /// On disk, with its text encoding, checked while it was written or hashed
+    /// (or why it is not text, as `reader::decode_text` says).
+    Disk(OnDisk, Result<reader::StreamedEncoding, String>),
 }
 
-/// A handle on a spooled body, at its start. Cloned from the open file rather
-/// than opened by path, so it reads on even if the name is gone.
-fn rewound(spooled: &NamedTempFile) -> Result<File> {
-    let mut file = spooled
-        .as_file()
-        .try_clone()
-        .context("opening the spooled object")?;
-    file.rewind().context("rewinding the spooled object")?;
-    Ok(file)
+/// A body on disk.
+enum OnDisk {
+    /// Spooled; the file goes when this is dropped.
+    Spooled(NamedTempFile),
+    /// A local folder's file, read where it lies: it may change before it is
+    /// read again, so what is read is hashed again and compared.
+    InPlace(File),
+}
+
+impl OnDisk {
+    /// A handle on the body, at its start. Cloned from the open file rather
+    /// than opened by path, so it reads on even if the name is gone.
+    fn rewound(&self) -> Result<File> {
+        let file = match self {
+            OnDisk::Spooled(spooled) => spooled.as_file(),
+            OnDisk::InPlace(file) => file,
+        };
+        let mut file = file.try_clone().context("opening the object on disk")?;
+        file.rewind().context("rewinding the object on disk")?;
+        Ok(file)
+    }
 }
 
 /// Removes what a killed process left in a source's spool directory. The
@@ -95,16 +110,6 @@ fn over_limit(limit: u64) -> String {
         "more than {} MiB, the most read into memory as a whole (max_whole_object_mib)",
         limit >> 20
     )
-}
-
-/// Whether the text starts with a UTF-16 byte-order mark: it is decoded whole.
-fn is_utf16(spooled: &NamedTempFile) -> Result<bool> {
-    let mut start = Vec::with_capacity(2);
-    rewound(spooled)?
-        .take(2)
-        .read_to_end(&mut start)
-        .context("reading the spooled object")?;
-    Ok(start == [0xFF, 0xFE] || start == [0xFE, 0xFF])
 }
 
 /// Runs work that blocks for as long as a large file takes. On the engine's
@@ -746,7 +751,19 @@ impl FeedRunner {
                 stopped = true;
                 break;
             }
-            let fetched = match source.fetch_to(&key, &spool).await {
+            // Passthrough NDJSON on `$bulk-submit` is streamed from a local
+            // folder's file where it lies, as from the spool of a bucket's,
+            // with inline preflight, keeping peak memory bounded even on
+            // multi-gigabyte objects.
+            let fetched = if self.passthrough()
+                && !name.to_ascii_lowercase().ends_with(".zip")
+                && self.feed.format.reader_for(&name) == Some(Format::Ndjson)
+            {
+                source.fetch_in_place(&key, &spool).await
+            } else {
+                source.fetch_to(&key, &spool).await
+            };
+            let fetched = match fetched {
                 Ok(fetched) => fetched,
                 // The local disk, not the store: a smaller object may still
                 // fit, so the pass goes on, and fails at the end.
@@ -863,6 +880,13 @@ impl FeedRunner {
         }
     }
 
+    /// Whether records go to HFS as they were received, by `$bulk-submit`, with
+    /// no transform: they are preflighted, and the objects stay at their source
+    /// until HFS has read them.
+    fn passthrough(&self) -> bool {
+        self.bulk.is_some() && !self.bulk_transformed
+    }
+
     /// Transforms and delivers at the same time: HFS takes each transformed
     /// batch while Python works on the next, instead of after the whole file.
     async fn transform_and_deliver(&self) -> Result<()> {
@@ -896,7 +920,34 @@ impl FeedRunner {
                 let size = bytes.len() as u64;
                 (key, name, sha, size, Body::Memory(bytes))
             }
-            Fetched::Spooled(o) => (o.key, o.name, o.sha, o.size, Body::Spooled(o.file)),
+            Fetched::Spooled(Spooled {
+                key,
+                name,
+                file,
+                sha,
+                size,
+                encoding,
+            }) => (
+                key,
+                name,
+                sha,
+                size,
+                Body::Disk(OnDisk::Spooled(file), encoding),
+            ),
+            Fetched::InPlace(InPlace {
+                key,
+                name,
+                file,
+                sha,
+                size,
+                encoding,
+            }) => (
+                key,
+                name,
+                sha,
+                size,
+                Body::Disk(OnDisk::InPlace(file), encoding),
+            ),
         };
         let found = self
             .db
@@ -910,7 +961,7 @@ impl FeedRunner {
         }
 
         // On the bulk path the object stays at its source until HFS has read it.
-        let keep = self.bulk.is_some() && !self.bulk_transformed;
+        let keep = self.passthrough();
         let origin = if matches!(*self.source(), Source::Object(_)) {
             "store"
         } else {
@@ -927,7 +978,7 @@ impl FeedRunner {
         };
         let (admission, readable) = match body {
             Body::Memory(bytes) => self.admit(&file, self.read(&name, &bytes))?,
-            Body::Spooled(spooled) => blocking(|| self.admit_spooled(&file, &spooled))?,
+            Body::Disk(disk, encoding) => blocking(|| self.admit_on_disk(&file, &disk, &encoding))?,
         };
         let file_id = match admission {
             Admission::Admitted(id) => id,
@@ -1043,12 +1094,24 @@ impl FeedRunner {
         }
     }
 
-    /// `admit` for an object on disk: NDJSON is streamed, anything else is read
-    /// whole, within the source's limit.
-    fn admit_spooled(&self, file: &NewFile, spooled: &NamedTempFile) -> Result<(Admission, bool)> {
+    /// `admit` for an object on disk: UTF-8 NDJSON is streamed, anything else is
+    /// read whole, within the source's limit.
+    fn admit_on_disk(
+        &self,
+        file: &NewFile,
+        disk: &OnDisk,
+        encoding: &Result<reader::StreamedEncoding, String>,
+    ) -> Result<(Admission, bool)> {
         let reader = self.feed.format.reader_for(file.name);
-        if reader == Some(Format::Ndjson) && !is_utf16(spooled)? {
-            return self.admit_ndjson(file, BufReader::new(rewound(spooled)?));
+        if reader == Some(Format::Ndjson) {
+            match encoding {
+                Ok(reader::StreamedEncoding::Utf8 { .. }) => return self.admit_ndjson(file, disk),
+                // What `decode_text` would say of the whole object, known
+                // without reading it again.
+                Err(why) => return self.admit(file, Err(anyhow::anyhow!("{why}"))),
+                // UTF-16 text is decoded whole, below.
+                Ok(_) => {}
+            }
         }
         // A name no reader takes is refused by `read` whatever it holds.
         if reader.is_none() {
@@ -1060,15 +1123,60 @@ impl FeedRunner {
             return self.admit(file, Err(why));
         }
         let mut bytes = Vec::with_capacity(file.size as usize);
-        rewound(spooled)?
+        disk.rewound()?
             .read_to_end(&mut bytes)
-            .context("reading the spooled object")?;
+            .context("reading the object on disk")?;
+        if matches!(disk, OnDisk::InPlace(_))
+            && (bytes.len() as u64 != file.size || reader::sha256_hex(&bytes) != file.sha)
+        {
+            anyhow::bail!("file changed while reading: {}", file.name);
+        }
+        if reader == Some(Format::Ndjson) && self.passthrough() {
+            // Decoded whole, then preflighted line by line as UTF-8 is.
+            return match reader::decode_text(&bytes) {
+                Ok(text) => {
+                    drop(bytes);
+                    self.admit_passthrough_ndjson(file, Cursor::new(text.into_bytes()), |_| Ok(()))
+                }
+                Err(e) => self.admit(file, Err(e)),
+            };
+        }
         self.admit(file, self.read(file.name, &bytes))
     }
 
-    /// Like `admit`, for NDJSON read from a stream: the records go into the
-    /// store a chunk at a time, so memory does not grow with the file.
-    fn admit_ndjson(
+    /// Like `admit`, for UTF-8 NDJSON on disk, read as a stream so that memory
+    /// does not grow with the file. On the passthrough `$bulk-submit` path each
+    /// line is preflighted as it is read; otherwise the records go in as
+    /// `received`, a chunk at a time. Either way the file is one transaction.
+    ///
+    /// A local folder's file read in place (only on the passthrough path, see
+    /// `Source::fetch_in_place`) is hashed again as it is read: when it changed
+    /// since it was first hashed nothing is stored, and the error has the next
+    /// pass take it again.
+    fn admit_ndjson(&self, file: &NewFile, disk: &OnDisk) -> Result<(Admission, bool)> {
+        let body = disk.rewound()?;
+        match disk {
+            _ if !self.passthrough() => self.admit_ndjson_chunks(file, BufReader::new(body)),
+            OnDisk::Spooled(_) => self.admit_passthrough_ndjson(file, body, |_| Ok(())),
+            OnDisk::InPlace(_) => {
+                let unchanged = |mut rest: reader::HashingReader<File>| -> Result<()> {
+                    // What a stop part way left unread is hashed too.
+                    std::io::copy(&mut rest, &mut std::io::sink())
+                        .with_context(|| format!("reading {}", file.name))?;
+                    let (sha, size) = rest.finish();
+                    if size != file.size || sha != file.sha {
+                        anyhow::bail!("file changed while reading: {}", file.name);
+                    }
+                    Ok(())
+                };
+                self.admit_passthrough_ndjson(file, reader::HashingReader::new(body), unchanged)
+            }
+        }
+    }
+
+    /// `admit_ndjson` off the passthrough path: the records go into the store
+    /// a chunk at a time, so memory does not grow with the file.
+    fn admit_ndjson_chunks(
         &self,
         file: &NewFile,
         body: impl std::io::BufRead,
@@ -1103,6 +1211,67 @@ impl FeedRunner {
         Ok((admission, unreadable.is_none()))
     }
 
+    /// `admit_ndjson` on the passthrough `$bulk-submit` path: each line is
+    /// preflighted as it is read (`Db::admit_file_passthrough_stream`), so valid
+    /// rows land as `pending` with their `resource_ref` and invalid ones with
+    /// the errors and events `preflight_received` would give them. A line the
+    /// reader cannot take (too long, not UTF-8) rolls the admission back and
+    /// records the file unreadable, with no records, in a transaction of its
+    /// own. `check` is given what is left of the body once it is read (or
+    /// reading it failed), before the admission commits: its error rolls the
+    /// admission back and is returned.
+    fn admit_passthrough_ndjson<R: Read>(
+        &self,
+        file: &NewFile,
+        body: R,
+        check: impl FnOnce(R) -> Result<()>,
+    ) -> Result<(Admission, bool)> {
+        let feed = &self.feed.id;
+        let name = file.name;
+        let same = self.same_reader(name);
+        let mut input = BufReader::with_capacity(64 * 1024, body);
+        // Why the reader could not read the file, apart from the store failing.
+        let mut unreadable = None;
+        let stored = self
+            .db
+            .admit_file_passthrough_stream(file, same.as_deref(), |emit| {
+                let mut storing = false;
+                let read = reader::stream_passthrough_ndjson(&mut input, |line, row| {
+                    emit(line, row).inspect_err(|_| storing = true)
+                });
+                if let Err(e) = &read
+                    && !storing
+                {
+                    unreadable = Some(format!("{e:#}"));
+                }
+                // A file that changed is taken again by the next pass, not unreadable.
+                if let Err(e) = check(input.into_inner()) {
+                    unreadable = None;
+                    return Err(e);
+                }
+                read
+            });
+        let (admission, unreadable) = match (stored, unreadable) {
+            (Ok((admission, records)), _) => {
+                if let Admission::Admitted(_) = admission {
+                    tracing::info!(feed, file = %name, records, "received");
+                }
+                (admission, None)
+            }
+            (Err(_), Some(why)) => {
+                let admission = self.db.admit_file(file, Err(&why), same.as_deref())?;
+                // Taken meanwhile: a duplicate, not an unreadable file.
+                let why = matches!(admission, Admission::Admitted(_)).then_some(why);
+                if let Some(why) = &why {
+                    self.alert_unreadable(name, why)?;
+                }
+                (admission, why)
+            }
+            (Err(e), None) => return Err(e),
+        };
+        Ok((admission, unreadable.is_none()))
+    }
+
     fn alert_unreadable(&self, name: &str, why: &str) -> Result<()> {
         self.alerts.raise(
             Some(&self.feed.id),
@@ -1121,7 +1290,7 @@ impl FeedRunner {
         // Opened first: a spool that cannot be read leaves no container behind.
         let (spooled, bytes) = match body {
             Body::Memory(bytes) => (None, bytes),
-            Body::Spooled(file) => (Some((rewound(&file)?, file)), Vec::new()),
+            Body::Disk(disk, _) => (Some((disk.rewound()?, disk)), Vec::new()),
         };
         let container = self
             .db
@@ -1136,8 +1305,8 @@ impl FeedRunner {
         };
         let limit = self.whole_limit();
         let entries = match tokio::task::spawn_blocking(move || match spooled {
-            // `_file` is held so the spooled zip stays until it is read.
-            Some((reader, _file)) => zip_entries(BufReader::new(reader), limit),
+            // `_disk` is held so a spooled zip stays until it is read.
+            Some((reader, _disk)) => zip_entries(BufReader::new(reader), limit),
             None => zip_entries(std::io::Cursor::new(bytes), limit),
         })
         .await?
@@ -1354,17 +1523,23 @@ impl FeedRunner {
     /// is what decides.
     fn preflight_received(&self) -> Result<()> {
         loop {
-            let items = self.db.received_records(&self.feed.id, TRANSFORM_CHUNK)?;
+            let items = self
+                .db
+                .received_for_preflight(&self.feed.id, PREFLIGHT_CHUNK)?;
             if items.is_empty() {
                 return Ok(());
             }
             let mut good = Vec::with_capacity(items.len());
-            for item in &items {
-                match transform::check_resource(&item.raw) {
-                    Ok(DeliveryKey::Id { .. }) => good.push((item.id, item.revision)),
+            for (id, revision, raw_json) in items {
+                let raw: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
+                match transform::check_resource(&raw) {
+                    Ok(key @ DeliveryKey::Id { .. }) => {
+                        good.push((id, revision, fhir::request_url(&key)));
+                    }
                     Ok(DeliveryKey::Identifier { resource_type, .. }) => {
-                        self.db.reject_item(
-                            item,
+                        self.db.reject_record(
+                            id,
+                            revision,
                             "received",
                             "validation",
                             &format!(
@@ -1374,12 +1549,18 @@ impl FeedRunner {
                         )?;
                     }
                     Err(msg) => {
-                        self.db
-                            .reject_item(item, "received", "validation", &msg, None)?;
+                        self.db.reject_record(
+                            id,
+                            revision,
+                            "received",
+                            "validation",
+                            &msg,
+                            None,
+                        )?;
                     }
                 }
             }
-            self.db.mark_passthrough(&good)?;
+            self.db.mark_passthrough_with_refs(&good)?;
         }
     }
 
@@ -1681,29 +1862,41 @@ impl FeedRunner {
         loop {
             let page = self
                 .db
-                .submitted_records_after(token, after_id, SETTLE_PAGE)?;
+                .submitted_record_refs_after(token, after_id, SETTLE_PAGE)?;
             if page.is_empty() {
                 break;
             }
             let mut sent = Vec::with_capacity(page.len());
             let mut missing = Vec::new();
-            for (record_id, _, resources) in &page {
-                let reference = resources
-                    .get(0)
-                    .and_then(|r| transform::check_resource(r).ok())
-                    .map(|key| fhir::request_url(&key));
+            for row in page {
+                let record_id = row.id;
+                let reference = row.resource_ref.or_else(|| {
+                    row.fallback_resources
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|resources| {
+                            resources
+                                .get(0)
+                                .and_then(|r| transform::check_resource(r).ok())
+                                .map(|key| fhir::request_url(&key))
+                        })
+                });
                 match reference {
                     Some(r) if references.contains(&r) => {
-                        sent.push((*record_id, json!([{"reference": r, "via": "$bulk-submit"}])))
+                        let ref_json = serde_json::to_string(&r)?;
+                        sent.push((
+                            record_id,
+                            format!(r#"[{{"reference":{ref_json},"via":"$bulk-submit"}}]"#),
+                        ));
                     }
-                    _ => missing.push(*record_id),
+                    _ => missing.push(record_id),
                 }
-                after_id = *record_id;
+                after_id = record_id;
             }
             // The page's outcomes, its tallies and its events in one transaction.
             if !self
                 .db
-                .settle_page(token, claim, &sent, &missing, &missing_reason)?
+                .settle_page_json(token, claim, &sent, &missing, &missing_reason)?
             {
                 return Ok(false);
             }
@@ -1846,34 +2039,29 @@ impl FeedRunner {
     }
 
     async fn archive_submission(&self, token: &str) -> Result<()> {
-        let file_ids: Vec<i64> = {
-            let rows = self.db.query_json(
-                "SELECT DISTINCT file_id FROM records WHERE submission = $1",
-                crate::db::params![token],
-            )?;
-            rows.iter().filter_map(|r| r["file_id"].as_i64()).collect()
-        };
-        for file_id in file_ids {
-            if let Some((key, name, origin)) = self.db.file_source(file_id)? {
-                let archived = if origin.as_deref() == Some("staged") {
-                    // An unpacked entry the engine served: nothing to move, it goes,
-                    // but only from inside the bulk directory.
-                    if !bulk::is_within(Path::new(&key), &self.bulk_dir) {
-                        tracing::warn!(feed = %self.feed.id, "{key} is not inside the bulk directory; left in place");
-                    } else if let Err(e) = std::fs::remove_file(&key) {
-                        tracing::warn!(feed = %self.feed.id, "cannot remove {key}: {e}");
-                    } else if let Some(dir) = Path::new(&key).parent() {
-                        // The container's directory goes with its last entry.
-                        let _ = std::fs::remove_dir(dir);
-                    }
-                    format!("removed {key}")
-                } else {
-                    self.source()
-                        .acknowledge(&key, &format!("{file_id}-{name}"))
-                        .await?
-                };
-                self.db.mark_file_archived(file_id, &archived)?;
-            }
+        for file in self.db.submission_files_to_archive(&self.feed.id, token)? {
+            let file_id = file.file_id;
+            let key = file.source_key;
+            let name = file.name;
+            let origin = file.origin;
+            let archived = if origin.as_deref() == Some("staged") {
+                // An unpacked entry the engine served: nothing to move, it goes,
+                // but only from inside the bulk directory.
+                if !bulk::is_within(Path::new(&key), &self.bulk_dir) {
+                    tracing::warn!(feed = %self.feed.id, "{key} is not inside the bulk directory; left in place");
+                } else if let Err(e) = std::fs::remove_file(&key) {
+                    tracing::warn!(feed = %self.feed.id, "cannot remove {key}: {e}");
+                } else if let Some(dir) = Path::new(&key).parent() {
+                    // The container's directory goes with its last entry.
+                    let _ = std::fs::remove_dir(dir);
+                }
+                format!("removed {key}")
+            } else {
+                self.source()
+                    .acknowledge(&key, &format!("{file_id}-{name}"))
+                    .await?
+            };
+            self.db.mark_file_archived(file_id, &archived)?;
         }
         Ok(())
     }
@@ -2626,5 +2814,20 @@ mod share_tests {
         // Closer than six decimals: shown in full, still above.
         let shown = above(100.0 / 3.0, 33.333_333_3);
         assert!(shown.parse::<f64>().unwrap() > 33.333_333_3, "{shown}");
+    }
+
+    #[test]
+    fn spool_errors_are_not_misclassified_as_not_found_or_refused() {
+        let not_found_like = anyhow::Error::new(crate::source::SpoolError(
+            "creating spool directory: No such file or directory (os error 2)".into(),
+        ));
+        assert!(!super::is_not_found(&not_found_like));
+        assert!(!super::is_refused(&not_found_like));
+
+        let refused_like = anyhow::Error::new(crate::source::SpoolError(
+            "creating spool file: Permission denied (os error 13)".into(),
+        ));
+        assert!(!super::is_not_found(&refused_like));
+        assert!(!super::is_refused(&refused_like));
     }
 }

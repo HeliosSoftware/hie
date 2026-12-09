@@ -2102,3 +2102,749 @@ async fn a_transformed_submission_written_to_the_store_carries_the_source_tag() 
     assert_eq!(consumer.submissions.lock().unwrap().len(), 1);
     settle_until_sent(&runner, &db, "drops", 1).await;
 }
+
+/// Upgrading a 0.3.2 SQLite database in place adds `records.resource_ref`,
+/// settles open 0.3.2 submissions and pending records that only carry
+/// `resources` (with `resource_ref IS NULL`), preflights new passthrough
+/// records without duplicating `raw` into `resources`, and returns the same
+/// `resources` array from `GET /api/records/{id}` for both.
+#[tokio::test]
+async fn upgrades_0_3_2_database_in_place_and_handles_old_and_new_passthrough_records() {
+    if std::env::var("HIE_TEST_DATABASE_URL").is_ok_and(|v| !v.is_empty()) {
+        return; // The 0.3.2 schema fixture below is built directly in SQLite.
+    }
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
+        return;
+    };
+
+    let (consumer, hfs_url) = consumer().await;
+    let (hie_listener, hie_url) = bind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inbox = root.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("transforms")).unwrap();
+    std::fs::create_dir_all(root.join("sources")).unwrap();
+    std::fs::copy(
+        repo().join("transforms/fhir_passthrough.py"),
+        root.join("transforms/fhir_passthrough.py"),
+    )
+    .unwrap();
+
+    let sub_raw = r#"{"resourceType":"Patient","id":"old-sub-1"}"#;
+    let pend_raw = r#"{"resourceType":"Observation","id":"old-pend-1"}"#;
+    let rec_good_raw = r#"{"resourceType":"Encounter","id":"new-rec-1"}"#;
+    let rec_bad_raw = r#"{"resourceType":"Encounter"}"#;
+    let sent_raw = r#"{"resourceType":"Patient","id":"old-sent-1"}"#;
+
+    let sub_body = format!("{sub_raw}\n");
+    let pend_body = format!("{pend_raw}\n");
+    let rec_body = format!("{rec_good_raw}\n{rec_bad_raw}\n");
+    let sent_body = format!("{sent_raw}\n");
+    let sub_path = inbox.join("submitted.ndjson");
+    let pend_path = inbox.join("pending.ndjson");
+    let rec_path = inbox.join("received.ndjson");
+    std::fs::write(&sub_path, &sub_body).unwrap();
+    std::fs::write(&pend_path, &pend_body).unwrap();
+    std::fs::write(&rec_path, &rec_body).unwrap();
+
+    // Seed an exact 0.3.2 schema (all 0.3.2 columns, no `records.resource_ref`).
+    let db_path = root.join("data/hie.db");
+    let old = rusqlite::Connection::open(&db_path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE files (
+           id INTEGER PRIMARY KEY, feed_id TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL,
+           size INTEGER NOT NULL, status TEXT NOT NULL, duplicate_of INTEGER, received_at INTEGER NOT NULL,
+           finished_at INTEGER, error TEXT, rejected_reported INTEGER NOT NULL DEFAULT 0,
+           source_key TEXT, archived INTEGER NOT NULL DEFAULT 0, origin TEXT, source_name TEXT,
+           failing_reported INTEGER NOT NULL DEFAULT 0, manifest TEXT, request_id TEXT,
+           listed INTEGER NOT NULL DEFAULT 1, receipts_sent INTEGER NOT NULL DEFAULT 0,
+           receipts_rejected INTEGER NOT NULL DEFAULT 0, receipt_failures TEXT, listed_at INTEGER
+         );
+         CREATE TABLE records (
+           id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES files(id), feed_id TEXT NOT NULL,
+           line INTEGER NOT NULL, raw TEXT NOT NULL, original_raw TEXT, status TEXT NOT NULL,
+           resources TEXT, error_kind TEXT, error TEXT, response TEXT,
+           attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+           updated_at INTEGER NOT NULL, submission TEXT, revision INTEGER NOT NULL DEFAULT 0,
+           transform_sha256 TEXT, transform_revision INTEGER
+         );
+         CREATE TABLE submissions (
+           token TEXT PRIMARY KEY, feed_id TEXT NOT NULL, submission_id TEXT NOT NULL,
+           status TEXT NOT NULL, manifest TEXT NOT NULL, status_url TEXT,
+           attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+           error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+           failures INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0,
+           rejected INTEGER NOT NULL DEFAULT 0, stamped INTEGER NOT NULL DEFAULT 0,
+           epoch INTEGER NOT NULL DEFAULT 0, load_id INTEGER, progress TEXT
+         );",
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO files (id, feed_id, name, sha256, size, status, received_at, source_key, archived, origin, source_name)
+         VALUES (1, 'exports', 'submitted.ndjson', ?1, ?2, 'processing', 1000, ?3, 0, 'local', 'Exports'),
+                (2, 'exports', 'pending.ndjson', ?4, ?5, 'processing', 1000, ?6, 0, 'local', 'Exports'),
+                (3, 'exports', 'received.ndjson', ?7, ?8, 'processing', 1000, ?9, 0, 'local', 'Exports'),
+                (4, 'exports', 'done.ndjson', ?10, ?11, 'done', 1000, NULL, 1, 'local', 'Exports')",
+        rusqlite::params![
+            hie::reader::sha256_hex(sub_body.as_bytes()),
+            sub_body.len() as i64,
+            sub_path.to_string_lossy().as_ref(),
+            hie::reader::sha256_hex(pend_body.as_bytes()),
+            pend_body.len() as i64,
+            pend_path.to_string_lossy().as_ref(),
+            hie::reader::sha256_hex(rec_body.as_bytes()),
+            rec_body.len() as i64,
+            rec_path.to_string_lossy().as_ref(),
+            hie::reader::sha256_hex(sent_body.as_bytes()),
+            sent_body.len() as i64,
+        ],
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO records (id, file_id, feed_id, line, raw, status, resources, response, updated_at, submission)
+         VALUES (1, 1, 'exports', 1, ?1, 'submitted', ?2, NULL, 1000, 'tok-032'),
+                (2, 2, 'exports', 1, ?3, 'pending', ?4, NULL, 1000, NULL),
+                (3, 3, 'exports', 1, ?5, 'received', NULL, NULL, 1000, NULL),
+                (4, 3, 'exports', 2, ?6, 'received', NULL, NULL, 1000, NULL),
+                (5, 4, 'exports', 1, ?7, 'sent', ?8, ?9, 1000, 'tok-done')",
+        rusqlite::params![
+            sub_raw,
+            format!("[{sub_raw}]"),
+            pend_raw,
+            format!("[{pend_raw}]"),
+            rec_good_raw,
+            rec_bad_raw,
+            sent_raw,
+            format!("[{sent_raw}]"),
+            r#"[{"reference":"Patient/old-sent-1","via":"$bulk-submit"}]"#,
+        ],
+    )
+    .unwrap();
+    let old_manifest = json!({
+        "output": [{
+            "type": "Patient",
+            "url": format!("{hie_url}/bulk/tok-032/files/1"),
+            "count": 1
+        }]
+    });
+    old.execute(
+        "INSERT INTO submissions (token, feed_id, submission_id, status, manifest, created_at, updated_at)
+         VALUES ('tok-032', 'exports', 'sub-032', 'kickoff', ?1, 1000, 1000)",
+        rusqlite::params![old_manifest.to_string()],
+    )
+    .unwrap();
+    let has_resource_ref = |conn: &rusqlite::Connection| -> bool {
+        conn.prepare("PRAGMA table_info(records)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|c| c == "resource_ref")
+    };
+    assert!(
+        !has_resource_ref(&old),
+        "0.3.2 fixture must start without resource_ref"
+    );
+    drop(old);
+
+    std::fs::write(
+        root.join("hie.yaml"),
+        format!(
+            "fhir_base_url: {hfs_url}\npublic_url: {hie_url}\ndatabase: data/hie.db\npython: {python}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sources/exports.yaml"),
+        "id: exports\nname: Exports\nsource:\n  type: folder\n  path: inbox\n  pattern: \"*.ndjson\"\n  poll_seconds: 60\n  min_file_age_ms: 0\n\
+         format: ndjson\ntransform: transforms/fhir_passthrough.py\ndelivery:\n  method: bulk_submit\n  initial_backoff_ms: 10\n",
+    )
+    .unwrap();
+
+    // Open twice to confirm in-place upgrade is idempotent.
+    {
+        let (config, feeds) = hie::config::load(&root.join("hie.yaml")).unwrap();
+        let _ = hie::build(&config, feeds, &repo().join("hie_runtime"), None, None).unwrap();
+    }
+    let (config, feeds) = hie::config::load(&root.join("hie.yaml")).unwrap();
+    let (manager, state) =
+        hie::build(&config, feeds, &repo().join("hie_runtime"), None, None).unwrap();
+    manager.pause("exports", None).unwrap();
+    let runner = manager.runner("exports").unwrap();
+    let db = state.db.clone();
+    let router = hie::api::router(state);
+    tokio::spawn(async move { axum::serve(hie_listener, router).await.unwrap() });
+
+    {
+        let upgraded = rusqlite::Connection::open(&db_path).unwrap();
+        assert!(
+            has_resource_ref(&upgraded),
+            "upgrade must add records.resource_ref in place"
+        );
+    }
+
+    // Drive the upgraded engine: open 0.3.2 submission settles, 0.3.2 pending
+    // submits and settles, and newly preflighted records store resource_ref
+    // without duplicating raw into resources.
+    settle_until_sent(&runner, &db, "exports", 4).await;
+
+    let rows = db
+        .query_json(
+            "SELECT id, status, error_kind, resources, resource_ref FROM records ORDER BY id",
+            [],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["status"], "sent", "0.3.2 open submission settled");
+    assert_eq!(
+        rows[1]["status"], "sent",
+        "0.3.2 pending record submitted & settled"
+    );
+    assert_eq!(
+        rows[2]["status"], "sent",
+        "newly preflighted record submitted & settled"
+    );
+    assert_eq!(
+        rows[2]["resources"],
+        Value::Null,
+        "new passthrough record must not duplicate raw into records.resources"
+    );
+    assert_eq!(rows[2]["resource_ref"], "Encounter/new-rec-1");
+    assert_eq!(rows[3]["status"], "rejected");
+    assert_eq!(rows[3]["error_kind"], "validation");
+    assert_eq!(rows[3]["resources"], Value::Null);
+    assert_eq!(rows[3]["resource_ref"], Value::Null);
+    assert_eq!(rows[4]["status"], "sent");
+
+    // All three in-flight files finished and were archived.
+    let file_states = db
+        .query_json("SELECT id, status, archived FROM files ORDER BY id", [])
+        .unwrap();
+    for f in &file_states {
+        assert_eq!(f["status"], "done", "{f}");
+        assert_eq!(f["archived"], 1, "{f}");
+    }
+
+    // HFS received all three newly delivered resources with the right types.
+    {
+        let subs = consumer.submissions.lock().unwrap();
+        let mut refs: Vec<String> = subs.values().flat_map(|s| s.references.clone()).collect();
+        refs.sort();
+        assert_eq!(
+            refs,
+            [
+                "Encounter/new-rec-1",
+                "Observation/old-pend-1",
+                "Patient/old-sub-1"
+            ]
+        );
+    }
+
+    // GET /api/records/{id} returns `[raw]` for both 0.3.2 and new passthrough
+    // records, and null for validation-rejected rows.
+    let get_record = |id: i64| {
+        let url = format!("{hie_url}/api/records/{id}");
+        async move {
+            reqwest::get(&url)
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        get_record(1).await["resources"],
+        json!([{"resourceType": "Patient", "id": "old-sub-1"}])
+    );
+    assert_eq!(
+        get_record(2).await["resources"],
+        json!([{"resourceType": "Observation", "id": "old-pend-1"}])
+    );
+    assert_eq!(
+        get_record(3).await["resources"],
+        json!([{"resourceType": "Encounter", "id": "new-rec-1"}])
+    );
+    assert_eq!(get_record(4).await["resources"], Value::Null);
+    assert_eq!(
+        get_record(5).await["resources"],
+        json!([{"resourceType": "Patient", "id": "old-sent-1"}])
+    );
+
+    // Reprocessing a passthrough record clears resource_ref and returns null
+    // resources while `received`, even though `submission` stays set.
+    let resp = reqwest::Client::new()
+        .post(format!("{hie_url}/api/records/3/reprocess"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let after_reprocess = get_record(3).await;
+    assert_eq!(after_reprocess["status"], "received");
+    assert_eq!(after_reprocess["resources"], Value::Null);
+
+    // If an older engine bumped `revision` and rejected without clearing
+    // `resource_ref`, GET /api/records/{id} must still return `resources: null`.
+    db.query_json(
+        "UPDATE records SET status = 'rejected', error_kind = 'validation',
+                resources = NULL, resource_ref = 'Encounter/stale',
+                resource_ref_revision = revision, revision = revision + 1
+         WHERE id = 3",
+        [],
+    )
+    .unwrap();
+    let after_stale = get_record(3).await;
+    assert_eq!(after_stale["status"], "rejected");
+    assert_eq!(after_stale["resources"], Value::Null);
+}
+
+/// Proves that streaming NDJSON ingest with inline `$bulk-submit` preflight
+/// produces byte-identical record statuses, rejection reasons, `resource_ref`s,
+/// `raw` JSON, and event streams as the two-step `read_ndjson` + `admit_file` +
+/// `preflight_received` path, on both valid/mixed files and unreadable encodings,
+/// and for both local folder and object-store (S3) sources.
+#[tokio::test]
+async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_byte() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
+        return;
+    };
+
+    let deep_array = format!(
+        "{{\"resourceType\":\"Patient\",\"id\":\"deep\",\"a\":{}{}}}\n",
+        "[".repeat(130),
+        "]".repeat(130)
+    );
+    let mixed_ndjson = format!(
+        concat!(
+            "{{\"resourceType\":\"Patient\",\"id\":\"p1\",\"name\":[{{\"family\":\"O'Brien\"}}]}}\r\n",
+            "\n",
+            "  {{\"resourceType\":\"Observation\",\"id\":\"o/1\",\"id\":\"o/2\",\"nested\":{{\"a\":[1,true,null]}}}}  \n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"1\",\"id\":null}}\n",
+            "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\",\"value\":\"v\"}}]}}\n",
+            "{{\"resourceType\":\"Patient\",\"identifier\":[{{\"system\":\"urn:s\"}}]}}\n",
+            "{{\"resourceType\":\"Observation\"}}\n",
+            "{{\"id\":\"missing-type\"}}\n",
+            "{{\"resourceType\":\"\",\"id\":\"empty-type\"}}\n",
+            "{{\"resourceType\":123,\"id\":\"num-type\"}}\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"overflow\",\"v\":1e400}}\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"surrogate\",\"s\":\"\\udc00x\"}}\n",
+            "{{\"resourceType\":\"Pat\\u0000ient\",\"id\":\"nul-type\"}}\n",
+            "{}",
+            "[1,2,3]\n",
+            "\"scalar\"\n",
+            "   not json at all\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"p2\"}} trailing\n",
+            "{{\"resourceType\":\"Patient\",\"id\":\"truncated\"",
+        ),
+        deep_array
+    );
+    let cr_at_eof: &[u8] = b"{\"resourceType\":\"Patient\",\"id\":\"cr-ok\"}\nnot json\r";
+    let unreadable_no_bom: &[u8] = b"{\"resourceType\":\"Patient\"}\nhello \xC3\x28 world\n";
+    let unreadable_utf8_bom: &[u8] = b"\xEF\xBB\xBFhello \xFF world\n";
+    let unreadable_utf16_odd: &[u8] = b"\xFF\xFE\x61\x00\x62";
+
+    let snapshot = |db: &hie::db::Db| -> (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>) {
+        let files = db
+            .query_json(
+                "SELECT name, size, status, error FROM files ORDER BY id",
+                [],
+            )
+            .unwrap();
+        let records = db
+            .query_json(
+                "SELECT file_id, line, status, error_kind, error, resource_ref, raw,
+                        CASE WHEN status = 'rejected' THEN raw END AS rejected_raw_text
+                 FROM records ORDER BY id",
+                [],
+            )
+            .unwrap();
+        let evs = db
+            .query_json(
+                "SELECT kind, load_id, record_id, error_kind, reason, detail
+                 FROM events ORDER BY id",
+                [],
+            )
+            .unwrap();
+        let alerts = db
+            .query_json("SELECT kind, message FROM alerts ORDER BY id", [])
+            .unwrap();
+        (files, records, evs, alerts)
+    };
+
+    // --- Reference (old two-step path: read_ndjson + admit_file + preflight_received) ---
+    let db_old = Arc::new(hie::db::Db::in_memory().unwrap());
+    let old_feed: hie::config::FeedConfig = serde_yaml::from_str(
+        "id: equiv\nname: Equiv\nsource:\n  type: folder\n  path: unused\n  pattern: \"*.ndjson\"\n\
+         format: ndjson\ntransform: transforms/fhir_passthrough.py\ndelivery:\n  method: bulk_submit\n",
+    )
+    .unwrap();
+    let old_alerts = Arc::new(hie::alerts::Alerter::new(db_old.clone(), None));
+    let admit_old = |name: &str, bytes: &[u8]| {
+        let sha = hie::reader::sha256_hex(bytes);
+        let nf = hie::db::NewFile {
+            feed: "equiv",
+            source_name: "Equiv",
+            name,
+            sha: &sha,
+            size: bytes.len() as u64,
+            source_key: Some(name),
+            origin: Some("store"),
+        };
+        match hie::reader::read(hie::config::Format::Ndjson, bytes) {
+            Ok(recs) => {
+                let rows: Vec<_> = recs
+                    .into_iter()
+                    .map(|r| (r.line, r.raw, r.parse_error))
+                    .collect();
+                db_old.admit_file(&nf, Ok(&rows), None).unwrap();
+            }
+            Err(e) => {
+                db_old
+                    .admit_file(&nf, Err(&format!("{e:#}")), None)
+                    .unwrap();
+                old_alerts
+                    .raise(
+                        Some("equiv"),
+                        "unreadable_file",
+                        &format!("Equiv: cannot read {name}: {e:#}"),
+                    )
+                    .unwrap();
+            }
+        }
+    };
+    admit_old("a_mixed.ndjson", mixed_ndjson.as_bytes());
+    // Run exact two-step preflight_received on a_mixed.ndjson so its events
+    // precede the unreadable files admitted next.
+    loop {
+        let items = db_old.received_for_preflight("equiv", 100).unwrap();
+        if items.is_empty() {
+            break;
+        }
+        let mut good = Vec::new();
+        for (id, rev, raw_json) in items {
+            let raw: Value = serde_json::from_str(&raw_json).unwrap();
+            match hie::transform::check_resource(&raw) {
+                Ok(key @ hie::fhir::DeliveryKey::Id { .. }) => {
+                    good.push((id, rev, hie::fhir::request_url(&key)));
+                }
+                Ok(hie::fhir::DeliveryKey::Identifier { resource_type, .. }) => {
+                    db_old
+                        .reject_record(
+                            id,
+                            rev,
+                            "received",
+                            "validation",
+                            &format!(
+                                "{resource_type} has no id; $bulk-submit stores resources by id"
+                            ),
+                            None,
+                        )
+                        .unwrap();
+                }
+                Err(msg) => {
+                    db_old
+                        .reject_record(id, rev, "received", "validation", &msg, None)
+                        .unwrap();
+                }
+            }
+        }
+        db_old.mark_passthrough_with_refs(&good).unwrap();
+    }
+    admit_old("b_bad_utf8.ndjson", unreadable_no_bom);
+    admit_old("c_bad_bom.ndjson", unreadable_utf8_bom);
+    admit_old("d_bad_utf16.ndjson", unreadable_utf16_odd);
+    admit_old("e_cr_eof.ndjson", cr_at_eof);
+    loop {
+        let items = db_old.received_for_preflight("equiv", 100).unwrap();
+        if items.is_empty() {
+            break;
+        }
+        let mut good = Vec::new();
+        for (id, rev, raw_json) in items {
+            let raw: Value = serde_json::from_str(&raw_json).unwrap();
+            match hie::transform::check_resource(&raw) {
+                Ok(key @ hie::fhir::DeliveryKey::Id { .. }) => {
+                    good.push((id, rev, hie::fhir::request_url(&key)));
+                }
+                Ok(hie::fhir::DeliveryKey::Identifier { resource_type, .. }) => {
+                    db_old
+                        .reject_record(
+                            id,
+                            rev,
+                            "received",
+                            "validation",
+                            &format!(
+                                "{resource_type} has no id; $bulk-submit stores resources by id"
+                            ),
+                            None,
+                        )
+                        .unwrap();
+                }
+                Err(msg) => {
+                    db_old
+                        .reject_record(id, rev, "received", "validation", &msg, None)
+                        .unwrap();
+                }
+            }
+        }
+        db_old.mark_passthrough_with_refs(&good).unwrap();
+    }
+    let _ = old_feed;
+    let expected = snapshot(&db_old);
+
+    // --- New Stage C streaming inline-preflight path over ObjectSource (S3) ---
+    use object_store::ObjectStore as _;
+    #[derive(Debug)]
+    struct TransientFailSigner;
+    impl object_store::signer::Signer for TransientFailSigner {
+        fn signed_url<'a, 'b, 'c>(
+            &'a self,
+            _method: http::Method,
+            _path: &'b object_store::path::Path,
+            _expires_in: Duration,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = object_store::Result<url::Url>> + Send + 'c>,
+        >
+        where
+            'a: 'c,
+            'b: 'c,
+        {
+            Box::pin(async {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "simulated transient signing outage".into(),
+                })
+            })
+        }
+    }
+    let store = Arc::new(object_store::memory::InMemory::new());
+    for (name, bytes) in [
+        ("a_mixed.ndjson", mixed_ndjson.as_bytes()),
+        ("b_bad_utf8.ndjson", unreadable_no_bom),
+        ("c_bad_bom.ndjson", unreadable_utf8_bom),
+        ("d_bad_utf16.ndjson", unreadable_utf16_odd),
+        ("e_cr_eof.ndjson", cr_at_eof),
+    ] {
+        store
+            .put(
+                &object_store::path::Path::parse(name).unwrap(),
+                bytes.to_vec().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let db_s3 = Arc::new(hie::db::Db::in_memory().unwrap());
+    let dir_s3 = tempfile::tempdir().unwrap();
+    let s3_feed: hie::config::FeedConfig = serde_yaml::from_str(
+        "id: equiv\nname: Equiv\nsource:\n  type: s3\n  bucket: unused\n  read_only: true\n\
+         format: ndjson\ntransform: transforms/fhir_passthrough.py\ndelivery:\n  method: bulk_submit\n",
+    )
+    .unwrap();
+    let s3_source = hie::source::Source::Object(
+        hie::source::ObjectSource::new(store, "", "", "*.ndjson", Duration::ZERO)
+            .read_only(true)
+            .with_signer(Arc::new(TransientFailSigner)),
+    );
+    let s3_runner = hie::pipeline::FeedRunner::with_source(
+        s3_feed,
+        s3_source,
+        db_s3.clone(),
+        Arc::new(hie::fhir::FhirClient::new("http://127.0.0.1:9")),
+        Arc::new(hie::alerts::Alerter::new(db_s3.clone(), None)),
+        &python,
+        &repo().join("hie_runtime"),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .with_bulk_dir(&dir_s3.path().join("bulk"));
+    s3_runner.tick().await.unwrap();
+    let got_s3 = snapshot(&db_s3);
+    assert_eq!(got_s3.0, expected.0, "S3 files mismatch");
+    assert_eq!(got_s3.1, expected.1, "S3 records mismatch");
+    assert_eq!(got_s3.2, expected.2, "S3 events mismatch");
+    assert_eq!(got_s3.3, expected.3, "S3 alerts mismatch");
+
+    // --- New Stage C streaming inline-preflight path over FolderSource ---
+    // Here submit_pending opens a submission for the two valid rows; verify
+    // that every file, rejected record, resource_ref, raw JSON, alert, and
+    // pre-submission event matches byte-for-byte.
+    let db_dir = Arc::new(hie::db::Db::in_memory().unwrap());
+    let dir_local = tempfile::tempdir().unwrap();
+    let inbox = dir_local.path().join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(inbox.join("a_mixed.ndjson"), mixed_ndjson.as_bytes()).unwrap();
+    std::fs::write(inbox.join("b_bad_utf8.ndjson"), unreadable_no_bom).unwrap();
+    std::fs::write(inbox.join("c_bad_bom.ndjson"), unreadable_utf8_bom).unwrap();
+    std::fs::write(inbox.join("d_bad_utf16.ndjson"), unreadable_utf16_odd).unwrap();
+    std::fs::write(inbox.join("e_cr_eof.ndjson"), cr_at_eof).unwrap();
+    let local_feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
+        "id: equiv\nname: Equiv\nsource:\n  type: folder\n  path: {}\n  pattern: \"*.ndjson\"\n  min_file_age_ms: 0\n\
+         format: ndjson\ntransform: transforms/fhir_passthrough.py\ndelivery:\n  method: bulk_submit\n",
+        inbox.display()
+    ))
+    .unwrap();
+    let local_source = hie::source::Source::from_config(&local_feed).unwrap();
+    let local_runner = hie::pipeline::FeedRunner::with_source(
+        local_feed,
+        local_source,
+        db_dir.clone(),
+        Arc::new(hie::fhir::FhirClient::new("http://127.0.0.1:9")),
+        Arc::new(hie::alerts::Alerter::new(db_dir.clone(), None)),
+        &python,
+        &repo().join("hie_runtime"),
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+    )
+    .with_bulk_dir(&dir_local.path().join("bulk"));
+    local_runner.tick().await.unwrap();
+    let got_local = snapshot(&db_dir);
+    assert_eq!(got_local.0, expected.0, "Folder files mismatch");
+    let normalized_local_records: Vec<Value> = got_local
+        .1
+        .into_iter()
+        .map(|mut r| {
+            if r["status"] == "submitted" {
+                r["status"] = json!("pending");
+            }
+            r
+        })
+        .collect();
+    assert_eq!(
+        normalized_local_records, expected.1,
+        "Folder records mismatch"
+    );
+    let pre_sub_events: Vec<Value> = got_local
+        .2
+        .into_iter()
+        .filter(|e| !e["kind"].as_str().unwrap_or("").starts_with("submission."))
+        .collect();
+    assert_eq!(pre_sub_events, expected.2, "Folder events mismatch");
+    assert_eq!(got_local.3, expected.3, "Folder alerts mismatch");
+}
+
+/// Streaming receipt poll handles HTTP chunked responses that split JSON lines
+/// and multi-byte UTF-8 sequences across chunk boundaries.
+#[tokio::test]
+async fn streaming_receipt_poll_handles_fragmented_http_chunks() {
+    let (listener, base) = bind().await;
+    let base_for_status = base.clone();
+    let status_handler = move || {
+        let base = base_for_status.clone();
+        async move {
+            Json(json!({
+                "submissionId": "sub-stream",
+                "transactionTime": "2026-12-08T00:00:00Z",
+                "requiresAccessToken": false,
+                "output": [{"type": "Patient", "url": format!("{base}/out"), "count": 2}],
+                "outcome": [{"url": format!("{base}/err"), "count": 1}],
+                "deleted": [],
+                "link": []
+            }))
+        }
+    };
+    let out_handler = || async {
+        let payload = b"\xEF\xBB\xBF{\"reference\":\"Patient/p-1\",\"extra\":{\"a\":[1,2]}}\r\n{\"reference\":\"Observation/obs-\xC3\xA9\"}";
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+            payload.chunks(3).map(|c| Ok(c.to_vec())).collect();
+        (
+            [(header::CONTENT_TYPE, "application/fhir+ndjson")],
+            axum::body::Body::from_stream(futures::stream::iter(chunks)),
+        )
+    };
+    let err_handler = || async {
+        let payload = br#"{"resourceType":"OperationOutcome","issue":[{"severity":"error","code":"processing","diagnostics":"bad id"}]}"#;
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+            payload.chunks(5).map(|c| Ok(c.to_vec())).collect();
+        (
+            [(header::CONTENT_TYPE, "application/fhir+ndjson")],
+            axum::body::Body::from_stream(futures::stream::iter(chunks)),
+        )
+    };
+    let app = Router::new()
+        .route("/status", get(status_handler))
+        .route("/out", get(out_handler))
+        .route("/err", get(err_handler));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let bulk = hie::bulk::BulkSubmitter::new(&base, "http://hie");
+    match bulk.poll(&format!("{base}/status")).await.unwrap() {
+        hie::bulk::Poll::Done {
+            references,
+            errors,
+            first_error,
+        } => {
+            assert_eq!(references.len(), 2);
+            assert!(references.contains("Patient/p-1"));
+            assert!(references.contains("Observation/obs-\u{00E9}"));
+            assert_eq!((errors, first_error.as_deref()), (1, Some("bad id")));
+        }
+        hie::bulk::Poll::InProgress => panic!("expected Done"),
+    }
+}
+
+/// A local folder file mutated in-place between its pass-1 hash and pass-2
+/// streaming admission fails the hash check and rolls back the transaction
+/// cleanly instead of committing records under a stale SHA-256.
+#[test]
+fn folder_stream_rolls_back_when_file_changes_between_hash_and_admit() {
+    use std::io::{BufReader, Read as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drop.ndjson");
+    let v1 = b"\xEF\xBB\xBF{\"resourceType\":\"Patient\",\"id\":\"v1\"}\n";
+    let v2 = b"\xEF\xBB\xBF{\"resourceType\":\"Patient\",\"id\":\"v2\"}\n";
+    std::fs::write(&path, v1).unwrap();
+    let sha_v1 = hie::reader::sha256_hex(v1);
+    let size_v1 = v1.len() as u64;
+
+    // Open handle before mutation, then overwrite the file in place (same size,
+    // different content) so pass-2 sees different bytes than pass-1 hashed.
+    let f = std::fs::File::open(&path).unwrap();
+    std::fs::write(&path, v2).unwrap();
+
+    let db = hie::db::Db::in_memory().unwrap();
+    let nf = hie::db::NewFile {
+        feed: "local",
+        source_name: "Local",
+        name: "drop.ndjson",
+        sha: &sha_v1,
+        size: size_v1,
+        source_key: Some(&path.to_string_lossy()),
+        origin: Some("local"),
+    };
+    let err = db
+        .admit_file_passthrough_stream(&nf, None, |emit| {
+            let mut hashing = hie::reader::HashingReader::new(f);
+            let mut bom = [0u8; 3];
+            hashing.read_exact(&mut bom)?;
+            assert_eq!(bom, [0xEF, 0xBB, 0xBF]);
+            let mut buffered = BufReader::new(hashing);
+            let count = hie::reader::stream_passthrough_ndjson(&mut buffered, emit)?;
+            let (pass2_sha, pass2_size) = buffered.into_inner().finish();
+            if pass2_size != size_v1 || pass2_sha != sha_v1 {
+                anyhow::bail!("file changed while reading: drop.ndjson");
+            }
+            Ok(count)
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("file changed while reading"),
+        "{err:#}"
+    );
+    assert!(
+        db.query_json("SELECT id FROM files", [])
+            .unwrap()
+            .is_empty(),
+        "transaction must roll back files row on hash mismatch"
+    );
+    assert!(
+        db.query_json("SELECT id FROM records", [])
+            .unwrap()
+            .is_empty(),
+        "transaction must roll back records rows on hash mismatch"
+    );
+}
