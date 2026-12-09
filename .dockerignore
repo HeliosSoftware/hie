@@ -1,0 +1,12 @@
+# The image build copies only Cargo.*, src/, hie_runtime/, transforms/,
+# sources/ and hie.yaml. The rest, and local runtime state, stays out.
+.git/
+.github/
+target/
+data/
+inbox/
+spool/
+docs/
+examples/
+**/__pycache__/
+**/.hie-instance-id
