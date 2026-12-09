@@ -1214,13 +1214,19 @@ impl FeedConfig {
     }
 }
 
+/// Whether a `database:` value names a PostgreSQL store rather than a SQLite
+/// file. Same prefixes as `Db::connect`.
+fn is_postgres_url(spec: &str) -> bool {
+    spec.starts_with("postgres://") || spec.starts_with("postgresql://")
+}
+
 impl Config {
     /// Where the engine writes the NDJSON it serves for transformed submissions:
     /// next to the SQLite file, or under `data/bulk` when the store is PostgreSQL.
     /// Absolute, so what the engine stages there is recognised wherever it runs.
     pub fn bulk_dir(&self) -> PathBuf {
         let spec = self.database.to_string_lossy();
-        let dir = if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
+        let dir = if is_postgres_url(&spec) {
             self.base_dir.join("data").join("bulk")
         } else {
             self.database
@@ -1475,7 +1481,11 @@ pub fn load(path: &Path) -> Result<(Config, Vec<FeedConfig>)> {
     if let Some(key_file) = &config.secrets.key_file {
         config.secrets.key_file = Some(base.join(key_file));
     }
-    config.database = base.join(&config.database);
+    // A PostgreSQL URL is not a path: joining it would turn it into a SQLite
+    // file inside a folder named after the URL (password included).
+    if !is_postgres_url(&config.database.to_string_lossy()) {
+        config.database = base.join(&config.database);
+    }
     config.sources_dir = base.join(&config.sources_dir);
     config.transforms_dir = base.join(&config.transforms_dir);
     std::fs::create_dir_all(&config.sources_dir)
@@ -2215,6 +2225,39 @@ mod tests {
         let path = dir.path().join("prod-engine.yaml");
         std::fs::write(&path, yaml).unwrap();
         load(&path)
+    }
+
+    #[test]
+    fn a_postgres_url_in_database_is_kept_as_it_is() {
+        for url in [
+            "postgres://hie:secret@db:5432/hie",
+            "postgresql://hie:secret@db:5432/hie",
+        ] {
+            let (config, _) =
+                load_engine_yaml(&format!("fhir_base_url: http://hfs\ndatabase: {url}\n")).unwrap();
+            assert_eq!(config.database, PathBuf::from(url));
+            let bulk = config.bulk_dir();
+            assert!(bulk.ends_with("data/bulk"), "{}", bulk.display());
+            assert!(!bulk.to_string_lossy().contains("postgres"));
+        }
+    }
+
+    #[test]
+    fn a_sqlite_path_in_database_is_resolved_against_the_config_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prod-engine.yaml");
+        std::fs::write(&path, "fhir_base_url: http://hfs\ndatabase: data/x.db\n").unwrap();
+        let (config, _) = load(&path).unwrap();
+        assert_eq!(config.database, dir.path().join("data/x.db"));
+
+        let abs = dir.path().join("abs").join("y.db");
+        std::fs::write(
+            &path,
+            format!("fhir_base_url: http://hfs\ndatabase: {}\n", abs.display()),
+        )
+        .unwrap();
+        let (config, _) = load(&path).unwrap();
+        assert_eq!(config.database, abs);
     }
 
     #[test]
