@@ -2759,7 +2759,7 @@ impl Db {
     }
 
     /// Streams a passthrough NDJSON file directly into `files` and `records`
-    /// with inline `$bulk-submit` preflight in one transaction: valid rows go
+    /// with inline `$bulk-submit` preflight, a transaction per chunk: valid rows go
     /// straight to `pending` with `resource_ref` set (`resources = NULL`), and
     /// rejected rows go straight to `rejected` with the exact same `parse` and
     /// `validation` errors and `record.rejected` events as `admit_file` +

@@ -940,8 +940,6 @@ impl<R: BufRead> NdjsonChunks<R> {
         Ok((!chunk.is_empty()).then_some(chunk))
     }
 
-    /// Drops the rest of the current line, up to and including its line feed,
-    /// without keeping any of it.
     /// Reads one line into `chunk`; returns the bytes its record came from.
     fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<usize> {
         self.line.clear();

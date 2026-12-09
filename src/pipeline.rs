@@ -1719,7 +1719,12 @@ impl FeedRunner {
                 // turned out to be taken already.
                 stage_count += 1;
                 let base = format!("{stage_count}.ndjson");
-                let handed = handover_copy(&spooled, entry_size, limit)?;
+                // A disk that cannot take the copy: the zip is taken again, like
+                // one whose entry could not be unpacked.
+                let handed = match handover_copy(&spooled, entry_size, limit) {
+                    Ok(handed) => handed,
+                    Err(e) => return self.zip_failed(key, name, container, e).await,
+                };
                 let handed = handed.as_ref().unwrap_or(&spooled).path();
                 match self.source().put_unpacked(container, &base, handed).await? {
                     Some(key) => Some((key, "store")),
