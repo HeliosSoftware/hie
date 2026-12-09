@@ -1,0 +1,14 @@
+# mutation: drop Retry-After header from 503 store_busy responses
+# scenario: api.store_busy.retry_after
+# profile: sqlite
+diff --git a/src/api.rs b/src/api.rs
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -246,7 +246,6 @@ impl ApiError {
+             "the store is busy; try again shortly",
+         )
+         .code("store_busy")
+-        .header(header::RETRY_AFTER, "1")
+     }
+ }
+ 

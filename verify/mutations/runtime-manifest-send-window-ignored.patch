@@ -1,0 +1,15 @@
+# mutation: a retry with the request_id of a manifest still being sent lists it at once
+# scenario: lifecycle.kill.manifest_kickoff_taken
+# profile: sqlite
+diff --git a/src/db/manifest.rs b/src/db/manifest.rs
+--- a/src/db/manifest.rs
++++ b/src/db/manifest.rs
+@@ -150,7 +150,7 @@ impl Db {
+                         return Ok(Admission::Existing(id));
+                     }
+                     let stale = found.opt_i64(5).unwrap_or(0) + crate::manifest::sending_until_ms();
+-                    if found.string(4) == "m_sending" && stale > now {
++                    if found.string(4) == "m_sending" && stale < now {
+                         tx.rollback = true;
+                         return Ok(Admission::InProgress);
+                     }

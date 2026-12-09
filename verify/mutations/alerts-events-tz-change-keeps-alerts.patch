@@ -1,0 +1,15 @@
+# mutation: a rule's time-zone change leaves its open alerts
+# scenario: alerts.rules.edit_in_flight
+# profile: sqlite
+diff --git a/src/alerts.rs b/src/alerts.rs
+--- a/src/alerts.rs
++++ b/src/alerts.rs
+@@ -502,7 +502,7 @@
+         Some(RuleGone::TurnedOff)
+     } else if before.condition != after.condition
+         || before.threshold != after.threshold
+-        || before.tz != after.tz
++        || false
+         || before.source_id != after.source_id
+     {
+         Some(RuleGone::Changed)

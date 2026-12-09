@@ -1,0 +1,15 @@
+# mutation: a transient transform failure rejects the row
+# scenario: transforms.terminology.unreachable_is_transient
+# profile: sqlite
+diff --git a/src/transform.rs b/src/transform.rs
+--- a/src/transform.rs
++++ b/src/transform.rs
+@@ -286,7 +286,7 @@
+         if let Some(trace) = err.get("trace").and_then(Value::as_str) {
+             message = format!("{message}\n{trace}");
+         }
+-        if kind == "transient" {
++        if kind == "never-transient" {
+             return Outcome::Transient(message);
+         }
+         return Outcome::Rejected { kind, message };

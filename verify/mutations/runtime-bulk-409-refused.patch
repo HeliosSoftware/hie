@@ -1,0 +1,20 @@
+# mutation: a $bulk-submit kick-off HFS answers 409 (already holds the drop) is a refusal
+# scenario: lifecycle.kill.bulk_kickoff_taken
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1233,13 +1233,6 @@ impl FeedRunner {
+                             Ok(url) => Ok(Some(("running", Some(url)))),
+                             Err(e) => Err(e),
+                         },
+-                        // HFS already holds this drop: a repeat of the same files.
+-                        Err(SendError::Refused(409, _)) => {
+-                            match bulk.status_url(&self.feed.id, &sub.submission_id).await {
+-                                Ok(url) => Ok(Some(("running", Some(url)))),
+-                                Err(e) => Err(e),
+-                            }
+-                        }
+                         Err(e) => Err(e),
+                     }
+                 }

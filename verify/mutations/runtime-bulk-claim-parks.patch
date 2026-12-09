@@ -1,0 +1,15 @@
+# mutation: a claimed submission is parked until its answer, so a crash leaves it parked
+# scenario: lifecycle.kill.bulk_status_poll
+# profile: sqlite
+diff --git a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -2918,7 +2918,7 @@ impl Db {
+                          WHERE l.feed_id = submissions.feed_id AND l.owner <> $6 AND l.until >= $4)"
+         };
+         let sql = format!(
+-            "UPDATE submissions SET epoch = epoch + 1
++            "UPDATE submissions SET epoch = epoch + 1, next_attempt_at = 9000000000000000
+              WHERE token = $1 AND status IN ('kickoff', 'running') AND status = $5
+                AND epoch = $2 AND attempts = $3 AND next_attempt_at <= $4
+                AND {lease}

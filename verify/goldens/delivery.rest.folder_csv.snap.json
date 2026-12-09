@@ -1,0 +1,16 @@
+{
+  "batch_requests": [
+    {
+      "method": "PUT",
+      "url": "Observation?identifier=urn:helios:hie:lab-results|Patient/1%7C2345-7%7C2026-10-15"
+    },
+    {
+      "method": "PUT",
+      "url": "Observation?identifier=urn:helios:hie:lab-results|Patient/2%7C2345-7%7C2026-10-15"
+    },
+    {
+      "method": "PUT",
+      "url": "Observation?identifier=urn:helios:hie:lab-results|Patient/1%7C718-7%7C2026-10-14"
+    }
+  ]
+}

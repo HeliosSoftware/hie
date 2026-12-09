@@ -1,0 +1,9 @@
+{
+  "missing_token": {
+    "body": {
+      "error": "missing bearer token"
+    },
+    "status": 401,
+    "www-authenticate": "Bearer"
+  }
+}

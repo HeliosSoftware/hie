@@ -1,0 +1,15 @@
+# mutation: treat an object that can never be handed over as a transient failure
+# scenario: delivery.bulk.objects.unshareable
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1120,7 +1120,7 @@
+                         })
+                     }) {
+                         Ok(url) => url,
+-                        Err(e) if e.downcast_ref::<Unshareable>().is_some() => {
++                        Err(e) if e.downcast_ref::<Unshareable>().is_none() => {
+                             // No retry can help: the file's records are settled.
+                             let reason = bulk::safe_reason(&format!(
+                                 "cannot be handed over to the FHIR server: {e:#}"

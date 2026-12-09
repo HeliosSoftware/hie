@@ -1,0 +1,15 @@
+# mutation: the webhook client follows redirects
+# scenario: alerts.webhook.redirect_refused
+# profile: sqlite
+diff --git a/src/alerts.rs b/src/alerts.rs
+--- a/src/alerts.rs
++++ b/src/alerts.rs
+@@ -147,7 +147,7 @@
+         let http = reqwest::Client::builder()
+             .connect_timeout(tuning.connect_timeout)
+             .timeout(tuning.timeout)
+-            .redirect(reqwest::redirect::Policy::none())
++            .redirect(reqwest::redirect::Policy::limited(5))
+             // HTTP/1.1 only: the HTTP/2 layer logs what the peer sends at
+             // `trace`, which a receiver may fill with the request's path.
+             .http1_only()
