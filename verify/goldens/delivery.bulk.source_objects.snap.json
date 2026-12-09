@@ -1,0 +1,33 @@
+{
+  "kickoff": {
+    "parameter": [
+      {
+        "name": "submitter",
+        "valueIdentifier": {
+          "system": "urn:helios:hie:source",
+          "value": "obj"
+        }
+      },
+      {
+        "name": "submissionId",
+        "valueString": "<submission>"
+      },
+      {
+        "name": "manifestUrl",
+        "valueUrl": "http://127.0.0.1:<PORT:hie>/bulk/<token>/manifest.json"
+      },
+      {
+        "name": "fhirBaseUrl",
+        "valueUrl": "http://127.0.0.1:<PORT:hie>"
+      },
+      {
+        "name": "submissionStatus",
+        "valueCoding": {
+          "code": "completed",
+          "system": "http://hl7.org/fhir/event-status"
+        }
+      }
+    ],
+    "resourceType": "Parameters"
+  }
+}

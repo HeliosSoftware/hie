@@ -1,0 +1,66 @@
+# The profiles a scenario can run on: what each one starts, what it needs on
+# the host, and the tiers that select it. `cargo verify self-check` keeps this
+# file in step with the profiles and tiers the tool knows.
+
+[[profile]]
+name = "sqlite"
+summary = "the built binary on its default SQLite store, one temporary directory per scenario"
+needs = ["python3 3.9+"]
+tiers = ["smoke", "core", "full"]
+
+[[profile]]
+name = "postgres"
+summary = "the built binary on PostgreSQL: one database per scenario through HIE_DATABASE_URL (never HIE_TEST_DATABASE_URL), and the multi-instance scenarios"
+needs = ["python3 3.9+", "HIE_VERIFY_POSTGRES_URL, or a Docker daemon to start postgres:17-alpine"]
+tiers = ["full"]
+
+[[profile]]
+name = "no-secrets"
+summary = "a --no-default-features build of the binary: no secret backend"
+needs = ["python3 3.9+"]
+tiers = ["full"]
+
+[[profile]]
+name = "container"
+summary = "the Docker image given with --image: entrypoint, baked runtime, published port, mounts, restart, PID 1"
+needs = ["a Docker daemon (local, or remote through DOCKER_HOST)", "--image <tag>"]
+tiers = ["container"]
+
+[[profile]]
+name = "real-services"
+summary = "the built binary against pinned real services (verify/services/compose.yaml, images.lock) instead of the stand-ins"
+needs = ["python3 3.9+", "a Docker daemon with Compose v2"]
+tiers = ["real-services"]
+
+[[profile]]
+name = "elapsed"
+summary = "the built binary left to run in real time where libfaketime is not enough (the hourly retention purge)"
+needs = ["python3 3.9+"]
+tiers = ["elapsed"]
+
+[[tier]]
+name = "smoke"
+budget_seconds = 15
+summary = "a handful of scenarios marked smoke, on SQLite"
+
+[[tier]]
+name = "core"
+budget_seconds = 120
+summary = "every scenario that is not slow or multi-instance, on SQLite; the default"
+
+[[tier]]
+name = "full"
+budget_seconds = 600
+summary = "every scenario on SQLite, PostgreSQL (with multi-instance) and the no-secrets build"
+
+[[tier]]
+name = "container"
+summary = "the container scenarios against an image"
+
+[[tier]]
+name = "real-services"
+summary = "the interoperability lane: pinned real services, scheduled"
+
+[[tier]]
+name = "elapsed"
+summary = "real-time scenarios, scheduled"

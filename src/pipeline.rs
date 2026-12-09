@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -976,6 +976,20 @@ impl FeedRunner {
             source_key: keep.then_some(key.as_str()),
             origin: keep.then_some(origin),
         };
+        // HFS reads each line of what it is handed as UTF-8 and keeps a
+        // byte-order mark in the first line: a marked or UTF-16 file is read
+        // as it is, and handed over as a copy in UTF-8 without the mark.
+        let marked = self.passthrough()
+            && self.feed.format.reader_for(&name) == Some(Format::Ndjson)
+            && matches!(
+                &body,
+                Body::Disk(
+                    _,
+                    Ok(reader::StreamedEncoding::Utf8 { skip_bom: true }
+                        | reader::StreamedEncoding::Utf16Le
+                        | reader::StreamedEncoding::Utf16Be)
+                )
+            );
         let (admission, readable) = match body {
             Body::Memory(bytes) => self.admit(&file, self.read(&name, &bytes))?,
             Body::Disk(disk, encoding) => blocking(|| self.admit_on_disk(&file, &disk, &encoding))?,
@@ -987,6 +1001,16 @@ impl FeedRunner {
                 return self.duplicate(&key, &name, &sha, size, original).await;
             }
         };
+        if marked && readable {
+            // HFS reads the copy, which goes once the receipts are in: the
+            // file itself is archived now, as a zip is once unpacked.
+            let archived = self
+                .source()
+                .acknowledge(&key, &format!("{file_id}-{name}"))
+                .await?;
+            tracing::info!(feed, file = %name, archived = %archived, "handed over as a UTF-8 copy without a byte-order mark");
+            return Ok(());
+        }
         if keep && readable {
             return Ok(());
         }
@@ -995,6 +1019,41 @@ impl FeedRunner {
             .acknowledge(&key, &format!("{file_id}-{name}"))
             .await?;
         self.db.mark_file_archived(file_id, &archived)
+    }
+
+    /// Writes the copy of a file HFS is handed instead of the file itself
+    /// (see `reader::handover_bytes`) under the bulk directory, where the
+    /// engine serves it and removes it once the receipts are in. Each copy
+    /// has a name of its own, so two runners never share one.
+    fn stage_handover(
+        &self,
+        sha: &str,
+        write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+    ) -> Result<PathBuf> {
+        let dir = self.bulk_dir.join("handover");
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(format!("{sha}-{}.ndjson", bulk::token()));
+        let mut out =
+            std::fs::File::create(&path).with_context(|| format!("writing {}", path.display()))?;
+        let written = write(&mut out).and_then(|()| {
+            out.sync_all()
+                .with_context(|| format!("writing {}", path.display()))
+        });
+        if let Err(e) = written {
+            Self::remove_staged(&path);
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    /// Removes a copy the engine staged under its bulk directory, and the
+    /// directory with its last copy.
+    fn remove_staged(path: &Path) {
+        if let Err(e) = std::fs::remove_file(path) {
+            tracing::warn!("cannot remove {}: {e}", path.display());
+        } else if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     /// A file whose content was already taken, as `original`.
@@ -1105,6 +1164,10 @@ impl FeedRunner {
         let reader = self.feed.format.reader_for(file.name);
         if reader == Some(Format::Ndjson) {
             match encoding {
+                Ok(reader::StreamedEncoding::Utf8 { skip_bom: true }) if self.passthrough() => {
+                    let copy = self.stage_unmarked(file, disk)?;
+                    return self.admit_staged(file, &copy);
+                }
                 Ok(reader::StreamedEncoding::Utf8 { .. }) => return self.admit_ndjson(file, disk),
                 // What `decode_text` would say of the whole object, known
                 // without reading it again.
@@ -1136,12 +1199,58 @@ impl FeedRunner {
             return match reader::decode_text(&bytes) {
                 Ok(text) => {
                     drop(bytes);
-                    self.admit_passthrough_ndjson(file, Cursor::new(text.into_bytes()), |_| Ok(()))
+                    // UTF-16, or marked UTF-8: HFS is handed the decoded text.
+                    let copy = self.stage_handover(file.sha, |out| {
+                        std::io::Write::write_all(out, text.as_bytes())?;
+                        Ok(())
+                    })?;
+                    drop(text);
+                    self.admit_staged(file, &copy)
                 }
                 Err(e) => self.admit(file, Err(e)),
             };
         }
         self.admit(file, self.read(file.name, &bytes))
+    }
+
+    /// The copy HFS is handed of a UTF-8 file with a byte-order mark, without
+    /// it. Written as the file is read again, and checked against what the
+    /// first read hashed.
+    fn stage_unmarked(&self, file: &NewFile, disk: &OnDisk) -> Result<PathBuf> {
+        let name = file.name;
+        let body = disk.rewound()?;
+        self.stage_handover(file.sha, |out| {
+            let mut hashing = reader::HashingReader::new(body);
+            let mut bom = [0u8; 3];
+            if hashing.read_exact(&mut bom).is_err() || bom != [0xEF, 0xBB, 0xBF] {
+                anyhow::bail!("file changed while reading: {name}");
+            }
+            std::io::copy(&mut hashing, out)?;
+            let (sha, size) = hashing.finish();
+            if size != file.size || sha != file.sha {
+                anyhow::bail!("file changed while reading: {name}");
+            }
+            Ok(())
+        })
+    }
+
+    /// `admit_passthrough_ndjson` of a staged copy, which HFS reads in the
+    /// file's place. The copy stays only when the file was admitted with it;
+    /// an unreadable file is recorded as the source holds it.
+    fn admit_staged(&self, file: &NewFile, copy: &Path) -> Result<(Admission, bool)> {
+        let key = copy.to_string_lossy().into_owned();
+        let staged = NewFile {
+            source_key: Some(&key),
+            origin: Some("staged"),
+            ..*file
+        };
+        let admitted = File::open(copy)
+            .with_context(|| format!("reading {}", copy.display()))
+            .and_then(|body| self.admit_passthrough_ndjson(&staged, file, body, |_| Ok(())));
+        if !matches!(admitted, Ok((Admission::Admitted(_), true))) {
+            Self::remove_staged(copy);
+        }
+        admitted
     }
 
     /// Like `admit`, for UTF-8 NDJSON on disk, read as a stream so that memory
@@ -1157,7 +1266,7 @@ impl FeedRunner {
         let body = disk.rewound()?;
         match disk {
             _ if !self.passthrough() => self.admit_ndjson_chunks(file, BufReader::new(body)),
-            OnDisk::Spooled(_) => self.admit_passthrough_ndjson(file, body, |_| Ok(())),
+            OnDisk::Spooled(_) => self.admit_passthrough_ndjson(file, file, body, |_| Ok(())),
             OnDisk::InPlace(_) => {
                 let unchanged = |mut rest: reader::HashingReader<File>| -> Result<()> {
                     // What a stop part way left unread is hashed too.
@@ -1169,7 +1278,8 @@ impl FeedRunner {
                     }
                     Ok(())
                 };
-                self.admit_passthrough_ndjson(file, reader::HashingReader::new(body), unchanged)
+                let body = reader::HashingReader::new(body);
+                self.admit_passthrough_ndjson(file, file, body, unchanged)
             }
         }
     }
@@ -1223,6 +1333,7 @@ impl FeedRunner {
     fn admit_passthrough_ndjson<R: Read>(
         &self,
         file: &NewFile,
+        as_unreadable: &NewFile,
         body: R,
         check: impl FnOnce(R) -> Result<()>,
     ) -> Result<(Admission, bool)> {
@@ -1259,7 +1370,9 @@ impl FeedRunner {
                 (admission, None)
             }
             (Err(_), Some(why)) => {
-                let admission = self.db.admit_file(file, Err(&why), same.as_deref())?;
+                let admission = self
+                    .db
+                    .admit_file(as_unreadable, Err(&why), same.as_deref())?;
                 // Taken meanwhile: a duplicate, not an unreadable file.
                 let why = matches!(admission, Admission::Admitted(_)).then_some(why);
                 if let Some(why) = &why {
@@ -1374,14 +1487,17 @@ impl FeedRunner {
                 // turned out to be taken already.
                 stage_count += 1;
                 let base = format!("{stage_count}.ndjson");
-                match self.source().put_unpacked(container, &base, &data).await? {
+                // HFS is handed the entry as UTF-8 without a byte-order mark.
+                let handed = reader::handover_bytes(&data);
+                let handed: &[u8] = handed.as_deref().unwrap_or(&data);
+                match self.source().put_unpacked(container, &base, handed).await? {
                     Some(key) => Some((key, "store")),
                     None => {
                         let dir = self.bulk_dir.join("unpacked").join(container.to_string());
                         std::fs::create_dir_all(&dir)
                             .with_context(|| format!("creating {}", dir.display()))?;
                         let local = dir.join(&base);
-                        std::fs::write(&local, &data)
+                        std::fs::write(&local, handed)
                             .with_context(|| format!("writing {}", local.display()))?;
                         Some((local.to_string_lossy().into_owned(), "staged"))
                     }

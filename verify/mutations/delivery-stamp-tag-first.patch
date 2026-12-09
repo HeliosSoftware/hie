@@ -1,0 +1,16 @@
+# mutation: put the source tag first instead of last
+# scenario: delivery.stamp.rest
+# profile: sqlite
+diff --git a/src/fhir.rs b/src/fhir.rs
+index 25e1ce7..157135b 100644
+--- a/src/fhir.rs
++++ b/src/fhir.rs
+@@ -210,7 +210,7 @@ pub fn stamp_source(resource: &Value, source_id: &str) -> Result<Value, String>
+         return Err("meta.tag is not an array: the source tag cannot be added".into());
+     };
+     tags.retain(|t| t.get("system").and_then(Value::as_str) != Some(SOURCE_TAG_SYSTEM));
+-    tags.push(json!({"system": SOURCE_TAG_SYSTEM, "code": source_id}));
++    tags.insert(0, json!({"system": SOURCE_TAG_SYSTEM, "code": source_id}));
+     Ok(stamped)
+ }
+ 

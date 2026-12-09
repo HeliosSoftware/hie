@@ -1,0 +1,108 @@
+{
+  "valid": [
+    {
+      "name": "plain_text",
+      "value": "Lab IT on-call, +1 555 0100, lab-it@example.org"
+    },
+    {
+      "name": "numeric_string",
+      "value": "5550100"
+    },
+    {
+      "name": "zwj_emoji_allowed",
+      "value": "On-call \ud83d\udc69\u200d\ud83d\udcbb team"
+    },
+    {
+      "name": "zwnj_allowed",
+      "value": "Team\u200cAlpha"
+    },
+    {
+      "name": "exactly_500_chars",
+      "repeat_char": "a",
+      "repeat_len": 500
+    }
+  ],
+  "invalid": [
+    {
+      "name": "too_long_501",
+      "repeat_char": "x",
+      "repeat_len": 501,
+      "expect_error": "at most 500 characters"
+    },
+    {
+      "name": "newline",
+      "value": "Lab IT\n+1 555 0100",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "carriage_return",
+      "value": "Lab IT\r+1 555 0100",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "tab_control",
+      "value": "Lab\tIT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "nul_control",
+      "value": "Lab\u0000IT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "line_separator_u2028",
+      "value": "Lab\u2028IT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "paragraph_separator_u2029",
+      "value": "Lab\u2029IT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "bidi_rlo_u202e",
+      "value": "Lab\u202eIT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "bidi_lrm_u200e",
+      "value": "Lab\u200eIT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "bidi_isolate_u2066",
+      "value": "Lab\u2066IT",
+      "expect_error": "one line of plain text"
+    },
+    {
+      "name": "invisible_zwsp_u200b",
+      "value": "Lab\u200bIT",
+      "expect_error": "invisible format characters"
+    },
+    {
+      "name": "invisible_bom_ufeff",
+      "value": "Lab\ufeffIT",
+      "expect_error": "invisible format characters"
+    },
+    {
+      "name": "invisible_wj_u2060",
+      "value": "Lab\u2060IT",
+      "expect_error": "invisible format characters"
+    },
+    {
+      "name": "non_string_integer",
+      "value": 5550100,
+      "expect_error": "contact"
+    },
+    {
+      "name": "non_string_bool",
+      "value": true,
+      "expect_error": "contact"
+    },
+    {
+      "name": "non_string_array",
+      "value": ["a", "b"],
+      "expect_error": "contact"
+    }
+  ]
+}

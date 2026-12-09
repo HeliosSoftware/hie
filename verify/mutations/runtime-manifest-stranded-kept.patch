@@ -1,0 +1,16 @@
+# mutation: a manifest load left unlisted by a stopped engine is never taken up by its source
+# scenario: lifecycle.kill.manifest_kickoff_taken
+# scenario: lifecycle.kill.manifest_kickoff_not_taken
+# profile: sqlite
+diff --git a/src/db/manifest.rs b/src/db/manifest.rs
+--- a/src/db/manifest.rs
++++ b/src/db/manifest.rs
+@@ -348,7 +348,7 @@ impl Db {
+                         s.load_id, s.created_at, s.progress, f.manifest
+                  FROM submissions s JOIN files f ON f.id = s.load_id
+                  WHERE s.feed_id = $1 AND s.load_id IS NOT NULL AND s.next_attempt_at <= $2
+-                   AND (s.status IN ('m_status', 'm_polling') OR (s.status = 'm_sending' AND s.created_at <= $3))
++                   AND (s.status IN ('m_status', 'm_polling') OR (s.status = 'm_sending' AND s.created_at <= $3 AND 1 = 0))
+                  ORDER BY s.created_at",
+                 &params![feed, now, now - crate::manifest::sending_until_ms()],
+             )?

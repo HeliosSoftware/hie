@@ -1,0 +1,15 @@
+# mutation: keep whole URLs, user information and signatures included, in bulk failure reasons
+# scenario: delivery.bulk.objects.unshareable
+# profile: sqlite
+diff --git a/src/bulk.rs b/src/bulk.rs
+--- a/src/bulk.rs
++++ b/src/bulk.rs
+@@ -69,7 +69,7 @@
+         let end = reason[start..]
+             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>'))
+             .map_or(reason.len(), |n| start + n);
+-        out.push_str(&origin_of(&reason[start..end]));
++        out.push_str(&reason[start..end]);
+         at = end;
+     }
+     out.push_str(&reason[at..]);

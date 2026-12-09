@@ -1,0 +1,183 @@
+# The real services of the interoperability lane (`--tier real-services`).
+#
+# `hie-verify` starts this file once per run under its own project name
+# (`hie-verify-rs-<pid>`), with the images pinned in images.lock and a password
+# made for the run, and removes it (volumes included) at the end. Nothing here
+# publishes a fixed host port: every port is published ephemerally and found
+# with `docker compose port`. There are no named volumes and no bind mounts, so
+# the same file works against a remote daemon (DOCKER_HOST); files the services
+# need (the Keycloak realm) are copied in before the start.
+#
+# By hand:
+#   set -a; . verify/services/images.lock; set +a
+#   HV_PASSWORD=Hv1-$(openssl rand -hex 8) docker compose -p hie-verify-rs-manual \
+#     -f verify/services/compose.yaml up -d --wait
+#   ... docker compose -p hie-verify-rs-manual down -v
+
+# HFS writes its base URL into the status and receipt URLs the engine follows,
+# so that URL must name the port the engine reaches it at. hie-verify starts
+# each HFS on an ephemeral port first, then pins it to the port it was given
+# (HV_HFS_PUBLISH, HV_HFS_BASE_URL) and recreates it.
+x-hfs: &hfs
+  image: ${HV_IMAGE_HFS:?pinned in verify/services/images.lock}
+  tmpfs:
+    - /data:mode=1777
+
+x-hfs-env: &hfs-env
+  HFS_LOG_LEVEL: info
+  # A file in the tmpfs, not the image's default `:memory:`: an in-memory
+  # SQLite reports "database table is locked" when bulk submissions are
+  # ingested side by side.
+  HFS_DATABASE_URL: /data/hfs.db
+  HFS_BULK_SUBMIT_ENABLED: "true"
+  # The engine serves its manifests and files from the runner's address.
+  HFS_BULK_SUBMIT_ALLOW_PRIVATE_NETWORKS: "true"
+  HFS_MAX_PAGE_SIZE: "1000"
+
+services:
+  # The destination, anonymous: REST batches and both $bulk-submit paths.
+  hfs:
+    <<: *hfs
+    ports:
+      - "${HV_HFS_PUBLISH:-8080}"
+    environment:
+      <<: *hfs-env
+      HFS_BASE_URL: ${HV_HFS_BASE_URL:-http://localhost:8080}
+
+  # The destination with SMART auth on, trusting the Keycloak realm below.
+  hfs-auth:
+    <<: *hfs
+    ports:
+      - "${HV_HFS_AUTH_PUBLISH:-8080}"
+    environment:
+      <<: *hfs-env
+      HFS_BASE_URL: ${HV_HFS_AUTH_BASE_URL:-http://localhost:8080}
+      HFS_AUTH_ENABLED: "true"
+      HFS_AUTH_ISSUER: http://keycloak:8080/realms/fhir
+      HFS_AUTH_JWKS_URL: http://keycloak:8080/realms/fhir/protocol/openid-connect/certs
+      HFS_AUTH_AUDIENCE: hfs-api
+    depends_on:
+      keycloak:
+        condition: service_healthy
+
+  # docker/keycloak/realm.json, copied to /opt/keycloak/data/import before the
+  # start. The issuer is fixed to the in-network name, so tokens fetched through
+  # the published port carry the issuer HFS and the engine are told to expect.
+  keycloak:
+    image: ${HV_IMAGE_KEYCLOAK:?pinned in verify/services/images.lock}
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${HV_PASSWORD:?made by hie-verify for the run}
+      KC_HEALTH_ENABLED: "true"
+      KC_HOSTNAME: http://keycloak:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+    ports:
+      - "8080"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q UP <&3
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # S3-compatible object store. `mc` in the image creates buckets, users and
+  # objects (docker compose exec).
+  minio:
+    image: ${HV_IMAGE_MINIO:?pinned in verify/services/images.lock}
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: hvadmin
+      MINIO_ROOT_PASSWORD: ${HV_PASSWORD:?made by hie-verify for the run}
+    tmpfs:
+      - /data
+    ports:
+      - "9000"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  # SQS-compatible queue (JSON and query protocols; signatures are not checked).
+  elasticmq:
+    image: ${HV_IMAGE_ELASTICMQ:?pinned in verify/services/images.lock}
+    tmpfs:
+      - /data
+    ports:
+      - "9324"
+
+  postgres:
+    image: ${HV_IMAGE_POSTGRES:?pinned in verify/services/images.lock}
+    command: ["-c", "fsync=off", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_PASSWORD: ${HV_PASSWORD:?made by hie-verify for the run}
+    tmpfs:
+      - /var/lib/postgresql/data
+    ports:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  mysql:
+    image: ${HV_IMAGE_MYSQL:?pinned in verify/services/images.lock}
+    environment:
+      MYSQL_ROOT_PASSWORD: ${HV_PASSWORD:?made by hie-verify for the run}
+    tmpfs:
+      - /var/lib/mysql
+    ports:
+      - "3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+      start_period: 60s
+
+  mariadb:
+    image: ${HV_IMAGE_MARIADB:?pinned in verify/services/images.lock}
+    environment:
+      MARIADB_ROOT_PASSWORD: ${HV_PASSWORD:?made by hie-verify for the run}
+    tmpfs:
+      - /var/lib/mysql
+    ports:
+      - "3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+      start_period: 60s
+
+  mssql:
+    image: ${HV_IMAGE_MSSQL:?pinned in verify/services/images.lock}
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${HV_PASSWORD:?made by hie-verify for the run}
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+    ports:
+      - "1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 3s
+      timeout: 10s
+      retries: 60
+      start_period: 60s
+
+  # The terminology server; scenarios load a small synthetic CodeSystem and
+  # ConceptMap into it.
+  hapi:
+    image: ${HV_IMAGE_HAPI:?pinned in verify/services/images.lock}
+    environment:
+      JAVA_TOOL_OPTIONS: -Xmx1g
+    ports:
+      - "8080"

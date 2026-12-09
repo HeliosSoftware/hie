@@ -60,6 +60,22 @@ pub fn decode_text(bytes: &[u8]) -> Result<String> {
     }
 }
 
+/// The bytes HFS is handed for a file it reads itself (`$bulk-submit` with
+/// `bulk_from: source_objects`) when they are not the file's own: HFS reads
+/// each line as UTF-8 and trims only whitespace, so a UTF-8 file with a
+/// byte-order mark, or a UTF-16 one, is handed over as UTF-8 without a mark.
+/// `None` for a file HFS reads as it is, or one `decode_text` cannot read
+/// (it is unreadable, and nothing is handed over).
+pub fn handover_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let marked = bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF]);
+    if !marked {
+        return None;
+    }
+    decode_text(bytes).ok().map(String::into_bytes)
+}
+
 /// Encoding detected while streaming a source object's bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamedEncoding {

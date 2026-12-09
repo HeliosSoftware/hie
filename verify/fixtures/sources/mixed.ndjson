@@ -1,0 +1,6 @@
+{"resourceType":"Patient","id":"nd-1","name":[{"family":"One"}]}
+
+{"resourceType":"Patient","id":"nd-2","name":[{"family":"Two"}]}
+[1,2,3]
+{"resourceType": "Patient", "id": 
+{"resourceType":"Patient","identifier":[{"system":"urn:hv:mrn","value":"nd-3"}]}

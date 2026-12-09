@@ -1,0 +1,16 @@
+{
+  "requests": [
+    {
+      "method": "PUT",
+      "url": "Patient/a.b-1"
+    },
+    {
+      "method": "PUT",
+      "url": "Patient?identifier=urn:x:sys|v%201%7C2"
+    },
+    {
+      "method": "PUT",
+      "url": "Patient?identifier=urn:x:sys|v%201%7C2"
+    }
+  ]
+}

@@ -30,6 +30,8 @@ struct Consumer {
     refuse_repeats: bool,
     /// How many kick-offs it refused as repeats.
     refused: Arc<AtomicUsize>,
+    /// The bytes of every file it fetched, as they came.
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 fn param<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
@@ -67,12 +69,10 @@ async fn kickoff(State(c): State<Consumer>, Json(body): Json<Value>) -> impl Int
         .unwrap();
     let mut sub = Submission::default();
     for entry in manifest["output"].as_array().unwrap() {
-        let text = reqwest::get(entry["url"].as_str().unwrap())
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+        let response = reqwest::get(entry["url"].as_str().unwrap()).await.unwrap();
+        let bytes = response.bytes().await.unwrap();
+        c.bodies.lock().unwrap().push(bytes.to_vec());
+        let text = String::from_utf8_lossy(&bytes);
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str::<Value>(line) {
                 Ok(v) if v["resourceType"].is_string() && v["id"].is_string() => {
@@ -399,6 +399,122 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     assert!(submission.iter().all(|e| e["detail"]["run"] == run));
     assert!(!serde_json::to_string(&log).unwrap().contains(&token));
     assert_eq!(log.last().unwrap()["kind"], "load.finished");
+}
+
+/// HFS reads each line of a file it is handed as UTF-8 and keeps a
+/// byte-order mark in the first line: a marked or UTF-16 drop is read by the
+/// engine as it is, handed over as a UTF-8 copy without the mark, and the
+/// drop itself is archived at once. The copies go once the receipts are in.
+#[tokio::test]
+async fn a_marked_or_utf16_drop_is_handed_over_as_plain_utf8() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
+        return;
+    };
+    let consumer = Consumer::default();
+    let (hfs_listener, hfs_url) = bind().await;
+    *consumer.base.lock().unwrap() = hfs_url.clone();
+    let hfs = Router::new()
+        .route("/$bulk-submit", post(kickoff))
+        .route("/$bulk-submit-status", post(status_kickoff))
+        .route("/bulk-submit-status/{id}", get(poll))
+        .route("/bulk-submit-file/{id}/{part}", get(artifact))
+        .with_state(consumer.clone());
+    tokio::spawn(async move { axum::serve(hfs_listener, hfs).await.unwrap() });
+
+    let (hie_listener, hie_url) = bind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("transforms")).unwrap();
+    std::fs::create_dir_all(root.join("sources")).unwrap();
+    std::fs::copy(
+        repo().join("transforms/fhir_passthrough.py"),
+        root.join("transforms/fhir_passthrough.py"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("hie.yaml"),
+        format!("fhir_base_url: {hfs_url}\npublic_url: {hie_url}\ndatabase: data/hie.db\npython: {python}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("sources/exports.yaml"),
+        "id: exports\nname: Exports\nsource:\n  type: folder\n  path: inbox\n  pattern: \"*.ndjson\"\n  poll_seconds: 60\n  min_file_age_ms: 0\n\
+         format: ndjson\ntransform: transforms/fhir_passthrough.py\ndelivery:\n  method: bulk_submit\n  initial_backoff_ms: 10\n",
+    )
+    .unwrap();
+    let (config, feeds) = hie::config::load(&root.join("hie.yaml")).unwrap();
+    let (manager, state) =
+        hie::build(&config, feeds, &repo().join("hie_runtime"), None, None).unwrap();
+    manager.pause("exports", None).unwrap();
+    let runner = manager.runner("exports").unwrap();
+    let db = state.db.clone();
+    let router = hie::api::router(state);
+    tokio::spawn(async move { axum::serve(hie_listener, router).await.unwrap() });
+
+    let inbox = root.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let mut marked = b"\xEF\xBB\xBF".to_vec();
+    marked.extend_from_slice(
+        b"{\"resourceType\":\"Patient\",\"id\":\"m1\"}\r\n{\"resourceType\":\"Patient\",\"id\":\"m2\"}\r\n",
+    );
+    std::fs::write(inbox.join("marked.ndjson"), &marked).unwrap();
+    let mut wide = vec![0xFF, 0xFE];
+    for unit in "{\"resourceType\":\"Patient\",\"id\":\"w1\"}\n".encode_utf16() {
+        wide.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(inbox.join("wide.ndjson"), &wide).unwrap();
+
+    // Pass 1: both are read, archived at once, and handed over as copies.
+    runner.tick().await.unwrap();
+    assert_eq!(db.feed_counts("exports").unwrap()["submitted"], 3);
+    assert!(!inbox.join("marked.ndjson").exists());
+    assert!(!inbox.join("wide.ndjson").exists());
+    let archived: Vec<String> = inbox
+        .join("processed")
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(archived.iter().any(|n| n.ends_with("-marked.ndjson")));
+    assert!(archived.iter().any(|n| n.ends_with("-wide.ndjson")));
+    let bodies = consumer.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        let text = std::str::from_utf8(body).expect("handed over as UTF-8");
+        assert!(
+            text.starts_with('{'),
+            "handed over without a mark: {text:?}"
+        );
+    }
+    let mut handed: Vec<&[u8]> = bodies.iter().map(Vec::as_slice).collect();
+    handed.sort();
+    assert_eq!(
+        handed,
+        [
+            &marked[3..],
+            b"{\"resourceType\":\"Patient\",\"id\":\"w1\"}\n".as_slice()
+        ]
+    );
+    {
+        let subs = consumer.submissions.lock().unwrap();
+        let mut refs: Vec<String> = subs.values().flat_map(|s| s.references.clone()).collect();
+        refs.sort();
+        assert_eq!(refs, ["Patient/m1", "Patient/m2", "Patient/w1"]);
+    }
+    let copies = root.join("data/bulk/handover");
+    assert_eq!(copies.read_dir().unwrap().count(), 2);
+
+    // The receipts are in: every record is sent, and the copies go.
+    runner.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    runner.tick().await.unwrap();
+    let counts = db.feed_counts("exports").unwrap();
+    assert_eq!(
+        (counts["sent"].as_i64(), counts["submitted"].as_i64()),
+        (Some(3), Some(0))
+    );
+    assert!(!copies.exists() || copies.read_dir().unwrap().next().is_none());
 }
 
 /// A lab CSV through the transform and then `$bulk-submit`: the engine writes the
