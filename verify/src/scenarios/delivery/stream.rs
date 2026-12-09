@@ -267,18 +267,10 @@ pub(super) fn register(r: &mut Registry) {
                 let rw = wait_load(&cx, &hie, "er", "w.ndjson", SETTLE).await?;
                 let sw = final_records(&cx, &hie, sw["id"].as_i64().unwrap_or_default()).await?;
                 let rw = final_records(&cx, &hie, rw["id"].as_i64().unwrap_or_default()).await?;
-                // The stream reads it as the REST source does. The object is
-                // handed over as it is, so whether HFS reads UTF-16 is HFS's
-                // business: only the engine's own refusals count here.
-                let preflight_refused = |recs: &[Value]| {
-                    recs.iter()
-                        .filter(|r| r["status"] == "rejected" && r["error_kind"] != "server")
-                        .count()
-                };
-                cx.check(
+                cx.check_eq(
                     "delivery.bulk.stream.utf16_read",
-                    sw.len() == 2 && preflight_refused(&sw) == 0 && sent(&rw) == 2,
-                    format!("stream {sw:?} / REST {rw:?}"),
+                    (sent(&sw), sent(&rw)),
+                    (2, 2),
                 )?;
                 Ok(())
             }),
@@ -347,38 +339,75 @@ pub(super) fn register(r: &mut Registry) {
 
     r.add(
         scn!("delivery.bulk.handover_readable")
-            .caps(&["delivery.bulk.source_objects"])
-            .about("what the engine takes for a $bulk-submit hand-over, HFS can read: a passthrough NDJSON file with a UTF-8 byte-order mark or in UTF-16 is either refused by the engine or reaches HFS in a form HFS reads, so no record it took is lost at HFS for the file's encoding")
+            .caps(&["delivery.bulk.handover_readable"])
+            .about("what the engine hands HFS is what HFS reads: a passthrough NDJSON file or zip entry with a UTF-8 byte-order mark, or in UTF-16, from a folder or a bucket, is handed over as a UTF-8 copy without the mark, every record arrives, the loose files are archived, and the copies go once the receipts are in")
             .run(|cx| async move {
                 let hfs = cx.fake_hfs().await?;
+                let s3 = cx.fake_s3("s3", "drops", Access::Public { writes: false }).await?;
+                let pat = |id: &str| json!({"resourceType": "Patient", "id": id});
+                let mut marked_in_bucket = vec![0xEF, 0xBB, 0xBF];
+                marked_in_bucket.extend_from_slice(&ndjson(&[pat("hb1")]));
+                s3.put_object("in/b.ndjson", marked_in_bucket);
                 let hie = cx
                     .hie("hie")
                     .hfs(&hfs)
                     .source(ndjson_source("ho", bulk()))
+                    .source(folder_source("hz", "*.zip", "ndjson", "fhir_passthrough.py", bulk()))
                     .start()
                     .await?;
-                let pat = |id: &str| json!({"resourceType": "Patient", "id": id});
+                create_source(&hie, bucket_source("hb", &s3)).await?;
                 let mut marked = vec![0xEF, 0xBB, 0xBF];
                 marked.extend_from_slice(&ndjson(&[pat("h1"), pat("h2")]));
                 cx.drop_file(&hie, "ho", "inbox/ho/marked.ndjson", &marked).await?;
                 cx.drop_file(&hie, "ho", "inbox/ho/wide.ndjson", &utf16le(&["h3", "h4"])).await?;
+                let mut entry = vec![0xEF, 0xBB, 0xBF];
+                entry.extend_from_slice(&ndjson(&[pat("hz1")]));
+                cx.drop_file(&hie, "hz", "inbox/hz/drop.zip", &zip_of(&[("e.ndjson", &entry)])?).await?;
                 let mut lost = Vec::new();
-                for name in ["marked.ndjson", "wide.ndjson"] {
-                    let l = wait_load(&cx, &hie, "ho", name, SETTLE).await?;
-                    if l["records"].as_i64().unwrap_or(0) == 0 {
-                        continue;
-                    }
+                let mut sent = 0;
+                for (source, name) in [("ho", "marked.ndjson"), ("ho", "wide.ndjson"), ("hz", "drop.zip!/e.ndjson"), ("hb", "b.ndjson")] {
+                    let l = wait_load(&cx, &hie, source, name, SETTLE).await?;
                     let recs = final_records(&cx, &hie, l["id"].as_i64().unwrap_or_default()).await?;
                     for r in recs {
-                        if r["status"] == "rejected" && r["error_kind"] == "server" {
-                            lost.push(format!("{name} line {}: {}", r["line"], r["error"]));
+                        if r["status"] == "sent" {
+                            sent += 1;
+                        } else {
+                            lost.push(format!("{name} line {}: {} {}", r["line"], r["status"], r["error"]));
                         }
                     }
                 }
                 cx.check(
                     "delivery.bulk.handover_readable.none_lost",
-                    lost.is_empty(),
-                    format!("taken by the engine, unreadable at HFS: {lost:?}"),
+                    lost.is_empty() && sent == 6,
+                    format!("{sent} of 6 sent; not sent: {lost:?}"),
+                )?;
+                // Every file HFS fetched (after each manifest) reads as UTF-8
+                // without a mark.
+                let bodies: Vec<Vec<u8>> = hfs
+                    .submissions()
+                    .values()
+                    .flat_map(|s| s.fetches.iter().skip(1).map(|f| f.body.to_vec()).collect::<Vec<_>>())
+                    .collect();
+                let bad: Vec<String> = bodies
+                    .iter()
+                    .filter(|b| std::str::from_utf8(b).is_err() || b.starts_with(&[0xEF, 0xBB, 0xBF]))
+                    .map(|b| format!("{:?}", &b[..b.len().min(16)]))
+                    .collect();
+                cx.check(
+                    "delivery.bulk.handover_readable.utf8_handed",
+                    bodies.len() == 4 && bad.is_empty(),
+                    format!("{} file(s) fetched; not plain UTF-8: {bad:?}", bodies.len()),
+                )?;
+                let h = hie.clone();
+                cx.wait_until("the copies removed", SETTLE, move || {
+                    let h = h.clone();
+                    async move { Ok(files_under(&h, "data/bulk").is_empty().then_some(())) }
+                })
+                .await?;
+                cx.check(
+                    "delivery.bulk.handover_readable.copies_removed",
+                    !hie.path("inbox/ho/marked.ndjson").exists() && !hie.path("inbox/ho/wide.ndjson").exists(),
+                    "a loose file is still in the inbox",
                 )?;
                 Ok(())
             }),

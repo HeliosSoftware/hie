@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -795,22 +795,18 @@ impl FeedRunner {
             source_key: Some(key.as_str()),
             origin: Some(origin),
         };
+        // HFS reads each line of what it is handed as UTF-8 and keeps a
+        // byte-order mark in the first line: a marked or UTF-16 file is read
+        // as it is, and handed over as a copy in UTF-8 without the mark.
+        let mut staged: Option<PathBuf> = None;
         let (admission, readable) = match encoding {
-            Ok(reader::StreamedEncoding::Utf8 { skip_bom }) => {
+            Ok(reader::StreamedEncoding::Utf8 { skip_bom: false }) => {
                 let (admission, count) = self.db.admit_file_passthrough_stream(
                     &new_file,
                     self.same_reader(&name).as_deref(),
                     |emit| {
                         if verify_hash_on_read {
-                            let mut hashing = reader::HashingReader::new(file);
-                            if skip_bom {
-                                let mut bom = [0u8; 3];
-                                if hashing.read_exact(&mut bom).is_err()
-                                    || bom != [0xEF, 0xBB, 0xBF]
-                                {
-                                    anyhow::bail!("file changed while reading: {name}");
-                                }
-                            }
+                            let hashing = reader::HashingReader::new(file);
                             let mut buffered = BufReader::with_capacity(64 * 1024, hashing);
                             let count = reader::stream_passthrough_ndjson(&mut buffered, emit)?;
                             let (pass2_sha, pass2_size) = buffered.into_inner().finish();
@@ -819,14 +815,51 @@ impl FeedRunner {
                             }
                             Ok(count)
                         } else {
-                            if skip_bom {
-                                file.seek(SeekFrom::Start(3))?;
-                            }
                             let mut buffered = BufReader::with_capacity(64 * 1024, file);
                             reader::stream_passthrough_ndjson(&mut buffered, emit)
                         }
                     },
                 )?;
+                if let Admission::Admitted(_) = admission {
+                    tracing::info!(feed, file = %name, records = count, "received");
+                }
+                (admission, true)
+            }
+            Ok(reader::StreamedEncoding::Utf8 { skip_bom: true }) => {
+                // The copy is written as the file is read again, and checked
+                // against what the first read hashed.
+                let copy = self.stage_handover(&sha, |out| {
+                    let mut hashing = reader::HashingReader::new(&mut file);
+                    let mut bom = [0u8; 3];
+                    if hashing.read_exact(&mut bom).is_err() || bom != [0xEF, 0xBB, 0xBF] {
+                        anyhow::bail!("file changed while reading: {name}");
+                    }
+                    std::io::copy(&mut hashing, out)?;
+                    let (pass2_sha, pass2_size) = hashing.finish();
+                    if pass2_size != size || pass2_sha != sha {
+                        anyhow::bail!("file changed while reading: {name}");
+                    }
+                    Ok(())
+                })?;
+                let key = copy.to_string_lossy().into_owned();
+                staged = Some(copy.clone());
+                let admitted = self.db.admit_file_passthrough_stream(
+                    &NewFile {
+                        source_key: Some(&key),
+                        origin: Some("staged"),
+                        ..new_file
+                    },
+                    self.same_reader(&name).as_deref(),
+                    |emit| {
+                        let f = std::fs::File::open(&copy)
+                            .with_context(|| format!("reading {}", copy.display()))?;
+                        reader::stream_passthrough_ndjson(
+                            BufReader::with_capacity(64 * 1024, f),
+                            emit,
+                        )
+                    },
+                );
+                let (admission, count) = self.unstage_on_error(admitted, &staged)?;
                 if let Admission::Admitted(_) = admission {
                     tracing::info!(feed, file = %name, records = count, "received");
                 }
@@ -842,8 +875,19 @@ impl FeedRunner {
                 }
                 match reader::decode_text(&bytes) {
                     Ok(text) => {
-                        let (admission, count) = self.db.admit_file_passthrough_stream(
-                            &new_file,
+                        drop(bytes);
+                        let copy = self.stage_handover(&sha, |out| {
+                            std::io::Write::write_all(out, text.as_bytes())?;
+                            Ok(())
+                        })?;
+                        let key = copy.to_string_lossy().into_owned();
+                        staged = Some(copy);
+                        let admitted = self.db.admit_file_passthrough_stream(
+                            &NewFile {
+                                source_key: Some(&key),
+                                origin: Some("staged"),
+                                ..new_file
+                            },
                             self.same_reader(&name).as_deref(),
                             |emit| {
                                 reader::stream_passthrough_ndjson(
@@ -851,7 +895,8 @@ impl FeedRunner {
                                     emit,
                                 )
                             },
-                        )?;
+                        );
+                        let (admission, count) = self.unstage_on_error(admitted, &staged)?;
                         if let Admission::Admitted(_) = admission {
                             tracing::info!(feed, file = %name, records = count, "received");
                         }
@@ -865,9 +910,22 @@ impl FeedRunner {
         let file_id = match admission {
             Admission::Admitted(id) => id,
             Admission::AlreadyTaken(original) => {
+                if let Some(copy) = &staged {
+                    Self::remove_staged(copy);
+                }
                 return self.duplicate(&key, &name, &sha, size, original).await;
             }
         };
+        if staged.is_some() {
+            // HFS reads the copy, which goes once the receipts are in: the
+            // file itself is archived now, as a zip is once unpacked.
+            let archived = self
+                .source()
+                .acknowledge(&key, &format!("{file_id}-{name}"))
+                .await?;
+            tracing::info!(feed, file = %name, archived = %archived, "handed over as a UTF-8 copy without a byte-order mark");
+            return Ok(());
+        }
         if readable {
             return Ok(());
         }
@@ -876,6 +934,51 @@ impl FeedRunner {
             .acknowledge(&key, &format!("{file_id}-{name}"))
             .await?;
         self.db.mark_file_archived(file_id, &archived)
+    }
+
+    /// Writes the copy of a file HFS is handed instead of the file itself
+    /// (see `reader::handover_bytes`) under the bulk directory, where the
+    /// engine serves it and removes it once the receipts are in. Each copy
+    /// has a name of its own, so two runners never share one.
+    fn stage_handover(
+        &self,
+        sha: &str,
+        write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+    ) -> Result<PathBuf> {
+        let dir = self.bulk_dir.join("handover");
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(format!("{sha}-{}.ndjson", bulk::token()));
+        let mut out =
+            std::fs::File::create(&path).with_context(|| format!("writing {}", path.display()))?;
+        let written = write(&mut out).and_then(|()| {
+            out.sync_all()
+                .with_context(|| format!("writing {}", path.display()))
+        });
+        if let Err(e) = written {
+            Self::remove_staged(&path);
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    /// An admission that failed leaves no copy behind.
+    fn unstage_on_error<T>(&self, admitted: Result<T>, staged: &Option<PathBuf>) -> Result<T> {
+        if admitted.is_err()
+            && let Some(copy) = staged
+        {
+            Self::remove_staged(copy);
+        }
+        admitted
+    }
+
+    /// Removes a copy the engine staged under its bulk directory, and the
+    /// directory with its last copy.
+    fn remove_staged(path: &Path) {
+        if let Err(e) = std::fs::remove_file(path) {
+            tracing::warn!("cannot remove {}: {e}", path.display());
+        } else if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     /// A file whose content was already taken, as `original`.
@@ -1081,14 +1184,17 @@ impl FeedRunner {
                 // turned out to be taken already.
                 stage_count += 1;
                 let base = format!("{stage_count}.ndjson");
-                match self.source().put_unpacked(container, &base, &data).await? {
+                // HFS is handed the entry as UTF-8 without a byte-order mark.
+                let handed = reader::handover_bytes(&data);
+                let handed: &[u8] = handed.as_deref().unwrap_or(&data);
+                match self.source().put_unpacked(container, &base, handed).await? {
                     Some(key) => Some((key, "store")),
                     None => {
                         let dir = self.bulk_dir.join("unpacked").join(container.to_string());
                         std::fs::create_dir_all(&dir)
                             .with_context(|| format!("creating {}", dir.display()))?;
                         let local = dir.join(&base);
-                        std::fs::write(&local, &data)
+                        std::fs::write(&local, handed)
                             .with_context(|| format!("writing {}", local.display()))?;
                         Some((local.to_string_lossy().into_owned(), "staged"))
                     }

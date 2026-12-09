@@ -166,6 +166,7 @@ A reprocess with corrected data keeps the original (`original_raw`).
 
 **Chosen:**
 - UTF-8, UTF-8 with a byte-order mark, and UTF-16 with a byte-order mark are decoded.
+- A file HFS reads itself (`$bulk-submit` with `bulk_from: source_objects`) is handed over in UTF-8 without a mark: HFS reads each line as UTF-8 and keeps a mark in the first line, so a marked or UTF-16 file goes as a copy the engine writes.
 - Anything else marks the file `unreadable` and raises an alert.
 - A row with the wrong number of columns is rejected alone, with the expected header in the message.
 
