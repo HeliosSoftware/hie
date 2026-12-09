@@ -1099,8 +1099,7 @@ impl Conn {
             Conn::Sqlite(c) => {
                 let sql = sql.replace('$', "?");
                 let mut stmt = c.prepare(&sql)?;
-                let names: Vec<String> =
-                    stmt.column_names().iter().map(|s| s.to_string()).collect();
+                let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
                 let refs: Vec<&dyn rusqlite::ToSql> =
                     params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
                 let rows = stmt.query_map(refs.as_slice(), |r| {

@@ -17,7 +17,7 @@ use hie::pipeline::FeedRunner;
 use hie::source::{ObjectSource, Source};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStoreExt, PutPayload};
 use serde_json::{Value, json};
 
 /// What the FHIR server was sent: each entry's URL and resource.

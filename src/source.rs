@@ -9,7 +9,7 @@ use futures::StreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential, AwsCredentialProvider};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
-use object_store::{CredentialProvider, ObjectStore};
+use object_store::{CredentialProvider, ObjectStore, ObjectStoreExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -969,7 +969,7 @@ impl ObjectSource {
             if Utc::now().signed_duration_since(meta.last_modified) < self.min_age {
                 continue;
             }
-            keys.push((key, name.to_string(), meta.size as u64));
+            keys.push((key, name.to_string(), meta.size));
         }
         keys.sort();
         Ok(keys)

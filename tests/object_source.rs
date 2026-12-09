@@ -16,7 +16,7 @@ use hie::pipeline::FeedRunner;
 use hie::source::{ObjectSource, Source};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStoreExt, PutPayload};
 use serde_json::{Value, json};
 
 type Urls = Arc<std::sync::Mutex<Vec<String>>>;
