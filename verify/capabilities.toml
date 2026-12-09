@@ -391,6 +391,12 @@ profiles = ["sqlite", "postgres"]
 assertions = ["delivery.bulk.stream.dispositions", "delivery.bulk.stream.same_as_whole", "delivery.bulk.stream.resources_shown", "delivery.bulk.stream.utf8_across_reads", "delivery.bulk.stream.not_utf8_refused_alike", "delivery.bulk.stream.utf16_read"]
 
 [[capability]]
+id = "delivery.bulk.handover_readable"
+summary = "what the engine hands HFS is what HFS reads (each line UTF-8, only whitespace trimmed): a passthrough NDJSON file or zip entry with a UTF-8 byte-order mark, or in UTF-16, from a folder or a bucket, is handed over as a UTF-8 copy without the mark; the loose file is archived when read and the copy removed once the receipts are in"
+profiles = ["sqlite", "postgres"]
+assertions = ["delivery.bulk.handover_readable.none_lost", "delivery.bulk.handover_readable.utf8_handed", "delivery.bulk.handover_readable.copies_removed"]
+
+[[capability]]
 id = "delivery.bulk.stream_memory"
 summary = "a large passthrough NDJSON file on $bulk-submit is taken without the engine's peak memory growing with its parsed size"
 profiles = ["sqlite", "postgres"]

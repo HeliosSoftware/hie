@@ -6,13 +6,4 @@
 # Fields: id, scenario, assertion, profiles, review_date (YYYY-MM-DD),
 # summary, engine_refs (`src/<file>.rs:<line>[-<line>]`), also.
 #
-# ==== group: delivery ====
-
-[[expected_failure]]
-id = "bulk-handover-encoding"
-scenario = "delivery.bulk.handover_readable"
-assertion = "delivery.bulk.handover_readable.none_lost"
-profiles = ["sqlite", "postgres"]
-review_date = "2027-03-01"
-summary = "A passthrough NDJSON file with a UTF-8 byte-order mark or in UTF-16 passes the engine's preflight, which reads past the mark and decodes UTF-16, but $bulk-submit hands HFS the bytes unchanged. HFS reads each line as UTF-8 and trims only whitespace: the first line of a marked file does not parse, and a UTF-16 file fails at its first line. The records the engine took end without a receipt."
-engine_refs = ["src/pipeline.rs:798-863", "src/reader.rs:27-52"]
+# No entry today: every scenario passes on the current engine.
