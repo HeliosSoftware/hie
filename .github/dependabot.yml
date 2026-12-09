@@ -1,0 +1,46 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      # Majors arrive one by one, outside the group.
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+    ignore:
+      # helios-auth requires jsonwebtoken 9. Moving our dev-dependency alone
+      # would build two copies of the crate. Remove once helios-auth moves.
+      - dependency-name: jsonwebtoken
+        update-types: ["version-update:semver-major"]
+
+  # The Dockerfile's base images, pinned by digest.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "build(docker)"
+    groups:
+      base-image:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: tuesday
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
