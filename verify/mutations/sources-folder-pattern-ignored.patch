@@ -1,0 +1,17 @@
+# mutation: a folder pattern matches every name
+# scenario: sources.folder.pattern
+# profile: sqlite
+diff --git a/src/config.rs b/src/config.rs
+index 88d0a4f..0b356c5 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1725,7 +1725,8 @@ pub fn glob_match(pattern: &str, name: &str) -> bool {
+                 prefix.to_ascii_lowercase(),
+                 suffix.to_ascii_lowercase(),
+             );
+-            n.len() >= p.len() + s.len() && n.starts_with(&p) && n.ends_with(&s)
++            let _ = (n, p, s);
++            true
+         }
+     }
+ }

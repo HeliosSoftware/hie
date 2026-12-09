@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -13,11 +14,13 @@ use object_store::{CredentialProvider, ObjectStore};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use secrecy::ExposeSecret;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::config::{FeedConfig, RemoteAuth, SourceConfig, glob_match};
 use crate::credentials::{CredentialSettings, Credentials, TokenSource};
 use crate::database::DatabaseSource;
 use crate::db::Db;
+use crate::reader::{StreamedEncoding, Utf8StreamValidator};
 use crate::secrets::Revealed;
 use crate::sqs::SqsQueue;
 
@@ -31,6 +34,36 @@ pub struct Incoming {
     /// The human-readable name kept with every record.
     pub name: String,
     pub bytes: Vec<u8>,
+}
+
+/// Local spool-directory error during object-store streaming fetch. Kept
+/// opaque (no `io::Error` source) so `scan()` never misclassifies a local
+/// filesystem `NotFound` or `PermissionDenied` as an S3 object refusal or
+/// vanished object.
+#[derive(Debug)]
+pub struct SpoolError(pub(crate) String);
+
+impl std::fmt::Display for SpoolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpoolError {}
+
+/// One object fetched without buffering its bytes in memory: hashed and
+/// encoding-checked while streaming to a local file descriptor (the original
+/// file for folder sources, or an unlinked spool file for object stores).
+pub struct StreamedIncoming {
+    pub key: String,
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+    pub encoding: std::result::Result<StreamedEncoding, String>,
+    pub file: std::fs::File,
+    /// True for live local folder files whose bytes may change between the
+    /// pre-check pass and admission; false for immutable unlinked spool files.
+    pub verify_hash_on_read: bool,
 }
 
 /// Where a feed's objects come from. `list` names what is waiting, `fetch` reads
@@ -305,6 +338,20 @@ impl Source {
             Source::Database(d) => d.fetch(key),
             Source::Mllp(m) => m.folder.fetch(key),
             Source::Manifest => bail!("a manifest source has no object {key}"),
+        }
+    }
+
+    /// Streams an object without loading its whole payload into RAM. Returns
+    /// `Ok(None)` for sources that only support in-memory `fetch`.
+    pub async fn fetch_streamed(
+        &self,
+        key: &str,
+        spool_dir: &Path,
+    ) -> Result<Option<StreamedIncoming>> {
+        match self {
+            Source::Folder(f) => f.fetch_streamed(key).map(Some),
+            Source::Object(o) => o.fetch_streamed(key, spool_dir).await.map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -746,6 +793,42 @@ impl FolderSource {
         })
     }
 
+    fn fetch_streamed(&self, key: &str) -> Result<StreamedIncoming> {
+        let path = Path::new(key);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let mut file = std::fs::File::open(path).with_context(|| format!("reading {key}"))?;
+        let mut hasher = Sha256::new();
+        let mut validator = Utf8StreamValidator::new();
+        let mut size = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {key}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            validator.push(&buf[..n]);
+            size += n as u64;
+        }
+        file.seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewinding {key}"))?;
+        Ok(StreamedIncoming {
+            key: key.to_string(),
+            name,
+            sha256: hex::encode(hasher.finalize()),
+            size,
+            encoding: validator.finish(),
+            file,
+            verify_hash_on_read: true,
+        })
+    }
+
     fn acknowledge(&self, key: &str, archived_name: &str) -> Result<String> {
         std::fs::create_dir_all(&self.archive)?;
         let target = self.archive.join(archived_name);
@@ -989,6 +1072,51 @@ impl ObjectSource {
             key: key.to_string(),
             name: path.filename().unwrap_or("object").to_string(),
             bytes,
+        })
+    }
+
+    async fn fetch_streamed(&self, key: &str, spool_dir: &Path) -> Result<StreamedIncoming> {
+        let path = object_path(key)?;
+        let mut stream = self
+            .store
+            .get(&path)
+            .await
+            .with_context(|| format!("fetching {key}"))?
+            .into_stream();
+        std::fs::create_dir_all(spool_dir)
+            .map_err(|e| SpoolError(format!("creating {}: {e}", spool_dir.display())))?;
+        let tmp = tempfile::tempfile_in(spool_dir).map_err(|e| {
+            SpoolError(format!(
+                "creating spool file in {}: {e}",
+                spool_dir.display()
+            ))
+        })?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp);
+        let mut hasher = Sha256::new();
+        let mut validator = Utf8StreamValidator::new();
+        let mut size = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.with_context(|| format!("fetching {key}"))?;
+            hasher.update(&chunk);
+            validator.push(&chunk);
+            writer
+                .write_all(&chunk)
+                .map_err(|e| SpoolError(format!("spooling {key}: {e}")))?;
+            size += chunk.len() as u64;
+        }
+        let mut file = writer
+            .into_inner()
+            .map_err(|e| SpoolError(format!("flushing spool for {key}: {}", e.into_error())))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| SpoolError(format!("rewinding spool for {key}: {e}")))?;
+        Ok(StreamedIncoming {
+            key: key.to_string(),
+            name: path.filename().unwrap_or("object").to_string(),
+            sha256: hex::encode(hasher.finalize()),
+            size,
+            encoding: validator.finish(),
+            file,
+            verify_hash_on_read: false,
         })
     }
 

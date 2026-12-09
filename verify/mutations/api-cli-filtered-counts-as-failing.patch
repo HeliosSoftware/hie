@@ -1,0 +1,16 @@
+# mutation: count intentionally filtered rows as failing in load summaries
+# scenario: api.loads.global_and_per_source
+# scenario: api.loads.detail_grouped_failures_and_retry
+# profile: sqlite
+diff --git a/src/api.rs b/src/api.rs
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -986,7 +986,7 @@ const LOAD_COLUMNS: &str = "f.id, f.feed_id AS source_id, f.source_name, f.name,
+                     COUNT(r.id) AS records,
+                     CAST(COALESCE(SUM(CASE WHEN r.status = 'sent' THEN 1 ELSE 0 END), 0) AS BIGINT) AS sent,
+                     CAST(COALESCE(SUM(CASE WHEN r.status = 'rejected' THEN 1 ELSE 0 END), 0) AS BIGINT) AS rejected,
+-                    CAST(COALESCE(SUM(CASE WHEN r.status = 'rejected' AND COALESCE(r.error_kind, '') <> 'filtered' THEN 1 ELSE 0 END), 0) AS BIGINT) AS failing,
++                    CAST(COALESCE(SUM(CASE WHEN r.status = 'rejected' THEN 1 ELSE 0 END), 0) AS BIGINT) AS failing,
+                     CAST(COALESCE(SUM(CASE WHEN r.status IN ('received', 'pending', 'submitted') THEN 1 ELSE 0 END), 0) AS BIGINT) AS in_progress,
+                     CASE WHEN f.finished_at IS NULL THEN NULL ELSE f.finished_at - f.received_at END AS took_ms,
+                     f.manifest AS manifest_meta, f.request_id AS manifest_request_id,

@@ -1,0 +1,54 @@
+[package]
+name = "hie-verify"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Black-box verification of the HIE binary and image: scenarios, fakes, oracles, goldens, coverage and differential runs"
+publish = false
+license = "MIT"
+
+# hie-verify treats HIE strictly as a black box: it never depends on the
+# `helios-hie` crate (`cargo verify self-check` fails if it does). It only takes
+# a binary path, a release archive or an image tag.
+
+[[bin]]
+name = "hie-verify"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.103"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4.44", features = ["serde"] }
+clap = { version = "4.6.1", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4.3"
+hmac = "0.13"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonwebtoken = "9"
+libc = "0.2"
+percent-encoding = "2"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ring = "0.17"
+rusqlite = { version = "0.33.0", features = ["bundled"] }
+serde = { version = "1.0.224", features = ["derive"] }
+# No `preserve_order`: features unify with the engine's when the workspace is
+# built together, and the engine's JSON key order must not change.
+serde_json = "1.0.144"
+serde_yaml = "0.9"
+sha2 = "0.11"
+syn = { version = "2", features = ["full", "visit", "parsing", "extra-traits"] }
+tempfile = "3"
+tokio = { version = "1.52.1", features = ["full"] }
+tokio-postgres = "0.7"
+toml = "0.8"
+url = "2"
+walkdir = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }

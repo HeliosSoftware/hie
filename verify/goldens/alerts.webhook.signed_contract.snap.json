@@ -1,0 +1,46 @@
+{
+  "webhook_bodies": [
+    {
+      "alert": {
+        "cleared_at": null,
+        "cleared_reason": null,
+        "created_at": "<TS>",
+        "id": 1,
+        "kind": "rejected_share",
+        "message": "Lab lab: 50.0% of the rows kept from bad.csv failed, more than the 10% allowed (1 of 2)",
+        "notify": [
+          "ops@example.org"
+        ],
+        "rule_id": 2
+      },
+      "event": "fired",
+      "event_id": "<UUID:1>",
+      "source": {
+        "id": "lab",
+        "name": "Lab lab"
+      },
+      "text": "[HIE] Lab lab: 50.0% of the rows kept from bad.csv failed, more than the 10% allowed (1 of 2)"
+    },
+    {
+      "alert": {
+        "cleared_at": "<TS>",
+        "cleared_reason": "Lab lab: good.csv loaded with 0.0% failed, within the limit",
+        "created_at": "<TS>",
+        "id": 1,
+        "kind": "rejected_share",
+        "message": "Lab lab: 50.0% of the rows kept from bad.csv failed, more than the 10% allowed (1 of 2)",
+        "notify": [
+          "ops@example.org"
+        ],
+        "rule_id": 2
+      },
+      "event": "cleared",
+      "event_id": "<UUID:2>",
+      "source": {
+        "id": "lab",
+        "name": "Lab lab"
+      },
+      "text": "[HIE] cleared: Lab lab: good.csv loaded with 0.0% failed, within the limit"
+    }
+  ]
+}

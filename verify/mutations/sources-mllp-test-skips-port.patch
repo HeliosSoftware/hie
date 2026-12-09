@@ -1,0 +1,16 @@
+# mutation: The MLLP connection test no longer checks that the port can be taken
+# scenario: sources.mllp.test_port_held_by_source
+# profile: sqlite
+diff --git a/src/source.rs b/src/source.rs
+index 9b6f9bd..dc57c7c 100644
+--- a/src/source.rs
++++ b/src/source.rs
+@@ -963,7 +963,7 @@ impl Source {
+             Source::Manifest => bail!("a manifest source has no connection to test"),
+             Source::Mllp(m) => {
+                 // Can the port be taken? Then what waits in the spool.
+-                if !*m.started.lock().expect("mllp mutex") {
++                if false && !*m.started.lock().expect("mllp mutex") {
+                     drop(
+                         tokio::net::TcpListener::bind(&m.listen)
+                             .await

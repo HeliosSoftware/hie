@@ -1,0 +1,17 @@
+# mutation: let the REST backoff grow past max_backoff_ms
+# scenario: delivery.rest.backoff_alert
+# profile: sqlite
+diff --git a/src/pipeline.rs b/src/pipeline.rs
+index dab23e3..cdcc305 100644
+--- a/src/pipeline.rs
++++ b/src/pipeline.rs
+@@ -1765,8 +1765,7 @@ impl FeedRunner {
+         let d = &self.feed.delivery;
+         let backoff = d
+             .initial_backoff_ms
+-            .saturating_mul(1u64 << (attempts - 1).min(20))
+-            .min(d.max_backoff_ms);
++            .saturating_mul(1u64 << (attempts - 1).min(20));
+         Delivery::Deferred {
+             attempts,
+             next_attempt_at: now_ms() + backoff as i64,

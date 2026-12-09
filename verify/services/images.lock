@@ -1,0 +1,20 @@
+# The pinned images of the real-services lane, one per service, by digest.
+# This file is the source of truth: `hie-verify` passes each line to
+# `docker compose` (verify/services/compose.yaml) as the variable it names, and
+# refuses to start the stack when a line is missing or not pinned by digest.
+#
+# To move a pin: resolve the new digest with
+#   docker buildx imagetools inspect <image:tag> --format '{{json .Manifest.Digest}}'
+# replace the line, and run `cargo verify run --tier real-services --retries 0`.
+#
+# Re-checked 2026-12-02.
+
+HV_IMAGE_HFS=ghcr.io/heliossoftware/hfs:0.2.12@sha256:fd52e1aeb9b8706f0fe641589fe4a95bb3c8e3bc30c20a96b3f099c32927086d
+HV_IMAGE_MINIO=ghcr.io/coollabsio/minio:RELEASE.2025-10-15T17-29-55Z@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9
+HV_IMAGE_ELASTICMQ=softwaremill/elasticmq-native:1.6.11@sha256:fe3af4a8dd59f310b20e07ec3499cfdeb16a14f518c95ad7e70f200845dce3f5
+HV_IMAGE_POSTGRES=postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+HV_IMAGE_MYSQL=mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+HV_IMAGE_MARIADB=mariadb:11.4@sha256:221c31c85c2243416cd7067326bc803694243bcf1d1edd3e655bee3e3124a476
+HV_IMAGE_MSSQL=mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+HV_IMAGE_KEYCLOAK=quay.io/keycloak/keycloak:26.1@sha256:be6a86215213145bfb4fb3e2b3ab982a806d00262655abdcf3ffa6a38d241c7c
+HV_IMAGE_HAPI=hapiproject/hapi:v8.0.0@sha256:bf6ecbb4492361ae258a2bde6d4daf4c505b1a98e0925745aa0689e95b2d157e
