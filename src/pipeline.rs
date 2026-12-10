@@ -1299,16 +1299,20 @@ impl FeedRunner {
         let (admission, unreadable) = self.db.admit_file_chunked(
             file,
             &mut || {
-                let chunk = chunks
-                    .next_chunk(ADMIT_CHUNK)
-                    .map_err(|e| format!("{e:#}"))?;
-                Ok(chunk.map(|chunk| {
+                let chunk = match chunks.next_chunk(ADMIT_CHUNK) {
+                    Ok(chunk) => chunk,
+                    Err(e) if is_disk_error(&e) => {
+                        return Err(e.context(format!("reading {name}")));
+                    }
+                    Err(e) => return Ok(Err(format!("{e:#}"))),
+                };
+                Ok(Ok(chunk.map(|chunk| {
                     records += chunk.len();
                     chunk
                         .into_iter()
                         .map(|r| (r.line, r.raw, r.parse_error))
                         .collect()
-                }))
+                })))
             },
             same.as_deref(),
         )?;
@@ -1327,7 +1331,8 @@ impl FeedRunner {
     /// the errors and events `preflight_received` would give them. A line the
     /// reader cannot take (too long, not UTF-8) rolls the admission back and
     /// records the file unreadable, with no records, in a transaction of its
-    /// own. `check` is given what is left of the body once it is read (or
+    /// own; a disk that cannot be read rolls it back and is returned, so a
+    /// later pass takes the file again. `check` is given what is left of the body once it is read (or
     /// reading it failed), before the admission commits: its error rolls the
     /// admission back and is returned.
     fn admit_passthrough_ndjson<R: Read>(
@@ -1352,6 +1357,7 @@ impl FeedRunner {
                 });
                 if let Err(e) = &read
                     && !storing
+                    && !is_disk_error(e)
                 {
                     unreadable = Some(format!("{e:#}"));
                 }
@@ -2638,6 +2644,12 @@ pub fn human(d: Duration) -> String {
     }
 }
 
+/// Whether reading a body on disk failed because of the disk and not because
+/// of what the file holds: such a file is not unreadable, it is read again.
+fn is_disk_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>().is_some()
+}
+
 /// Whether an error from a source says the object is not there any more.
 /// Whether the store refused to hand an object over (`403`, or a file the engine
 /// may not read): a matter of that object, not of the store.
@@ -2902,6 +2914,87 @@ mod tests {
         assert_eq!(signed_with(&runner).await, "AKIDSECOND");
         assert!(db.open_alert("s", "credential", None).unwrap().is_none());
         drop(other);
+    }
+}
+
+#[cfg(test)]
+mod disk_error_tests {
+    use super::*;
+
+    /// Gives `text`, then fails as a bad disk does.
+    struct FailingDisk(std::io::Cursor<&'static [u8]>);
+
+    impl Read for FailingDisk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::Error::other("the disk failed")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    /// A disk that cannot be read says nothing about the file: it is left to a
+    /// later pass. Bad content makes it unreadable for good.
+    #[test]
+    fn a_disk_read_error_is_retried_and_bad_content_is_not() {
+        const GOOD: &[u8] = b"{\"resourceType\":\"Patient\",\"id\":\"a\"}\n";
+        const BAD: &[u8] = b"\xC3\x28\n";
+        for delivery in [
+            "",
+            "delivery:\n  method: bulk_submit\n  bulk_from: source_objects\n",
+        ] {
+            let feed: FeedConfig = serde_yaml::from_str(&format!(
+                "id: s\nname: S\nsource:\n  type: s3\n  bucket: b\nformat: ndjson\ntransform: t.py\n{delivery}"
+            ))
+            .unwrap();
+            let db = Arc::new(Db::in_memory().unwrap());
+            let source = Source::Object(crate::source::ObjectSource::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                "in",
+                "in/processed",
+                "*",
+                Duration::ZERO,
+            ));
+            let runner = FeedRunner::with_source(
+                feed,
+                source,
+                db.clone(),
+                Arc::new(FhirClient::new("http://127.0.0.1:9")),
+                Arc::new(Alerter::new(db.clone(), None)),
+                "python3",
+                std::path::Path::new("hie_runtime"),
+                "http://127.0.0.1:9",
+                "http://127.0.0.1:9",
+            );
+            let file = NewFile {
+                feed: "s",
+                source_name: "S",
+                name: "a.ndjson",
+                sha: "sha",
+                size: 1,
+                source_key: None,
+                origin: None,
+            };
+            let admit = |body: Box<dyn Read>| {
+                if runner.passthrough() {
+                    runner.admit_passthrough_ndjson(&file, &file, body, |_| Ok(()))
+                } else {
+                    runner.admit_ndjson_chunks(&file, std::io::BufReader::new(body))
+                }
+            };
+            let files = || db.query_json("SELECT status FROM files", []).unwrap();
+
+            let error = admit(Box::new(FailingDisk(std::io::Cursor::new(GOOD)))).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("the disk failed"),
+                "{error:#}"
+            );
+            assert!(files().is_empty(), "{delivery}: {:?}", files());
+
+            let (_, readable) = admit(Box::new(BAD)).unwrap();
+            assert!(!readable);
+            assert_eq!(files()[0]["status"], "unreadable");
+        }
     }
 }
 

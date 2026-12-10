@@ -2306,17 +2306,19 @@ impl Db {
     /// never all held at once. `next` gives the following rows, `None` at the
     /// end, and is not called when the content was already taken.
     ///
-    /// The whole file still goes in one transaction. When `next` fails, that
-    /// transaction is rolled back and the file is recorded as unreadable, with
-    /// no records, in another; its reason comes back with the admission.
+    /// The whole file still goes in one transaction. When `next` says the file
+    /// cannot be read (`Ok(Err(reason))`), that transaction is rolled back and
+    /// the file is recorded as unreadable, with no records, in another; its
+    /// reason comes back with the admission. When `next` fails (`Err`), nothing
+    /// is recorded and the error comes back, so the file is taken again.
     pub fn admit_file_chunked(
         &self,
         file: &NewFile,
-        next: &mut dyn FnMut() -> std::result::Result<Option<Vec<ReadRow>>, String>,
+        next: &mut dyn FnMut() -> Result<std::result::Result<Option<Vec<ReadRow>>, String>>,
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<(Admission, Option<String>)> {
         let mut fill = |sink: &mut RecordSink| loop {
-            match next() {
+            match next()? {
                 Ok(Some(chunk)) => {
                     for row in &chunk {
                         sink.push(NewRecord::read(row))?;
@@ -5777,7 +5779,7 @@ mod tests {
         reads: Vec<std::result::Result<Vec<ReadRow>, String>>,
     ) -> (Admission, Option<String>) {
         let mut reads = reads.into_iter();
-        db.admit_file_chunked(file, &mut || reads.next().transpose(), None)
+        db.admit_file_chunked(file, &mut || Ok(reads.next().transpose()), None)
             .unwrap()
     }
 
