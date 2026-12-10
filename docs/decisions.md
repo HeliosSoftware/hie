@@ -732,6 +732,8 @@ Several engine instances may share one PostgreSQL. A source is run by the instan
 - An object refused over the limit counts as taken, like any unreadable file: raising the limit does not take it again.
 - With a queue, a `spool` alert stays open up to `relist_seconds` (an hour by default) after the disk has room again.
 - A receipt line over 1 MiB in an `output` file rejects a record HFS may have stored.
+- With SQLite, a submission over whole files claims their records in batches of 500, in one transaction: SQLite keeps in memory (`temp_store`) the former pages of the rows one statement changes, and a single statement took about 1.1 GB for a 1 GB object.
+- With SQLite, the store takes about three times the object on disk: 2.1 GB of database and 1.1 GB of write-ahead log after a 1 GB object.
 - Still not bounded: the formats read whole (up to the limit), the files of a zip (unpacked in memory together, up to the limit), the set of references a submission's receipts name (held until it is settled), folder sources (each file read whole, with no limit).
 
 ## Not in the prototype

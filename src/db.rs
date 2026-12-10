@@ -825,6 +825,18 @@ const SQLITE_CREATE_SUBMISSION_CLAIM: &str =
      WHERE id = ?3 AND revision = ?4 AND status = 'pending' AND submission IS NULL
      RETURNING file_id";
 
+/// One batch of [`Db::create_submission_for_files`] on SQLite: the pending
+/// records of file `$3` after id `$5`. SQLite keeps, in memory
+/// (`temp_store`), the former pages of every row one statement of a
+/// transaction changes, so a large file is claimed a batch at a time.
+const SQLITE_CLAIM_FILE_BATCH: &str =
+    "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
+     WHERE id IN (SELECT id FROM records
+                  WHERE file_id = $3 AND (feed_id || '') = $4 AND id > $5
+                      AND status = 'pending' AND submission IS NULL
+                  ORDER BY id LIMIT 500)
+     RETURNING id";
+
 const SQLITE_SETTLE_SENT: &str =
     "UPDATE records SET status = 'sent', response = ?1, error_kind = NULL, error = NULL, updated_at = ?2
      WHERE id = ?3 AND status = 'submitted' AND submission = ?4
@@ -3224,8 +3236,8 @@ impl Db {
     }
 
     /// Opens a submission over every pending record of the given files that no
-    /// submission holds, which move to `submitted` in one statement per file,
-    /// with `submission.opened`. `files` names each file with the number of
+    /// submission holds, which move to `submitted` (in one statement per file;
+    /// in batches on SQLite), with `submission.opened`. `files` names each file with the number of
     /// records its manifest entry was built for; if any file's claim differs
     /// (a record changed meanwhile), nothing is written and `false` comes back,
     /// so the caller builds the submission again from what is pending now.
@@ -3252,11 +3264,28 @@ impl Db {
             )?;
             let mut records = 0;
             for (file_id, expected) in files {
-                let claimed = tx.execute(
-                    "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-                     WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
-                    &params![token, now, file_id, feed],
-                )? as usize;
+                let claimed = if matches!(&*tx.conn, Conn::Sqlite(_)) {
+                    // Each batch starts where the last one ended: looking for
+                    // what is still pending from the first row would read the
+                    // file again every time.
+                    let (mut claimed, mut after) = (0, 0);
+                    loop {
+                        let params = params![token, now, file_id, feed, after];
+                        let taken = tx.query(SQLITE_CLAIM_FILE_BATCH, &params)?;
+                        if taken.is_empty() {
+                            break claimed;
+                        }
+                        claimed += taken.len();
+                        after = taken.iter().map(|r| r.i64(0)).max().unwrap_or(after);
+                    }
+                } else {
+                    tx.execute(
+                        "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
+                         WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending'
+                             AND submission IS NULL",
+                        &params![token, now, file_id, feed],
+                    )? as usize
+                };
                 if claimed != *expected {
                     tx.rollback = true;
                     return Ok(false);
@@ -7263,6 +7292,11 @@ mod tests {
                 &params!["tok", 1000_i64, 1_i64, 0_i64],
             );
             assert_pk_seek(
+                &format!("claim_file_batch ({phase})"),
+                SQLITE_CLAIM_FILE_BATCH,
+                &params!["tok", 1000_i64, 1_i64, "feed", 0_i64],
+            );
+            assert_pk_seek(
                 &format!("settle_sent ({phase})"),
                 &SQLITE_SETTLE_SENT.replace('?', "$"),
                 &params!["[]", 1000_i64, 1_i64, "tok"],
@@ -7311,9 +7345,8 @@ mod tests {
             );
             assert_uses_records_file(
                 &format!("create_submission_for_files ({phase})"),
-                "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-                 WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
-                &params!["tok", 1000_i64, file, "feed"],
+                SQLITE_CLAIM_FILE_BATCH,
+                &params!["tok", 1000_i64, file, "feed", 0_i64],
             );
             // submittable_files fast-exit probe uses records_feed_status* and never scans records.
             let probe_plan: Vec<String> = db
@@ -7443,6 +7476,78 @@ mod tests {
             refs_after[0].fallback_resources.as_deref(),
             Some(r#"[{"resourceType":"Patient","id":"p1"}]"#)
         );
+    }
+
+    #[test]
+    fn a_file_larger_than_a_claim_batch_is_claimed_whole_or_not_at_all() {
+        let db = Db::in_memory().unwrap();
+        let file = db
+            .insert_file(
+                "feed",
+                "Feed",
+                "large.ndjson",
+                "sha-large",
+                1000,
+                "processing",
+                None,
+                Some("s3/large.ndjson"),
+                Some("store"),
+            )
+            .unwrap();
+        let rows: Vec<ReadRow> = (1..=1201)
+            .map(|i| {
+                (
+                    i,
+                    json!({"resourceType": "Patient", "id": format!("p-{i}")}),
+                    None,
+                )
+            })
+            .collect();
+        db.insert_records(file, "feed", &rows).unwrap();
+        db.execute("UPDATE records SET status = 'pending'", &[])
+            .unwrap();
+        let submitted = || {
+            db.query_one(
+                "SELECT COUNT(*) FROM records WHERE status = 'submitted'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .i64(0)
+        };
+
+        // A claim that comes out different undoes every batch.
+        assert!(
+            !db.create_submission_for_files("tok-1", "feed", "sub-1", &json!({}), &[(file, 1200)])
+                .unwrap()
+        );
+        assert_eq!(submitted(), 0);
+
+        let statements = || STATEMENTS.with(std::cell::Cell::get);
+        let before = statements();
+        assert!(
+            db.create_submission_for_files("tok-2", "feed", "sub-2", &json!({}), &[(file, 1201)])
+                .unwrap()
+        );
+        let large = statements() - before;
+        assert_eq!(submitted(), 1201);
+
+        // SQLite takes it in three batches, not in one statement whose former
+        // pages it would hold in memory all at once: two more statements than
+        // a file that fits one batch.
+        if !db.is_postgres() {
+            db.execute(
+                "UPDATE records SET status = 'pending', submission = NULL WHERE id = 1",
+                &[],
+            )
+            .unwrap();
+            let before = statements();
+            assert!(
+                db.create_submission_for_files("tok-3", "feed", "sub-3", &json!({}), &[(file, 1)])
+                    .unwrap()
+            );
+            assert_eq!(large - (statements() - before), 2);
+        }
     }
 
     #[test]
