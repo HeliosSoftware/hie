@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
+use crate::db::is_postgres_url;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub fhir_base_url: String,
@@ -1214,12 +1216,6 @@ impl FeedConfig {
     }
 }
 
-/// Whether a `database:` value names a PostgreSQL store rather than a SQLite
-/// file. Same prefixes as `Db::connect`.
-fn is_postgres_url(spec: &str) -> bool {
-    spec.starts_with("postgres://") || spec.starts_with("postgresql://")
-}
-
 impl Config {
     /// Where the engine writes the NDJSON it serves for transformed submissions:
     /// next to the SQLite file, or under `data/bulk` when the store is PostgreSQL.
@@ -2232,13 +2228,15 @@ mod tests {
         for url in [
             "postgres://hie:secret@db:5432/hie",
             "postgresql://hie:secret@db:5432/hie",
+            "POSTGRES://hie:secret@db:5432/hie",
+            "PostgreSQL://hie:secret@db:5432/hie",
         ] {
             let (config, _) =
                 load_engine_yaml(&format!("fhir_base_url: http://hfs\ndatabase: {url}\n")).unwrap();
             assert_eq!(config.database, PathBuf::from(url));
             let bulk = config.bulk_dir();
             assert!(bulk.ends_with("data/bulk"), "{}", bulk.display());
-            assert!(!bulk.to_string_lossy().contains("postgres"));
+            assert!(!bulk.to_string_lossy().contains("://"));
         }
     }
 

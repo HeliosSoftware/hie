@@ -1730,8 +1730,8 @@ pub fn is_busy(e: &anyhow::Error) -> bool {
 impl Db {
     /// Opens the store named by `spec`: a `postgres://` URL, or a SQLite file path.
     pub fn connect(spec: &str) -> Result<Self> {
-        if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
-            Self::open_postgres(spec, None)
+        if is_postgres_url(spec) {
+            Self::open_postgres(&lowercase_scheme(spec), None)
         } else {
             Self::open(Path::new(spec))
         }
@@ -5707,6 +5707,22 @@ fn test_schema_name() -> String {
     format!("hie_test_{:016x}", rand::thread_rng().r#gen::<u64>())
 }
 
+/// Whether a `database:` value names a PostgreSQL store rather than a SQLite
+/// file. A URL scheme is case-insensitive.
+pub(crate) fn is_postgres_url(spec: &str) -> bool {
+    spec.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("postgres") || scheme.eq_ignore_ascii_case("postgresql")
+    })
+}
+
+/// The URL with its scheme in lower case, the only one the client reads.
+fn lowercase_scheme(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => url.to_string(),
+    }
+}
+
 /// A connection URL without its password, for messages.
 fn redact(url: &str) -> String {
     match url::Url::parse(url) {
@@ -5723,6 +5739,18 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_postgres_url_is_recognised_whatever_the_case_of_its_scheme() {
+        assert!(is_postgres_url("PostgreSQL://u:P@Host/Db"));
+        assert_eq!(
+            lowercase_scheme("PostgreSQL://u:P@Host/Db"),
+            "postgresql://u:P@Host/Db"
+        );
+        for path in ["data/hie.db", ":memory:", "postgres.db", "file://x.db"] {
+            assert!(!is_postgres_url(path), "{path}");
+        }
+    }
 
     // ---- alert webhook events: the store's side, with time passed in -------
 
