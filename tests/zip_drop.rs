@@ -17,7 +17,7 @@ use hie::pipeline::FeedRunner;
 use hie::source::{ObjectSource, Source};
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStoreExt, PutPayload};
 use serde_json::{Value, json};
 
 /// What the FHIR server was sent: each entry's URL and resource.
@@ -557,4 +557,59 @@ async fn a_fhir_zip_entry_is_read_again_only_under_a_name_read_another_way() {
             ("second.zip!/y.jsonl".to_string(), "duplicate".to_string()),
         ]
     );
+}
+
+/// A zip whose entry names are not ASCII is read, and each entry is a load named
+/// as it was written, whether the zip came from this crate's writer or from
+/// Python's.
+#[tokio::test]
+async fn zip_entries_with_non_ascii_names_are_unpacked_under_their_names() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(
+        inbox.join("rust.zip"),
+        zip_of(&[(
+            "Pacientes-ñandú.ndjson",
+            b"{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n",
+        )]),
+    )
+    .unwrap();
+    let written = std::process::Command::new(python)
+        .args([
+            "-I",
+            "-c",
+            "import sys, zipfile\n\
+             with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n\
+             \x20   z.writestr('Pacientes-\\u00f1and\\u00fa.ndjson', '{\"resourceType\":\"Patient\",\"id\":\"p2\"}\\n')\n\
+             \x20   z.writestr('lab/Observaci\\u00f3n.ndjson', '{\"resourceType\":\"Observation\",\"id\":\"o1\"}\\n')\n",
+        ])
+        .arg(inbox.join("python.zip"))
+        .status()
+        .unwrap();
+    assert!(written.success());
+
+    let Some((runner, db, urls)) = fhir_drops(&inbox).await else {
+        return;
+    };
+    runner.tick().await.unwrap();
+
+    let names: Vec<String> = loads(&db).into_iter().map(|(name, _)| name).collect();
+    for expected in [
+        "rust.zip!/Pacientes-ñandú.ndjson",
+        "python.zip!/Pacientes-ñandú.ndjson",
+        "python.zip!/lab/Observación.ndjson",
+    ] {
+        assert!(names.iter().any(|n| n == expected), "{expected}: {names:?}");
+    }
+    assert!(loads(&db).iter().all(|(_, status)| status == "done"));
+    assert_eq!(
+        sent_urls(&urls),
+        ["Observation/o1", "Patient/p1", "Patient/p2"]
+    );
+    assert!(alert_kinds(&db).is_empty());
 }

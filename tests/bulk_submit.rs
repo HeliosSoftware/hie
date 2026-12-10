@@ -1380,7 +1380,7 @@ struct Served {
 }
 
 async fn served_object(State(s): State<Served>, Path(key): Path<String>) -> Response {
-    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     let path = object_store::path::Path::parse(&key).unwrap();
     match s.store.get(&path).await {
         Ok(found) => found.bytes().await.unwrap().to_vec().into_response(),
@@ -1404,7 +1404,7 @@ fn object_feed() -> hie::config::FeedConfig {
 }
 
 async fn put_object(store: &object_store::memory::InMemory, key: &str, id: &str) {
-    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     store
         .put(
             &object_store::path::Path::parse(key).unwrap(),
@@ -2163,7 +2163,7 @@ impl object_store::signer::Signer for StoreSigner {
 /// store, which the FHIR server fetches from there, carries the source tag.
 #[tokio::test]
 async fn a_transformed_submission_written_to_the_store_carries_the_source_tag() {
-    use object_store::ObjectStore;
+    use object_store::ObjectStoreExt;
     let Some(python) = python() else {
         eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
         return;
@@ -2790,7 +2790,7 @@ async fn streaming_inline_preflight_matches_two_step_errors_and_events_byte_for_
     let expected = snapshot(&db_old);
 
     // --- New Stage C streaming inline-preflight path over ObjectSource (S3) ---
-    use object_store::ObjectStore as _;
+    use object_store::ObjectStoreExt as _;
     #[derive(Debug)]
     struct TransientFailSigner;
     impl object_store::signer::Signer for TransientFailSigner {

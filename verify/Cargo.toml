@@ -37,7 +37,7 @@ rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 ring = "0.17"
-rusqlite = { version = "0.33.0", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1.0.224", features = ["derive"] }
 # No `preserve_order`: features unify with the engine's when the workspace is
 # built together, and the engine's JSON key order must not change.
@@ -48,7 +48,7 @@ syn = { version = "2", features = ["full", "visit", "parsing", "extra-traits"] }
 tempfile = "3"
 tokio = { version = "1.52.1", features = ["full"] }
 tokio-postgres = "0.7"
-toml = "0.8"
+toml = "0.9"
 url = "2"
 walkdir = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }

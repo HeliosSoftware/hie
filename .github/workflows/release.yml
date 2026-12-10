@@ -17,7 +17,7 @@ jobs:
     name: Build Release (Linux x86_64)
     runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Version
@@ -74,7 +74,7 @@ jobs:
         run: |
           echo "::error::DOCKER_HOST secret is not set. The image is built on the shared Docker server."
           exit 1
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Version
         id: version
         run: |
