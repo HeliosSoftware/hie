@@ -790,6 +790,10 @@ const WEBHOOK_UNBLOCKED: &str = "NOT (alert_webhooks.event = 'cleared' AND EXIST
 /// Rows per multi-row statement: well under both engines' parameter limits.
 const INSERT_ROWS_PER_STATEMENT: usize = 200;
 
+/// The records of a file being admitted are stored once their text reaches
+/// this, however few they are: a line may be as large as 64 MiB.
+const SINK_BYTES: usize = 8 << 20;
+
 /// Primary-key updates for SQLite bulk batches: SQLite flips `UPDATE ... FROM
 /// (VALUES ...)` to a table or submission-index scan once `VALUES` reaches 200
 /// rows, making preflight, submission claim, and settlement quadratic. On
@@ -1633,13 +1637,15 @@ fn insert_record_rows(tx: &mut Tx, file_id: i64, feed: &str, rows: &[NewRecord])
 type Fill<'f> = &'f mut dyn FnMut(&mut RecordSink) -> Result<std::result::Result<(), String>>;
 
 /// Takes the records of a file being admitted, and stores them
-/// `INSERT_ROWS_PER_STATEMENT` at a time, so a file read a chunk or a line at a
-/// time is never held whole.
+/// `INSERT_ROWS_PER_STATEMENT` at a time, or as soon as their text reaches
+/// `SINK_BYTES`, so a file read a chunk or a line at a time is never held whole.
 struct RecordSink<'t, 'c> {
     tx: &'t mut Tx<'c>,
     file_id: i64,
     feed: &'t str,
     rows: Vec<NewRecord>,
+    /// The text `rows` holds, in bytes.
+    bytes: usize,
     /// Every record taken so far.
     records: usize,
 }
@@ -1647,8 +1653,11 @@ struct RecordSink<'t, 'c> {
 impl RecordSink<'_, '_> {
     fn push(&mut self, record: NewRecord) -> Result<()> {
         self.records += 1;
+        self.bytes += record.raw.len()
+            + record.error.as_ref().map_or(0, String::len)
+            + record.resource_ref.as_ref().map_or(0, String::len);
         self.rows.push(record);
-        if self.rows.len() >= INSERT_ROWS_PER_STATEMENT {
+        if self.rows.len() >= INSERT_ROWS_PER_STATEMENT || self.bytes >= SINK_BYTES {
             self.flush()?;
         }
         Ok(())
@@ -1657,6 +1666,7 @@ impl RecordSink<'_, '_> {
     fn flush(&mut self) -> Result<()> {
         insert_record_rows(self.tx, self.file_id, self.feed, &self.rows)?;
         self.rows.clear();
+        self.bytes = 0;
         Ok(())
     }
 }
@@ -2419,6 +2429,7 @@ impl Db {
                         file_id,
                         feed: file.feed,
                         rows: Vec::with_capacity(INSERT_ROWS_PER_STATEMENT),
+                        bytes: 0,
                         records: 0,
                     };
                     if let Err(reason) = fill(&mut sink)? {
@@ -5846,6 +5857,53 @@ mod tests {
         let events = admission_events(&db);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "load.unreadable");
+    }
+
+    /// Large lines are stored as their text reaches the sink's bytes, long
+    /// before there are enough of them for a statement.
+    #[test]
+    fn large_records_are_stored_by_their_bytes() {
+        let db = Db::in_memory().unwrap();
+        let file = new_file("a.ndjson", "sha");
+        db.transaction(|tx| {
+            let file_id = tx
+                .query_one(
+                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at)
+                     VALUES ('src', 'a.ndjson', 'sha', 10, 'processing', 0) RETURNING id",
+                    &[],
+                )?
+                .map(|r| r.i64(0))
+                .context("INSERT returned no id")?;
+            let mut sink = RecordSink {
+                tx: &mut *tx,
+                file_id,
+                feed: file.feed,
+                rows: Vec::new(),
+                bytes: 0,
+                records: 0,
+            };
+            let stored = |sink: &mut RecordSink| -> Result<i64> {
+                Ok(sink
+                    .tx
+                    .query_one("SELECT COUNT(*) FROM records", &[])?
+                    .context("no count")?
+                    .i64(0))
+            };
+            let large = |line| {
+                NewRecord::read(&(line, json!({ "text": "x".repeat(SINK_BYTES / 4) }), None))
+            };
+            for line in 1..=3 {
+                sink.push(large(line))?;
+            }
+            assert_eq!((sink.rows.len(), stored(&mut sink)?), (3, 0));
+            sink.push(large(4))?;
+            assert_eq!((sink.rows.len(), stored(&mut sink)?), (0, 4));
+            // The count starts again after a flush.
+            sink.push(large(5))?;
+            assert_eq!((sink.rows.len(), stored(&mut sink)?), (1, 4));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
