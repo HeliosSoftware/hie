@@ -10,6 +10,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use object_store::CredentialProvider;
 use object_store::aws::{AwsAuthorizer, AwsCredential};
+use object_store::client::{HttpRequest, HttpRequestBody};
 use serde_json::{Value, json};
 
 /// Messages taken from the queue in one receive.
@@ -136,22 +137,41 @@ impl SqsQueue {
         Ok(())
     }
 
+    /// The request for `target`, signed with SigV4. The signer works on
+    /// `object_store`'s request type, so a copy is signed and its headers are
+    /// moved back onto the request that is sent.
+    fn signed_request(
+        &self,
+        credential: &AwsCredential,
+        target: &str,
+        body: String,
+    ) -> Result<reqwest::Request> {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("content-type", "application/x-amz-json-1.0")
+            .header("x-amz-target", target)
+            .body(body.clone())
+            .build()?;
+        let mut signing = HttpRequest::new(HttpRequestBody::from(body));
+        *signing.method_mut() = request.method().clone();
+        *signing.uri_mut() = request.url().as_str().parse()?;
+        *signing.headers_mut() = request.headers().clone();
+        AwsAuthorizer::new(credential, "sqs", &self.region)
+            .with_sign_payload(true)
+            .try_authorize(&mut signing, None)
+            .context("signing the queue request")?;
+        *request.headers_mut() = signing.into_parts().0.headers;
+        Ok(request)
+    }
+
     async fn call(&self, target: &str, body: Value) -> Result<Value> {
         let credential = self
             .credentials
             .get_credential()
             .await
             .context("AWS credentials for the queue")?;
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header("content-type", "application/x-amz-json-1.0")
-            .header("x-amz-target", target)
-            .body(body.to_string())
-            .build()?;
-        AwsAuthorizer::new(&credential, "sqs", &self.region)
-            .with_sign_payload(true)
-            .authorize(&mut request, None);
+        let request = self.signed_request(&credential, target, body.to_string())?;
         let response = self
             .client
             .execute(request)
@@ -259,6 +279,117 @@ mod tests {
         assert_eq!(created_objects(&sns.to_string()).len(), 1);
         assert!(created_objects(r#"{"Service":"Amazon S3","Event":"s3:TestEvent"}"#).is_empty());
         assert!(created_objects("not json").is_empty());
+    }
+
+    #[test]
+    fn the_signature_covers_the_body_that_is_sent() {
+        use object_store::StaticCredentialProvider;
+        use sha2::{Digest, Sha256};
+
+        let credential = AwsCredential {
+            key_id: "AKIDEXAMPLE".into(),
+            secret_key: "secret".into(),
+            token: Some("session-token".into()),
+        };
+        let queue = SqsQueue::new(
+            "http://localhost:9324/queue/drops",
+            "eu-west-1",
+            Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: credential.key_id.clone(),
+                secret_key: credential.secret_key.clone(),
+                token: credential.token.clone(),
+            })),
+        );
+        let body = json!({"QueueUrl": queue.url()}).to_string();
+        let request = queue
+            .signed_request(&credential, "AmazonSQS.ReceiveMessage", body.clone())
+            .unwrap();
+
+        let sent = request.body().and_then(|b| b.as_bytes()).unwrap();
+        assert_eq!(sent, body.as_bytes());
+        let header = |name: &str| request.headers()[name].to_str().unwrap();
+        assert_eq!(
+            header("x-amz-content-sha256"),
+            hex::encode(Sha256::digest(sent))
+        );
+        assert_eq!(header("x-amz-security-token"), "session-token");
+        assert!(header("authorization").starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"));
+        assert!(header("authorization").contains(
+            "/eu-west-1/sqs/aws4_request, SignedHeaders=content-type;host;\
+             x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target, "
+        ));
+    }
+
+    /// The SigV4 signature worked out again from the specification, apart from
+    /// `object_store`, out of what the request carries: a wrong header, path,
+    /// scope or key would give another value.
+    #[test]
+    fn the_signature_matches_an_independent_sigv4_computation() {
+        use hmac::{Hmac, KeyInit, Mac};
+        use object_store::StaticCredentialProvider;
+        use sha2::{Digest, Sha256};
+
+        fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+
+        let credential = AwsCredential {
+            key_id: "AKIDEXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            token: Some("session-token".into()),
+        };
+        let queue = SqsQueue::new(
+            "http://localhost:9324/queue/drops",
+            "eu-west-1",
+            Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: credential.key_id.clone(),
+                secret_key: credential.secret_key.clone(),
+                token: credential.token.clone(),
+            })),
+        );
+        let body = json!({"QueueUrl": queue.url(), "MaxNumberOfMessages": 10}).to_string();
+        let request = queue
+            .signed_request(&credential, "AmazonSQS.ReceiveMessage", body.clone())
+            .unwrap();
+        let header = |name: &str| request.headers()[name].to_str().unwrap().to_string();
+
+        let amz_date = header("x-amz-date");
+        let day = &amz_date[..8];
+        let signed =
+            "content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-amz-target";
+        // The host is signed but not left on the request: the client sets it.
+        let canonical_headers: String = [
+            ("content-type", header("content-type")),
+            ("host", "localhost:9324".to_string()),
+            ("x-amz-content-sha256", header("x-amz-content-sha256")),
+            ("x-amz-date", amz_date.clone()),
+            ("x-amz-security-token", header("x-amz-security-token")),
+            ("x-amz-target", header("x-amz-target")),
+        ]
+        .iter()
+        .map(|(name, value)| format!("{name}:{value}\n"))
+        .collect();
+        let canonical_request = format!(
+            "POST\n/queue/drops\n\n{canonical_headers}\n{signed}\n{}",
+            hex::encode(Sha256::digest(body.as_bytes()))
+        );
+        let scope = format!("{day}/eu-west-1/sqs/aws4_request");
+        let to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+        let key = [day, "eu-west-1", "sqs", "aws4_request"].iter().fold(
+            format!("AWS4{}", credential.secret_key).into_bytes(),
+            |key, part| hmac(&key, part.as_bytes()),
+        );
+        let expected = format!(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/{scope}, SignedHeaders={signed}, Signature={}",
+            hex::encode(hmac(&key, to_sign.as_bytes()))
+        );
+        assert_eq!(header("authorization"), expected);
+        assert!(request.headers().get("host").is_none());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use futures::StreamExt;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential, AwsCredentialProvider};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
-use object_store::{CredentialProvider, ObjectStore};
+use object_store::{CredentialProvider, ObjectStore, ObjectStoreExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -513,10 +513,13 @@ pub(crate) fn object_source_from(
         bail!("feed {}: not an S3 source", feed.id);
     };
     let provider = s3_credentials(feed, credential)?;
-    // Objects of hundreds of megabytes take minutes to fetch.
+    // Objects of hundreds of megabytes take minutes to fetch. Objects are removed
+    // one DELETE at a time: `DeleteObjects`, the default since `object_store`
+    // 0.12, is missing from some S3-compatible stores.
     let mut builder = seed
         .with_bucket_name(bucket)
         .with_credentials(provider.clone())
+        .with_disable_bulk_delete(true)
         .with_client_options(
             object_store::ClientOptions::new().with_timeout(Duration::from_secs(1800)),
         );
@@ -1052,7 +1055,7 @@ impl ObjectSource {
             if Utc::now().signed_duration_since(meta.last_modified) < self.min_age {
                 continue;
             }
-            keys.push((key, name.to_string(), meta.size as u64));
+            keys.push((key, name.to_string(), meta.size));
         }
         keys.sort();
         Ok(keys)
