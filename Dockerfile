@@ -1,6 +1,6 @@
 # Linux image: the engine plus the Python runtime its transforms run on.
 # Base images are pinned by digest (the multi-arch index); Dependabot bumps them.
-FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS build
 WORKDIR /src
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config \
