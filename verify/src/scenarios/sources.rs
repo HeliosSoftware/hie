@@ -2563,6 +2563,15 @@ fn sqs_notifications(r: &mut Registry) {
                     hie.log().contains("spool"),
                     "the engine log does not say the spool failed",
                 )?;
+                let alerts = alerts_of(&hie, "spool").await?;
+                cx.check(
+                    "sources.s3.spool_alert_raised",
+                    alerts.len() == 1
+                        && alerts[0]["message"].as_str().is_some_and(|m| {
+                            m.contains("spooling in/a.ndjson") && !m.contains("data/bulk")
+                        }),
+                    format!("spool alerts {alerts:?}"),
+                )?;
                 std::fs::remove_file(&bulk)?;
                 let loads = settle(&cx, &hie, "sp", 1).await?;
                 let id = loads[0]["id"].as_i64().unwrap_or_default();
