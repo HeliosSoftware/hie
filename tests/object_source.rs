@@ -225,45 +225,47 @@ fn spooled_files(bulk_dir: &std::path::Path) -> usize {
         .count()
 }
 
+/// Off the `source_objects` path the records go in a chunk at a time; on it, a
+/// line at a time. Either way the object is one load.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_larger_than_a_chunk_is_one_load_with_every_record() {
-    let store = Arc::new(InMemory::new());
-    put(&store, "in/many.ndjson", many_patients()).await;
-    let db = Arc::new(Db::in_memory().unwrap());
-    let bulk = tempfile::tempdir().unwrap();
-    // Left behind by a process that was killed during a download.
-    std::fs::create_dir_all(bulk.path().join("spool/chunked")).unwrap();
-    std::fs::write(bulk.path().join("spool/chunked/leftover"), "partial").unwrap();
+    // The REST path first: it is the one that admits in chunks.
+    for delivery in ["", SOURCE_OBJECTS] {
+        let store = Arc::new(InMemory::new());
+        put(&store, "in/many.ndjson", many_patients()).await;
+        let db = Arc::new(Db::in_memory().unwrap());
+        let bulk = tempfile::tempdir().unwrap();
+        // Left behind by a machine that went down during a download.
+        std::fs::create_dir_all(bulk.path().join("spool/chunked")).unwrap();
+        std::fs::write(bulk.path().join("spool/chunked/leftover"), "partial").unwrap();
 
-    let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
-    let _ = runner.tick().await;
+        let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), delivery);
+        let _ = runner.tick().await;
 
-    let files = rows(&db, "SELECT size, sha256 FROM files");
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0]["size"], many_patients().len());
-    assert_eq!(
-        files[0]["sha256"],
-        hie::reader::sha256_hex(&many_patients())
-    );
-    let records = rows(
-        &db,
-        "SELECT COUNT(*) AS n, COUNT(DISTINCT line) AS lines, MAX(line) AS last FROM records",
-    );
-    assert_eq!(
-        (&records[0]["n"], &records[0]["lines"], &records[0]["last"]),
-        (&json!(5_000), &json!(5_000), &json!(5_000))
-    );
-    let rejected = rows(&db, "SELECT line FROM records WHERE error_kind = 'parse'");
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0]["line"], 4_321);
-    assert_eq!(spooled_files(bulk.path()), 0);
-    // The FHIR server fetches it from the bucket, so it stays there.
-    assert!(
-        store
-            .head(&ObjectPath::from("in/many.ndjson"))
-            .await
-            .is_ok()
-    );
+        let files = rows(&db, "SELECT size, sha256 FROM files");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["size"], many_patients().len());
+        assert_eq!(
+            files[0]["sha256"],
+            hie::reader::sha256_hex(&many_patients())
+        );
+        let records = rows(
+            &db,
+            "SELECT COUNT(*) AS n, COUNT(DISTINCT line) AS lines, MAX(line) AS last FROM records",
+        );
+        assert_eq!(
+            (&records[0]["n"], &records[0]["lines"], &records[0]["last"]),
+            (&json!(5_000), &json!(5_000), &json!(5_000))
+        );
+        let rejected = rows(&db, "SELECT line FROM records WHERE error_kind = 'parse'");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["line"], 4_321);
+        assert_eq!(spooled_files(bulk.path()), 0);
+        // The FHIR server fetches it from the bucket, so there it stays; read
+        // by the engine, it is archived.
+        let left = store.head(&ObjectPath::from("in/many.ndjson")).await;
+        assert_eq!(left.is_ok(), !delivery.is_empty(), "{delivery:?}");
+    }
 }
 
 #[tokio::test]
