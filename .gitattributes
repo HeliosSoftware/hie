@@ -1,3 +1,7 @@
 # The vendored launcher is pinned by its SHA-256: keep its bytes as committed.
 hie_runtime/limits.py -text
 hie_runtime/limits.pin -text
+
+# Shell scripts the agent skills run: LF on every platform.
+.claude/skills/**/scripts/* text eol=lf
+.agents/skills/**/scripts/* text eol=lf
