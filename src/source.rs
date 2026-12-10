@@ -15,7 +15,6 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 
 use crate::config::{FeedConfig, RemoteAuth, SourceConfig, glob_match};
 use crate::credentials::{CredentialSettings, Credentials, TokenSource};
@@ -41,9 +40,10 @@ pub struct Incoming {
 pub struct Spooled {
     pub key: String,
     pub name: String,
-    /// Removed when dropped. Left at its end once written: whoever reads it
-    /// rewinds a handle cloned from it first.
-    pub file: NamedTempFile,
+    /// Removed when dropped, and by the system if the process dies first. Left
+    /// at its end once written: whoever reads it rewinds a handle cloned from
+    /// it first.
+    pub file: std::fs::File,
     /// SHA-256 of the body in hex, as `reader::sha256_hex` gives it.
     pub sha: String,
     pub size: u64,
@@ -1124,10 +1124,19 @@ impl ObjectSource {
         // download or the load can be tied to an object.
         tracing::info!(key, size = got.meta.size, "downloading object");
         let spooling = |e: std::io::Error| {
-            SpoolError(format!("spooling {key} to {}: {e}", spool_dir.display()))
+            tracing::warn!(key, dir = %spool_dir.display(), "cannot write to the spool: {e}");
+            // This text reaches the alert, so it names no local path; a
+            // temporary file's error carries one in its payload.
+            let cause = match e.get_ref() {
+                Some(_) => e.kind().to_string(),
+                None => e.to_string(),
+            };
+            SpoolError(format!("spooling {key}: {cause}"))
         };
         std::fs::create_dir_all(spool_dir).map_err(spooling)?;
-        let file = NamedTempFile::new_in(spool_dir).map_err(spooling)?;
+        // No name that outlives the process: unlinked on Unix, delete-on-close
+        // on Windows.
+        let file = tempfile::tempfile_in(spool_dir).map_err(spooling)?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
         let mut hasher = Sha256::new();
         let mut validator = Utf8StreamValidator::new();
@@ -1966,7 +1975,14 @@ mod tests {
         );
         assert_eq!(got.size, body.len() as u64);
         assert_eq!(got.sha, crate::reader::sha256_hex(&body));
-        assert_eq!(std::fs::read(got.file.path()).unwrap(), body);
+        let mut written = Vec::new();
+        let mut file = &got.file;
+        std::io::Seek::rewind(&mut file).unwrap();
+        std::io::Read::read_to_end(&mut file, &mut written).unwrap();
+        assert_eq!(written, body);
+        // Nothing is left to remove if the process dies here.
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
 
         drop(got);
         assert_eq!(std::fs::read_dir(&spool).unwrap().count(), 0);
@@ -1978,6 +1994,9 @@ mod tests {
             panic!("spooling under a file fails");
         };
         assert!(error.downcast_ref::<SpoolError>().is_some(), "{error:#}");
+        // The alert says what failed, not where on the engine's disk.
+        let local = dir.path().file_name().unwrap().to_str().unwrap();
+        assert!(!format!("{error:#}").contains(local), "{error:#}");
     }
 
     #[tokio::test]

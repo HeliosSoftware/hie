@@ -19,7 +19,6 @@ use crate::secrets::Secrets;
 use crate::source::{Fetched, InPlace, Incoming, Source, SpoolError, Spooled, Unshareable};
 use crate::transform::{self, Outcome, Transformer};
 use crate::worker::WorkerLimits;
-use tempfile::NamedTempFile;
 use tokio::sync::Notify;
 
 mod manifest;
@@ -43,7 +42,7 @@ enum Body {
 /// A body on disk.
 enum OnDisk {
     /// Spooled; the file goes when this is dropped.
-    Spooled(NamedTempFile),
+    Spooled(File),
     /// A local folder's file, read where it lies: it may change before it is
     /// read again, so what is read is hashed again and compared.
     InPlace(File),
@@ -53,18 +52,16 @@ impl OnDisk {
     /// A handle on the body, at its start. Cloned from the open file rather
     /// than opened by path, so it reads on even if the name is gone.
     fn rewound(&self) -> Result<File> {
-        let file = match self {
-            OnDisk::Spooled(spooled) => spooled.as_file(),
-            OnDisk::InPlace(file) => file,
-        };
+        let (OnDisk::Spooled(file) | OnDisk::InPlace(file)) = self;
         let mut file = file.try_clone().context("opening the object on disk")?;
         file.rewind().context("rewinding the object on disk")?;
         Ok(file)
     }
 }
 
-/// Removes what a killed process left in a source's spool directory. The
-/// directory itself stays, so a download starting in it cannot lose it.
+/// Removes what is left in a source's spool directory: the system removes a
+/// spool file when its process dies, but not when the machine goes down at once.
+/// The directory itself stays, so a download starting in it cannot lose it.
 fn clear_spool(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
