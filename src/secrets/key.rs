@@ -221,7 +221,7 @@ fn open_with(
         );
     }
 
-    let store = if spec.starts_with("postgres://") || spec.starts_with("postgresql://") {
+    let store = if crate::db::is_postgres_url(&spec) {
         StoreKind::Postgres
     } else if spec == ":memory:" || spec.starts_with("file:") || spec.is_empty() {
         StoreKind::NoDirectory
