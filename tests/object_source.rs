@@ -700,3 +700,54 @@ async fn a_scan_extends_the_lease_before_each_download() {
     assert_eq!(until[0], 1);
     assert!(until[1] >= before + 30_000, "{until:?}");
 }
+
+/// A copy to hand over that cannot be written is the disk's failure, like a
+/// body that cannot be spooled: the pass takes the others, does not download
+/// what is as large, and opens a `spool` alert that clears once all are taken.
+#[tokio::test]
+async fn a_handover_copy_that_cannot_be_written_raises_an_alert_until_it_can() {
+    fn marked(line: &str) -> Vec<u8> {
+        [b"\xEF\xBB\xBF".as_slice(), line.as_bytes()].concat()
+    }
+    fn utf16(line: &str) -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(line.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+    for encode in [marked, utf16] {
+        let line = |id: &str| format!("{{\"resourceType\":\"Patient\",\"id\":\"{id}\"}}\n");
+        let store = Arc::new(On::default());
+        put(&store.inner, "in/a.ndjson", encode(&line("aaaa"))).await;
+        // As large as a, not the same content.
+        put(&store.inner, "in/b.ndjson", encode(&line("bbbb"))).await;
+        // Smaller, and handed over as it is: it needs no copy.
+        put(&store.inner, "in/c.ndjson", b"{}\n".to_vec()).await;
+        let db = Arc::new(Db::in_memory().unwrap());
+        let bulk = tempfile::tempdir().unwrap();
+        // A file where the copies go.
+        std::fs::write(bulk.path().join("handover"), "in the way").unwrap();
+        let runner = receiving_runner(store.clone(), db.clone(), bulk.path(), SOURCE_OBJECTS);
+
+        let _ = runner.tick().await;
+        let _ = runner.tick().await;
+        let got = store.got.lock().unwrap().clone();
+        assert!(!got.contains(&"in/b.ndjson".to_string()), "{got:?}");
+        let files = rows(&db, "SELECT name FROM files");
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0]["name"], "c.ndjson");
+        let alerts = rows(&db, OPEN_SPOOL_ALERTS);
+        assert_eq!(alerts.len(), 1);
+        let message = alerts[0]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Chunked: handing over in/a.ndjson: "),
+            "{message}"
+        );
+        let local = bulk.path().to_string_lossy();
+        assert!(!message.contains(&*local), "{message}");
+
+        std::fs::remove_file(bulk.path().join("handover")).unwrap();
+        let _ = runner.tick().await;
+        assert_eq!(rows(&db, "SELECT id FROM files").len(), 3);
+        assert_eq!(rows(&db, OPEN_SPOOL_ALERTS).len(), 0);
+    }
+}
