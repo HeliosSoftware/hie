@@ -202,9 +202,11 @@ assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_tak
 
 [[capability]]
 id = "sources.s3.spool"
-summary = "an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails without taking or skipping the object or deleting its announcement; afterwards it is taken and bulk_dir is left empty"
+summary = "an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails without taking or skipping the object or deleting its announcement, and a spool alert opens that names no local path; afterwards it is taken and bulk_dir is left empty"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.s3.spool_failure_holds", "sources.s3.spool_failure_logged", "sources.s3.spool_recovered"]
+assertions = ["sources.s3.spool_failure_holds", "sources.s3.spool_failure_logged", "sources.s3.spool_alert_raised", "sources.s3.spool_recovered"]
+covers = ["alert_kind:spool"]
+
 [[capability]]
 id = "sources.fhir_server.pull"
 summary = "FHIR-server sources: per-type searches by _lastUpdated page after page, one NDJSON load per type, since and max_pages, the cursor moves only after the store, resources sharing one lastUpdated across a max_pages cut all arrive, definition rules"

@@ -506,6 +506,14 @@ pub enum SourceConfig {
         queue: Option<String>,
         #[serde(default = "default_relist_seconds")]
         relist_seconds: u64,
+        /// The most, in MiB, that is read into memory as a whole: an object that
+        /// is not UTF-8 NDJSON, or what a zip unpacks to. A larger one is
+        /// refused as unreadable. UTF-8 NDJSON objects are streamed.
+        #[serde(
+            default = "default_max_whole_object_mib",
+            skip_serializing_if = "is_default_max_whole_object_mib"
+        )]
+        max_whole_object_mib: u64,
     },
     /// Another FHIR server, pulled by `_lastUpdated`: each pass takes what changed
     /// since the last one, per resource type, and hands it on as NDJSON.
@@ -853,6 +861,14 @@ fn default_relist_seconds() -> u64 {
 fn default_poll_seconds() -> u64 {
     5
 }
+fn default_max_whole_object_mib() -> u64 {
+    512
+}
+
+fn is_default_max_whole_object_mib(mib: &u64) -> bool {
+    *mib == default_max_whole_object_mib()
+}
+
 fn default_min_file_age_ms() -> u64 {
     1000
 }
@@ -1019,9 +1035,14 @@ impl SourceConfig {
         if let SourceConfig::S3 {
             anonymous,
             credential,
+            max_whole_object_mib,
             ..
         } = self
         {
+            // None would make every object that is not UTF-8 NDJSON unreadable.
+            if *max_whole_object_mib == 0 {
+                bail!("s3: max_whole_object_mib must be at least 1");
+            }
             match (anonymous, credential) {
                 (true, Some(_)) => bail!(
                     "s3: anonymous and credential do not go together: a public bucket is read without credentials"
@@ -1933,14 +1954,20 @@ mod tests {
         assert_eq!(again.source.describe(), "s3://lab/results/");
         assert!(yaml.contains("expect_every: 24h"));
         assert!(!yaml.contains("region"));
+        assert!(!yaml.contains("max_whole_object_mib"));
         match feed.source {
             SourceConfig::S3 {
                 pattern,
                 archive_prefix,
+                max_whole_object_mib,
                 ..
             } => assert_eq!(
-                (pattern.as_str(), archive_prefix.as_str()),
-                ("*", "processed")
+                (
+                    pattern.as_str(),
+                    archive_prefix.as_str(),
+                    max_whole_object_mib
+                ),
+                ("*", "processed", 512)
             ),
             _ => panic!("expected s3"),
         }
@@ -2405,6 +2432,15 @@ mod tests {
         assert!(s3(&format!("credential: lab\n{queue}")).check().is_ok());
         assert!(
             check_error(s3(&format!("anonymous: true\n{queue}"))).contains("anonymous and queue")
+        );
+        assert!(
+            check_error(s3("credential: lab\nmax_whole_object_mib: 0\n"))
+                .contains("max_whole_object_mib must be at least 1")
+        );
+        assert!(
+            s3("credential: lab\nmax_whole_object_mib: 1\n")
+                .check()
+                .is_ok()
         );
         assert_eq!(s3("credential: lab\n").credential(), Some("lab"));
         let yaml = serde_yaml::to_string(&s3("credential: lab\n")).unwrap();

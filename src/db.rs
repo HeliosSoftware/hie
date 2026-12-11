@@ -7,7 +7,6 @@ pub mod manifest;
 #[cfg(feature = "secrets-native")]
 pub mod secrets;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -634,6 +633,15 @@ pub enum Admission {
     AlreadyTaken(i64),
 }
 
+/// What one admission transaction (`Db::admit_read`) came to.
+enum AdmitRead {
+    /// It stands: the file is recorded, or its content was already taken.
+    Stands(Admission),
+    /// Reading the rows failed part way, for this reason: the transaction was
+    /// rolled back and nothing was written.
+    Failed(String),
+}
+
 /// What became of one record of a batch sent to the FHIR server.
 #[derive(Debug, Clone, Copy)]
 pub enum Delivery<'a> {
@@ -782,6 +790,10 @@ const WEBHOOK_UNBLOCKED: &str = "NOT (alert_webhooks.event = 'cleared' AND EXIST
 /// Rows per multi-row statement: well under both engines' parameter limits.
 const INSERT_ROWS_PER_STATEMENT: usize = 200;
 
+/// The records of a file being admitted are stored once their text reaches
+/// this, however few they are: a line may be as large as 64 MiB.
+const SINK_BYTES: usize = 8 << 20;
+
 /// Primary-key updates for SQLite bulk batches: SQLite flips `UPDATE ... FROM
 /// (VALUES ...)` to a table or submission-index scan once `VALUES` reaches 200
 /// rows, making preflight, submission claim, and settlement quadratic. On
@@ -795,10 +807,6 @@ const SQLITE_MARK_PASSTHROUGH: &str = "UPDATE records SET status = 'pending', re
      WHERE id = ?3 AND revision = ?4 AND status = 'received'";
 
 const SQLITE_INSERT_RECORD: &str =
-    "INSERT INTO records (file_id, feed_id, line, raw, status, error_kind, error, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
-
-const SQLITE_INSERT_PASSTHROUGH_RECORD: &str =
     "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, resource_ref_revision, error_kind, error, transform_revision, updated_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
 
@@ -820,6 +828,18 @@ const SQLITE_CREATE_SUBMISSION_CLAIM: &str =
     "UPDATE records SET status = 'submitted', submission = ?1, updated_at = ?2
      WHERE id = ?3 AND revision = ?4 AND status = 'pending' AND submission IS NULL
      RETURNING file_id";
+
+/// One batch of [`Db::create_submission_for_files`] on SQLite: the pending
+/// records of file `$3` after id `$5`. SQLite keeps, in memory
+/// (`temp_store`), the former pages of every row one statement of a
+/// transaction changes, so a large file is claimed a batch at a time.
+const SQLITE_CLAIM_FILE_BATCH: &str =
+    "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
+     WHERE id IN (SELECT id FROM records
+                  WHERE file_id = $3 AND (feed_id || '') = $4 AND id > $5
+                      AND status = 'pending' AND submission IS NULL
+                  ORDER BY id LIMIT 500)
+     RETURNING id";
 
 const SQLITE_SETTLE_SENT: &str =
     "UPDATE records SET status = 'sent', response = ?1, error_kind = NULL, error = NULL, updated_at = ?2
@@ -1487,94 +1507,169 @@ impl Tx<'_> {
     }
 }
 
-/// Stores a file's records, by the hundred per statement: one round trip each
-/// over a million rows is an hour; this is minutes. Returns the rows stored as
-/// rejected because they could not be parsed: (record id, index in `rows`).
-fn insert_record_rows(
-    tx: &mut Tx,
-    file_id: i64,
-    feed: &str,
-    rows: &[ReadRow],
-) -> Result<Vec<(i64, usize)>> {
-    let now = now_ms();
-    let mut rejected = Vec::new();
-    match &mut *tx.conn {
-        Conn::Sqlite(c) => {
-            let mut stmt = c.prepare_cached(SQLITE_INSERT_RECORD)?;
-            for (idx, (line, raw, parse_error)) in rows.iter().enumerate() {
-                #[cfg(test)]
-                STATEMENTS.with(|n| n.set(n.get() + 1));
-                let (status, kind) = match parse_error {
-                    Some(_) => ("rejected", Some("parse")),
-                    None => ("received", None),
-                };
-                let raw_json = raw.to_string();
-                stmt.execute(rusqlite::params![
-                    file_id,
-                    feed,
-                    line,
-                    raw_json,
-                    status,
-                    kind,
-                    parse_error.as_deref(),
-                    now,
-                ])?;
-                if parse_error.is_some() {
-                    rejected.push((c.last_insert_rowid(), idx));
-                }
-            }
+/// A record as it is stored on admission: a row read from a file, or a line of
+/// passthrough NDJSON already preflighted for `$bulk-submit`.
+struct NewRecord {
+    line: i64,
+    raw: String,
+    status: &'static str,
+    resource_ref: Option<String>,
+    resource_ref_revision: Option<i64>,
+    error_kind: Option<&'static str>,
+    error: Option<String>,
+    transform_revision: Option<i64>,
+}
+
+impl NewRecord {
+    /// A row read from a file: `received`, or `rejected` when it could not be parsed.
+    fn read((line, raw, parse_error): &ReadRow) -> Self {
+        Self {
+            line: *line,
+            raw: raw.to_string(),
+            status: if parse_error.is_some() {
+                "rejected"
+            } else {
+                "received"
+            },
+            resource_ref: None,
+            resource_ref_revision: None,
+            error_kind: parse_error.as_ref().map(|_| "parse"),
+            error: parse_error.clone(),
+            transform_revision: None,
         }
-        Conn::Postgres(_) => {
-            for (n, chunk) in rows.chunks(INSERT_ROWS_PER_STATEMENT).enumerate() {
-                let first = n * INSERT_ROWS_PER_STATEMENT;
-                let mut sql = String::from(
-                    "INSERT INTO records (file_id, feed_id, line, raw, status, error_kind, error, updated_at) VALUES ",
-                );
-                let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 8);
-                for (i, (line, raw, parse_error)) in chunk.iter().enumerate() {
-                    let (status, kind) = match parse_error {
-                        Some(_) => ("rejected", Some("parse")),
-                        None => ("received", None),
-                    };
-                    if i > 0 {
-                        sql.push_str(", ");
-                    }
-                    sql.push_str(&format!("({})", marks(i * 8 + 1, 8)));
-                    values.extend(params![
-                        file_id,
-                        feed,
-                        line,
-                        raw.to_string(),
-                        status,
-                        kind,
-                        parse_error,
-                        now
-                    ]);
-                }
-                // The line tells the rows of one statement apart; the id is the store's.
-                sql.push_str(" RETURNING id, line, status");
-                let mut by_line: HashMap<i64, Vec<usize>> = HashMap::new();
-                for (i, (line, _, parse_error)) in chunk.iter().enumerate() {
-                    if parse_error.is_some() {
-                        by_line.entry(*line).or_default().push(first + i);
-                    }
-                }
-                let mut stored = tx.query(&sql, &values)?;
-                stored.sort_by_key(|r| r.i64(0));
-                for r in stored {
-                    if r.string(2) == "rejected"
-                        && let Some(indexes) = by_line.get_mut(&r.i64(1))
-                        && !indexes.is_empty()
-                    {
-                        rejected.push((r.i64(0), indexes.remove(0)));
-                    }
-                }
+    }
+
+    /// A passthrough line: `pending` with its reference when it passed the
+    /// preflight, or `rejected` as `admit_file` and `preflight_received` would
+    /// have left it.
+    fn passthrough(line: i64, row: crate::reader::PassthroughLine) -> Self {
+        use crate::reader::PassthroughLine;
+        let rejected = |raw, kind, error, transform_revision| Self {
+            line,
+            raw,
+            status: "rejected",
+            resource_ref: None,
+            resource_ref_revision: None,
+            error_kind: Some(kind),
+            error: Some(error),
+            transform_revision,
+        };
+        match row {
+            PassthroughLine::Ready { raw, resource_ref } => Self {
+                line,
+                raw,
+                status: "pending",
+                resource_ref: storable_ref(&resource_ref).map(str::to_string),
+                resource_ref_revision: Some(0),
+                error_kind: None,
+                error: None,
+                transform_revision: None,
+            },
+            PassthroughLine::ParseRejected { raw, error } => rejected(raw, "parse", error, None),
+            PassthroughLine::ValidationRejected { raw, error } => {
+                rejected(raw, "validation", error, Some(0))
             }
         }
     }
-    Ok(rejected)
 }
 
+/// Stores a file's records. SQLite takes one cached statement per row (a
+/// statement of many rows is planned again every time); PostgreSQL takes them by
+/// the hundred per statement: one round trip each over a million rows is an
+/// hour; this is minutes.
+fn insert_record_rows(tx: &mut Tx, file_id: i64, feed: &str, rows: &[NewRecord]) -> Result<()> {
+    let now = now_ms();
+    match &mut *tx.conn {
+        Conn::Sqlite(c) => {
+            let mut stmt = c.prepare_cached(SQLITE_INSERT_RECORD)?;
+            for r in rows {
+                #[cfg(test)]
+                STATEMENTS.with(|n| n.set(n.get() + 1));
+                stmt.execute(rusqlite::params![
+                    file_id,
+                    feed,
+                    r.line,
+                    r.raw,
+                    r.status,
+                    r.resource_ref,
+                    r.resource_ref_revision,
+                    r.error_kind,
+                    r.error,
+                    r.transform_revision,
+                    now,
+                ])?;
+            }
+        }
+        Conn::Postgres(_) => {
+            for chunk in rows.chunks(INSERT_ROWS_PER_STATEMENT) {
+                let mut sql = String::from(
+                    "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, resource_ref_revision, error_kind, error, transform_revision, updated_at) VALUES ",
+                );
+                let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 11);
+                for (i, r) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(", ");
+                    }
+                    sql.push_str(&format!("({})", marks(i * 11 + 1, 11)));
+                    values.extend(params![
+                        file_id,
+                        feed,
+                        r.line,
+                        r.raw,
+                        r.status,
+                        r.resource_ref,
+                        r.resource_ref_revision,
+                        r.error_kind,
+                        r.error,
+                        r.transform_revision,
+                        now
+                    ]);
+                }
+                tx.execute(&sql, &values)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What gives a file's records to the sink of its admission: `Ok(Err(reason))`
+/// when reading them failed part way and the file is unreadable.
+type Fill<'f> = &'f mut dyn FnMut(&mut RecordSink) -> Result<std::result::Result<(), String>>;
+
+/// Takes the records of a file being admitted, and stores them
+/// `INSERT_ROWS_PER_STATEMENT` at a time, or as soon as their text reaches
+/// `SINK_BYTES`, so a file read a chunk or a line at a time is never held whole.
+struct RecordSink<'t, 'c> {
+    tx: &'t mut Tx<'c>,
+    file_id: i64,
+    feed: &'t str,
+    rows: Vec<NewRecord>,
+    /// The text `rows` holds, in bytes.
+    bytes: usize,
+    /// Every record taken so far.
+    records: usize,
+}
+
+impl RecordSink<'_, '_> {
+    fn push(&mut self, record: NewRecord) -> Result<()> {
+        self.records += 1;
+        self.bytes += record.raw.len()
+            + record.error.as_ref().map_or(0, String::len)
+            + record.resource_ref.as_ref().map_or(0, String::len);
+        self.rows.push(record);
+        if self.rows.len() >= INSERT_ROWS_PER_STATEMENT || self.bytes >= SINK_BYTES {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        insert_record_rows(self.tx, self.file_id, self.feed, &self.rows)?;
+        self.rows.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+}
 /// Updates the records that match `guard`, `INSERT_ROWS_PER_STATEMENT` at a
 /// time, paged by id: each step selects the next ids that match (locked on
 /// PostgreSQL), then updates exactly those, with the guard checked again on
@@ -2187,6 +2282,111 @@ impl Db {
         read: std::result::Result<&[ReadRow], &str>,
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<Admission> {
+        let done = match read {
+            Ok(rows) => self.admit_read(
+                file,
+                Ok(&mut |sink| {
+                    for row in rows {
+                        sink.push(NewRecord::read(row))?;
+                    }
+                    Ok(Ok(()))
+                }),
+                same,
+            )?,
+            Err(reason) => self.admit_read(file, Err(reason), same)?,
+        };
+        match done {
+            AdmitRead::Stands(admission) => Ok(admission),
+            // Rows already in memory, or none, are never read part way.
+            AdmitRead::Failed(reason) => Err(anyhow::anyhow!(reason)),
+        }
+    }
+
+    /// `admit_file` for a file read a chunk at a time, so that its rows are
+    /// never all held at once. `next` gives the following rows, `None` at the
+    /// end, and is not called when the content was already taken.
+    ///
+    /// The whole file still goes in one transaction. When `next` says the file
+    /// cannot be read (`Ok(Err(reason))`), that transaction is rolled back and
+    /// the file is recorded as unreadable, with no records, in another; its
+    /// reason comes back with the admission. When `next` fails (`Err`), nothing
+    /// is recorded and the error comes back, so the file is taken again.
+    pub fn admit_file_chunked(
+        &self,
+        file: &NewFile,
+        next: &mut dyn FnMut() -> Result<std::result::Result<Option<Vec<ReadRow>>, String>>,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<(Admission, Option<String>)> {
+        let mut fill = |sink: &mut RecordSink| loop {
+            match next()? {
+                Ok(Some(chunk)) => {
+                    for row in &chunk {
+                        sink.push(NewRecord::read(row))?;
+                    }
+                }
+                Ok(None) => return Ok(Ok(())),
+                Err(reason) => return Ok(Err(reason)),
+            }
+        };
+        match self.admit_read(file, Ok(&mut fill), same)? {
+            AdmitRead::Stands(admission) => Ok((admission, None)),
+            AdmitRead::Failed(reason) => {
+                let admission = self.admit_file(file, Err(&reason), same)?;
+                // Taken meanwhile: a duplicate, not an unreadable file.
+                let reason = matches!(admission, Admission::Admitted(_)).then_some(reason);
+                Ok((admission, reason))
+            }
+        }
+    }
+
+    /// Streams a passthrough NDJSON file directly into `files` and `records`
+    /// with inline `$bulk-submit` preflight in one transaction: valid rows go
+    /// straight to `pending` with `resource_ref` set (`resources = NULL`), and
+    /// rejected rows go straight to `rejected` with the exact same `parse` and
+    /// `validation` errors and `record.rejected` events as `admit_file` +
+    /// `preflight_received`.
+    ///
+    /// `stream_rows` gives each row to the function it is handed, as it reads
+    /// it; the rows are stored `INSERT_ROWS_PER_STATEMENT` at a time, so the file
+    /// is never held whole. It is not called when the content was already
+    /// taken. When it fails, the transaction is rolled back and the error comes
+    /// back: nothing is recorded.
+    pub fn admit_file_passthrough_stream<F>(
+        &self,
+        file: &NewFile,
+        same: Option<&dyn Fn(&str) -> bool>,
+        stream_rows: F,
+    ) -> Result<(Admission, usize)>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(i64, crate::reader::PassthroughLine) -> Result<()>,
+        ) -> Result<usize>,
+    {
+        let mut stream_rows = Some(stream_rows);
+        let mut records = 0;
+        let mut fill = |sink: &mut RecordSink| {
+            let stream_rows = stream_rows.take().expect("a file is read once");
+            stream_rows(&mut |line, row| sink.push(NewRecord::passthrough(line, row)))?;
+            records = sink.records;
+            Ok(Ok(()))
+        };
+        match self.admit_read(file, Ok(&mut fill), same)? {
+            AdmitRead::Stands(admission @ Admission::Admitted(_)) => Ok((admission, records)),
+            AdmitRead::Stands(admission) => Ok((admission, 0)),
+            // `fill` never gives a reason: its failures are errors.
+            AdmitRead::Failed(reason) => Err(anyhow::anyhow!(reason)),
+        }
+    }
+
+    /// One admission transaction, of a file's rows or of why it is unreadable.
+    /// `fill` gives the rows to the sink it is handed, and `Ok(Err(reason))`
+    /// when reading them failed part way: the transaction is then rolled back.
+    fn admit_read(
+        &self,
+        file: &NewFile,
+        read: std::result::Result<Fill<'_>, &str>,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<AdmitRead> {
         self.transaction(|tx| {
             if tx.postgres {
                 tx.execute(
@@ -2197,12 +2397,12 @@ impl Db {
             let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
             if let Some(original) = first_taken(rows, same) {
                 tx.rollback = true;
-                return Ok(Admission::AlreadyTaken(original));
+                return Ok(AdmitRead::Stands(Admission::AlreadyTaken(original)));
             }
             let now = now_ms();
-            let (status, finished_at, error) = match read {
+            let (status, finished_at, error) = match &read {
                 Ok(_) => ("processing", None, None),
-                Err(reason) => ("unreadable", Some(now), Some(reason)),
+                Err(reason) => ("unreadable", Some(now), Some(*reason)),
             };
             let file_id = tx
                 .query_one(
@@ -2225,262 +2425,58 @@ impl Db {
                 .map(|r| r.i64(0))
                 .context("INSERT returned no id")?;
             match read {
-                Ok(rows) => {
-                    let mut rejected = insert_record_rows(tx, file_id, file.feed, rows)?;
-                    rejected.sort_unstable_by_key(|(id, _)| *id);
+                Ok(fill) => {
+                    let mut sink = RecordSink {
+                        tx: &mut *tx,
+                        file_id,
+                        feed: file.feed,
+                        rows: Vec::with_capacity(INSERT_ROWS_PER_STATEMENT),
+                        bytes: 0,
+                        records: 0,
+                    };
+                    if let Err(reason) = fill(&mut sink)? {
+                        tx.rollback = true;
+                        return Ok(AdmitRead::Failed(reason));
+                    }
+                    sink.flush()?;
+                    let records = sink.records;
                     tx.insert_events(&[Event::new("load.received", file.feed)
                         .load(file_id)
-                        .detail(json!({"name": file.name, "size": file.size, "records": rows.len()}))])?;
-                    // Each row's own reason; the events go in a chunk at a time.
-                    tx.insert_each(&rejected, |(id, row)| {
-                        Event::new("record.rejected", file.feed)
-                            .load(file_id)
-                            .record(*id)
-                            .error_kind("parse")
-                            .reason(rows[*row].2.as_deref().unwrap_or_default())
-                    })?;
+                        .detail(json!({"name": file.name, "size": file.size, "records": records}))])?;
+                    // Each rejected row's own reason, read back a page at a
+                    // time: a file of bad lines is not held to log them. Those
+                    // that could not be parsed first, then those the passthrough
+                    // preflight refused, as `admit_file` and then
+                    // `preflight_received` log them.
+                    for kind in ["parse", "validation"] {
+                        let mut after = 0;
+                        loop {
+                            let page = tx.query(
+                                "SELECT id, error FROM records
+                                 WHERE file_id = $1 AND id > $2 AND status = 'rejected' AND error_kind = $3
+                                 ORDER BY id LIMIT $4",
+                                &params![file_id, after, kind, INSERT_ROWS_PER_STATEMENT],
+                            )?;
+                            let Some(last) = page.last() else {
+                                break;
+                            };
+                            after = last.i64(0);
+                            tx.insert_each(&page, |r| {
+                                Event::new("record.rejected", file.feed)
+                                    .load(file_id)
+                                    .record(r.i64(0))
+                                    .error_kind(kind)
+                                    .reason(&r.string(1))
+                            })?;
+                        }
+                    }
                 }
                 Err(reason) => tx.insert_events(&[Event::new("load.unreadable", file.feed)
                     .load(file_id)
                     .reason(reason)
                     .detail(json!({"name": file.name, "size": file.size}))])?,
             }
-            Ok(Admission::Admitted(file_id))
-        })
-    }
-
-    /// Streams a passthrough NDJSON file directly into `files` and `records`
-    /// with inline `$bulk-submit` preflight in one transaction: valid rows go
-    /// straight to `pending` with `resource_ref` set (`resources = NULL`), and
-    /// rejected rows go straight to `rejected` with the exact same `parse` and
-    /// `validation` errors and `record.rejected` events as `admit_file` +
-    /// `preflight_received`.
-    pub fn admit_file_passthrough_stream<F>(
-        &self,
-        file: &NewFile,
-        same: Option<&dyn Fn(&str) -> bool>,
-        stream_rows: F,
-    ) -> Result<(Admission, usize)>
-    where
-        F: FnOnce(
-            &mut dyn FnMut(i64, crate::reader::PassthroughLine) -> Result<()>,
-        ) -> Result<usize>,
-    {
-        use crate::reader::PassthroughLine;
-
-        self.transaction(|tx| {
-            if tx.postgres {
-                tx.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('hie.admit'), hashtext(current_schema() || ':' || $1))",
-                    &params![file.feed],
-                )?;
-            }
-            let rows = tx.query(&taken_sql(same), &params![file.feed, file.sha])?;
-            if let Some(original) = first_taken(rows, same) {
-                tx.rollback = true;
-                return Ok((Admission::AlreadyTaken(original), 0));
-            }
-            let now = now_ms();
-            let file_id = tx
-                .query_one(
-                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at, finished_at, error, source_key, origin, source_name)
-                     VALUES ($1, $2, $3, $4, 'processing', $5, NULL, NULL, $6, $7, $8) RETURNING id",
-                    &params![
-                        file.feed,
-                        file.name,
-                        file.sha,
-                        file.size,
-                        now,
-                        file.source_key,
-                        file.origin,
-                        storable_name(file.source_name)
-                    ],
-                )?
-                .map(|r| r.i64(0))
-                .context("INSERT returned no id")?;
-
-            let mut parse_rejected: Vec<(i64, String)> = Vec::new();
-            let mut validation_rejected: Vec<(i64, String)> = Vec::new();
-            let total = match &mut *tx.conn {
-                Conn::Sqlite(c) => {
-                    let mut stmt = c.prepare_cached(SQLITE_INSERT_PASSTHROUGH_RECORD)?;
-                    stream_rows(&mut |line, row| {
-                        #[cfg(test)]
-                        STATEMENTS.with(|n| n.set(n.get() + 1));
-                        match row {
-                            PassthroughLine::Ready { raw, resource_ref } => {
-                                let stored_ref = storable_ref(&resource_ref);
-                                stmt.execute(rusqlite::params![
-                                    file_id,
-                                    file.feed,
-                                    line,
-                                    raw,
-                                    "pending",
-                                    stored_ref,
-                                    Some(0_i64),
-                                    None::<&str>,
-                                    None::<&str>,
-                                    None::<i64>,
-                                    now,
-                                ])?;
-                            }
-                            PassthroughLine::ParseRejected { raw, error } => {
-                                stmt.execute(rusqlite::params![
-                                    file_id,
-                                    file.feed,
-                                    line,
-                                    raw,
-                                    "rejected",
-                                    None::<&str>,
-                                    None::<i64>,
-                                    "parse",
-                                    &error,
-                                    None::<i64>,
-                                    now,
-                                ])?;
-                                parse_rejected.push((c.last_insert_rowid(), error));
-                            }
-                            PassthroughLine::ValidationRejected { raw, error } => {
-                                stmt.execute(rusqlite::params![
-                                    file_id,
-                                    file.feed,
-                                    line,
-                                    raw,
-                                    "rejected",
-                                    None::<&str>,
-                                    None::<i64>,
-                                    "validation",
-                                    &error,
-                                    Some(0_i64),
-                                    now,
-                                ])?;
-                                validation_rejected.push((c.last_insert_rowid(), error));
-                            }
-                        }
-                        Ok(())
-                    })?
-                }
-                Conn::Postgres(_) => {
-                    let flush = |tx: &mut Tx<'_>,
-                                 chunk: &mut Vec<(i64, PassthroughLine)>,
-                                 parse_rej: &mut Vec<(i64, String)>,
-                                 val_rej: &mut Vec<(i64, String)>|
-                     -> Result<()> {
-                        if chunk.is_empty() {
-                            return Ok(());
-                        }
-                        let mut sql = String::from(
-                            "INSERT INTO records (file_id, feed_id, line, raw, status, resource_ref, resource_ref_revision, error_kind, error, transform_revision, updated_at) VALUES ",
-                        );
-                        let mut values: Vec<Param> = Vec::with_capacity(chunk.len() * 11);
-                        let mut by_line: HashMap<i64, Vec<(bool, String)>> = HashMap::new();
-                        for (i, (line, row)) in chunk.drain(..).enumerate() {
-                            if i > 0 {
-                                sql.push_str(", ");
-                            }
-                            sql.push_str(&format!("({})", marks(i * 11 + 1, 11)));
-                            match row {
-                                PassthroughLine::Ready { raw, resource_ref } => {
-                                    let stored_ref = storable_ref(&resource_ref);
-                                    values.extend(params![
-                                        file_id,
-                                        file.feed,
-                                        line,
-                                        raw,
-                                        "pending",
-                                        stored_ref,
-                                        Some(0_i64),
-                                        None::<&str>,
-                                        None::<&str>,
-                                        None::<i64>,
-                                        now
-                                    ]);
-                                }
-                                PassthroughLine::ParseRejected { raw, error } => {
-                                    values.extend(params![
-                                        file_id,
-                                        file.feed,
-                                        line,
-                                        raw,
-                                        "rejected",
-                                        None::<&str>,
-                                        None::<i64>,
-                                        "parse",
-                                        error.as_str(),
-                                        None::<i64>,
-                                        now
-                                    ]);
-                                    by_line.entry(line).or_default().push((true, error));
-                                }
-                                PassthroughLine::ValidationRejected { raw, error } => {
-                                    values.extend(params![
-                                        file_id,
-                                        file.feed,
-                                        line,
-                                        raw,
-                                        "rejected",
-                                        None::<&str>,
-                                        None::<i64>,
-                                        "validation",
-                                        error.as_str(),
-                                        Some(0_i64),
-                                        now
-                                    ]);
-                                    by_line.entry(line).or_default().push((false, error));
-                                }
-                            }
-                        }
-                        sql.push_str(" RETURNING id, line, status");
-                        let mut stored = tx.query(&sql, &values)?;
-                        stored.sort_by_key(|r| r.i64(0));
-                        for r in stored {
-                            if r.string(2) == "rejected"
-                                && let Some(entries) = by_line.get_mut(&r.i64(1))
-                                && !entries.is_empty()
-                            {
-                                let (is_parse, err) = entries.remove(0);
-                                if is_parse {
-                                    parse_rej.push((r.i64(0), err));
-                                } else {
-                                    val_rej.push((r.i64(0), err));
-                                }
-                            }
-                        }
-                        Ok(())
-                    };
-                    let mut chunk = Vec::with_capacity(INSERT_ROWS_PER_STATEMENT);
-                    let total = stream_rows(&mut |line, row| {
-                        chunk.push((line, row));
-                        if chunk.len() >= INSERT_ROWS_PER_STATEMENT {
-                            flush(tx, &mut chunk, &mut parse_rejected, &mut validation_rejected)?;
-                        }
-                        Ok(())
-                    })?;
-                    flush(tx, &mut chunk, &mut parse_rejected, &mut validation_rejected)?;
-                    total
-                }
-            };
-
-            parse_rejected.sort_unstable_by_key(|(id, _)| *id);
-            validation_rejected.sort_unstable_by_key(|(id, _)| *id);
-            tx.insert_events(&[Event::new("load.received", file.feed)
-                .load(file_id)
-                .detail(json!({"name": file.name, "size": file.size, "records": total}))])?;
-            tx.insert_each(&parse_rejected, |(id, reason)| {
-                Event::new("record.rejected", file.feed)
-                    .load(file_id)
-                    .record(*id)
-                    .error_kind("parse")
-                    .reason(reason)
-            })?;
-            tx.insert_each(&validation_rejected, |(id, reason)| {
-                Event::new("record.rejected", file.feed)
-                    .load(file_id)
-                    .record(*id)
-                    .error_kind("validation")
-                    .reason(reason)
-            })?;
-            Ok((Admission::Admitted(file_id), total))
+            Ok(AdmitRead::Stands(Admission::Admitted(file_id)))
         })
     }
 
@@ -2730,7 +2726,8 @@ impl Db {
         feed: &str,
         rows: &[(i64, Value, Option<String>)],
     ) -> Result<()> {
-        self.transaction(|tx| insert_record_rows(tx, file_id, feed, rows).map(drop))
+        let rows: Vec<NewRecord> = rows.iter().map(NewRecord::read).collect();
+        self.transaction(|tx| insert_record_rows(tx, file_id, feed, &rows))
     }
 
     fn work_items(&self, sql: &str, p: &[Param]) -> Result<Vec<WorkItem>> {
@@ -3251,8 +3248,8 @@ impl Db {
     }
 
     /// Opens a submission over every pending record of the given files that no
-    /// submission holds, which move to `submitted` in one statement per file,
-    /// with `submission.opened`. `files` names each file with the number of
+    /// submission holds, which move to `submitted` (in one statement per file;
+    /// in batches on SQLite), with `submission.opened`. `files` names each file with the number of
     /// records its manifest entry was built for; if any file's claim differs
     /// (a record changed meanwhile), nothing is written and `false` comes back,
     /// so the caller builds the submission again from what is pending now.
@@ -3279,11 +3276,28 @@ impl Db {
             )?;
             let mut records = 0;
             for (file_id, expected) in files {
-                let claimed = tx.execute(
-                    "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-                     WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
-                    &params![token, now, file_id, feed],
-                )? as usize;
+                let claimed = if matches!(&*tx.conn, Conn::Sqlite(_)) {
+                    // Each batch starts where the last one ended: looking for
+                    // what is still pending from the first row would read the
+                    // file again every time.
+                    let (mut claimed, mut after) = (0, 0);
+                    loop {
+                        let params = params![token, now, file_id, feed, after];
+                        let taken = tx.query(SQLITE_CLAIM_FILE_BATCH, &params)?;
+                        if taken.is_empty() {
+                            break claimed;
+                        }
+                        claimed += taken.len();
+                        after = taken.iter().map(|r| r.i64(0)).max().unwrap_or(after);
+                    }
+                } else {
+                    tx.execute(
+                        "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
+                         WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending'
+                             AND submission IS NULL",
+                        &params![token, now, file_id, feed],
+                    )? as usize
+                };
                 if claimed != *expected {
                     tx.rollback = true;
                     return Ok(false);
@@ -4458,7 +4472,7 @@ impl Db {
     }
 
     /// The open alerts of source `feed` that only its runner would clear,
-    /// `delivery` (with a rule or without) and `credential`, raised at or
+    /// `delivery` (with a rule or without), `credential` and `spool`, raised at or
     /// before `before`: none while an instance other than `owner` holds the
     /// source's lease, read in the same statement.
     pub fn orphan_alerts(
@@ -4470,7 +4484,7 @@ impl Db {
         Ok(self
             .query(
                 "SELECT id, kind FROM alerts
-                 WHERE feed_id = $1 AND kind IN ('delivery', 'credential') AND cleared_at IS NULL
+                 WHERE feed_id = $1 AND kind IN ('delivery', 'credential', 'spool') AND cleared_at IS NULL
                    AND created_at <= $2
                    AND NOT EXISTS (SELECT 1 FROM source_leases l
                                    WHERE l.feed_id = $1 AND l.owner <> $3 AND l.until >= $4)
@@ -5094,7 +5108,7 @@ impl Db {
     /// since they were raised while open) in one transaction, and adds what went
     /// to the purged tallies `/metrics` counts. Kept at any age: open alerts of a
     /// rule that exists, is enabled and is older than the alert (a SQLite rule id
-    /// may be given again after a rule is deleted), open `credential` alerts, open
+    /// may be given again after a rule is deleted), open `credential` and `spool` alerts, open
     /// `definition` alerts an instance raised (one an earlier version raised
     /// names none, and no start clears it), and the alert with the highest id,
     /// so no alert id is ever given again. Returns how many went.
@@ -5107,7 +5121,7 @@ impl Db {
                     "COALESCE({a}.cleared_at, {a}.created_at) < $1
                      AND {a}.id < (SELECT MAX(id) FROM alerts)
                      AND NOT ({a}.cleared_at IS NULL AND (
-                           {a}.kind = 'credential'
+                           {a}.kind IN ('credential', 'spool')
                            OR ({a}.kind = 'definition' AND {a}.raised_by IS NOT NULL)
                            OR ({a}.kind = 'delivery' AND {a}.rule_id IS NULL)
                            OR EXISTS (SELECT 1 FROM alert_rules r
@@ -5738,6 +5752,181 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- admission by chunks ----------------------------------------------
+
+    fn new_file<'a>(name: &'a str, sha: &'a str) -> NewFile<'a> {
+        NewFile {
+            feed: "src",
+            source_name: "Source",
+            name,
+            sha,
+            size: 10,
+            source_key: None,
+            origin: None,
+        }
+    }
+
+    /// A good row, or a rejected one when `error` says why.
+    fn row(line: i64, error: Option<&str>) -> ReadRow {
+        (line, json!({ "line": line }), error.map(String::from))
+    }
+
+    /// Admits a file whose reader gives `reads` in turn, then the end.
+    fn admit_chunks(
+        db: &Db,
+        file: &NewFile,
+        reads: Vec<std::result::Result<Vec<ReadRow>, String>>,
+    ) -> (Admission, Option<String>) {
+        let mut reads = reads.into_iter();
+        db.admit_file_chunked(file, &mut || Ok(reads.next().transpose()), None)
+            .unwrap()
+    }
+
+    fn count(db: &Db, table: &str) -> i64 {
+        db.query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .unwrap()
+            .unwrap()
+            .i64(0)
+    }
+
+    /// (kind, line of its record, reason, detail).
+    type Logged = (String, Option<i64>, Option<String>, Option<String>);
+
+    /// Every event, oldest first.
+    fn admission_events(db: &Db) -> Vec<Logged> {
+        db.query(
+            "SELECT e.kind, r.line, e.reason, e.detail FROM events e
+             LEFT JOIN records r ON r.id = e.record_id ORDER BY e.id",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.string(0), r.opt_i64(1), r.opt_string(2), r.opt_string(3)))
+        .collect()
+    }
+
+    #[test]
+    fn chunks_are_admitted_as_one_file() {
+        let db = Db::in_memory().unwrap();
+        let (admission, unreadable) = admit_chunks(
+            &db,
+            &new_file("a.ndjson", "sha"),
+            vec![
+                Ok(vec![row(1, None), row(2, Some("first"))]),
+                Ok(vec![]),
+                Ok(vec![row(3, None), row(4, Some("second"))]),
+                Ok(vec![row(5, None)]),
+            ],
+        );
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_eq!(unreadable, None);
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 5);
+        let events = admission_events(&db);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].0, "load.received");
+        let detail: Value = serde_json::from_str(events[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["records"], 5);
+        for (event, line, reason) in [(&events[1], 2, "first"), (&events[2], 4, "second")] {
+            assert_eq!(event.0, "record.rejected");
+            assert_eq!(event.1, Some(line));
+            assert_eq!(event.2.as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_midway_leaves_an_unreadable_file_without_records() {
+        let db = Db::in_memory().unwrap();
+        let (admission, unreadable) = admit_chunks(
+            &db,
+            &new_file("a.ndjson", "sha"),
+            vec![
+                Ok(vec![row(1, None), row(2, Some("bad line"))]),
+                Err("not UTF-8".into()),
+            ],
+        );
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert_eq!(unreadable.as_deref(), Some("not UTF-8"));
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 0);
+        let file = db
+            .query_one("SELECT status, error FROM files", &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.string(0), "unreadable");
+        assert_eq!(file.opt_string(1).as_deref(), Some("not UTF-8"));
+        let events = admission_events(&db);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "load.unreadable");
+    }
+
+    /// Large lines are stored as their text reaches the sink's bytes, long
+    /// before there are enough of them for a statement.
+    #[test]
+    fn large_records_are_stored_by_their_bytes() {
+        let db = Db::in_memory().unwrap();
+        let file = new_file("a.ndjson", "sha");
+        db.transaction(|tx| {
+            let file_id = tx
+                .query_one(
+                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at)
+                     VALUES ('src', 'a.ndjson', 'sha', 10, 'processing', 0) RETURNING id",
+                    &[],
+                )?
+                .map(|r| r.i64(0))
+                .context("INSERT returned no id")?;
+            let mut sink = RecordSink {
+                tx: &mut *tx,
+                file_id,
+                feed: file.feed,
+                rows: Vec::new(),
+                bytes: 0,
+                records: 0,
+            };
+            let stored = |sink: &mut RecordSink| -> Result<i64> {
+                Ok(sink
+                    .tx
+                    .query_one("SELECT COUNT(*) FROM records", &[])?
+                    .context("no count")?
+                    .i64(0))
+            };
+            let large = |line| {
+                NewRecord::read(&(line, json!({ "text": "x".repeat(SINK_BYTES / 4) }), None))
+            };
+            for line in 1..=3 {
+                sink.push(large(line))?;
+            }
+            assert_eq!((sink.rows.len(), stored(&mut sink)?), (3, 0));
+            sink.push(large(4))?;
+            assert_eq!((sink.rows.len(), stored(&mut sink)?), (0, 4));
+            // The count starts again after a flush.
+            sink.push(large(5))?;
+            assert_eq!((sink.rows.len(), stored(&mut sink)?), (1, 4));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn content_already_taken_is_not_read_again() {
+        let db = Db::in_memory().unwrap();
+        let (first, _) = admit_chunks(&db, &new_file("a", "sha"), vec![Ok(vec![row(1, None)])]);
+        let Admission::Admitted(id) = first else {
+            panic!("{first:?}");
+        };
+        let second = db
+            .admit_file_chunked(
+                &new_file("b", "sha"),
+                &mut || panic!("a taken file is not read"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(second, (Admission::AlreadyTaken(id), None));
+        assert_eq!(count(&db, "files"), 1);
+        assert_eq!(count(&db, "records"), 1);
+        assert_eq!(count(&db, "events"), 1);
+    }
 
     #[test]
     fn a_postgres_url_is_recognised_whatever_the_case_of_its_scheme() {
@@ -7190,6 +7379,11 @@ mod tests {
                 &params!["tok", 1000_i64, 1_i64, 0_i64],
             );
             assert_pk_seek(
+                &format!("claim_file_batch ({phase})"),
+                SQLITE_CLAIM_FILE_BATCH,
+                &params!["tok", 1000_i64, 1_i64, "feed", 0_i64],
+            );
+            assert_pk_seek(
                 &format!("settle_sent ({phase})"),
                 &SQLITE_SETTLE_SENT.replace('?', "$"),
                 &params!["[]", 1000_i64, 1_i64, "tok"],
@@ -7238,9 +7432,8 @@ mod tests {
             );
             assert_uses_records_file(
                 &format!("create_submission_for_files ({phase})"),
-                "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-                 WHERE file_id = $3 AND (feed_id || '') = $4 AND status = 'pending' AND submission IS NULL",
-                &params!["tok", 1000_i64, file, "feed"],
+                SQLITE_CLAIM_FILE_BATCH,
+                &params!["tok", 1000_i64, file, "feed", 0_i64],
             );
             // submittable_files fast-exit probe uses records_feed_status* and never scans records.
             let probe_plan: Vec<String> = db
@@ -7370,6 +7563,78 @@ mod tests {
             refs_after[0].fallback_resources.as_deref(),
             Some(r#"[{"resourceType":"Patient","id":"p1"}]"#)
         );
+    }
+
+    #[test]
+    fn a_file_larger_than_a_claim_batch_is_claimed_whole_or_not_at_all() {
+        let db = Db::in_memory().unwrap();
+        let file = db
+            .insert_file(
+                "feed",
+                "Feed",
+                "large.ndjson",
+                "sha-large",
+                1000,
+                "processing",
+                None,
+                Some("s3/large.ndjson"),
+                Some("store"),
+            )
+            .unwrap();
+        let rows: Vec<ReadRow> = (1..=1201)
+            .map(|i| {
+                (
+                    i,
+                    json!({"resourceType": "Patient", "id": format!("p-{i}")}),
+                    None,
+                )
+            })
+            .collect();
+        db.insert_records(file, "feed", &rows).unwrap();
+        db.execute("UPDATE records SET status = 'pending'", &[])
+            .unwrap();
+        let submitted = || {
+            db.query_one(
+                "SELECT COUNT(*) FROM records WHERE status = 'submitted'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .i64(0)
+        };
+
+        // A claim that comes out different undoes every batch.
+        assert!(
+            !db.create_submission_for_files("tok-1", "feed", "sub-1", &json!({}), &[(file, 1200)])
+                .unwrap()
+        );
+        assert_eq!(submitted(), 0);
+
+        let statements = || STATEMENTS.with(std::cell::Cell::get);
+        let before = statements();
+        assert!(
+            db.create_submission_for_files("tok-2", "feed", "sub-2", &json!({}), &[(file, 1201)])
+                .unwrap()
+        );
+        let large = statements() - before;
+        assert_eq!(submitted(), 1201);
+
+        // SQLite takes it in three batches, not in one statement whose former
+        // pages it would hold in memory all at once: two more statements than
+        // a file that fits one batch.
+        if !db.is_postgres() {
+            db.execute(
+                "UPDATE records SET status = 'pending', submission = NULL WHERE id = 1",
+                &[],
+            )
+            .unwrap();
+            let before = statements();
+            assert!(
+                db.create_submission_for_files("tok-3", "feed", "sub-3", &json!({}), &[(file, 1)])
+                    .unwrap()
+            );
+            assert_eq!(large - (statements() - before), 2);
+        }
     }
 
     #[test]

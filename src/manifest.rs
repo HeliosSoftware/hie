@@ -19,7 +19,7 @@ use tokio::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::bulk::{SUBMITTER_SYSTEM, safe_reason, shown};
+use crate::bulk::{Line, Lines, SUBMITTER_SYSTEM, safe_reason, shown};
 use crate::credentials::Credentials;
 use crate::destination::{Destination, Failure};
 
@@ -917,42 +917,21 @@ impl Client {
                 shown(url)
             )));
         }
-        let mut line: Vec<u8> = Vec::new();
-        let too_long = || {
-            StepError::Unreadable(format!(
+        let mut lines = Lines::new(LINE_MAX);
+        let mut give = |line: Line| match line {
+            Line::Text(line) => each(line),
+            Line::TooLong => Err(StepError::Unreadable(format!(
                 "a receipt line at {} is longer than {} bytes",
                 shown(url),
                 LINE_MAX
-            ))
+            ))),
         };
-        loop {
-            let chunk = response.chunk().await.map_err(|e| {
-                StepError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
-            })?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            let mut rest: &[u8] = &chunk;
-            while let Some(end) = rest.iter().position(|b| *b == b'\n') {
-                if line.len() + end > LINE_MAX {
-                    return Err(too_long());
-                }
-                line.extend_from_slice(&rest[..end]);
-                if !line.iter().all(u8::is_ascii_whitespace) {
-                    each(&line)?;
-                }
-                line.clear();
-                rest = &rest[end + 1..];
-            }
-            if line.len() + rest.len() > LINE_MAX {
-                return Err(too_long());
-            }
-            line.extend_from_slice(rest);
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            StepError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
+        })? {
+            lines.push(&chunk, &mut give)?;
         }
-        if !line.iter().all(u8::is_ascii_whitespace) {
-            each(&line)?;
-        }
-        Ok(())
+        lines.end(&mut give)
     }
 }
 

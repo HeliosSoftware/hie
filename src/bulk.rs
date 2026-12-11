@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::credentials::Credentials;
 use crate::destination::Destination;
 use crate::fhir::{self, SendError};
-use crate::manifest::origin;
+use crate::manifest::{LINE_MAX, origin};
 
 /// Whether `path` lies inside `dir`, as the filesystem resolves both (symbolic
 /// links and `..` included). A path that cannot be resolved, because it is missing
@@ -198,8 +198,10 @@ pub enum Poll {
     Done {
         /// `Type/id` of every resource HFS stored.
         references: HashSet<String>,
-        /// What HFS said about the lines it could not store.
-        errors: Vec<String>,
+        /// How many outcomes HFS gave about lines it could not store.
+        errors: usize,
+        /// The first of them.
+        first_error: Option<String>,
     },
 }
 
@@ -512,7 +514,8 @@ impl BulkSubmitter {
     /// every receipt file were read.
     pub async fn poll(&self, status_url: &str) -> Result<Poll, SendError> {
         let mut references = HashSet::new();
-        let mut errors = Vec::new();
+        let mut errors = 0;
+        let mut first_error = None;
         let mut next = Some(status_url.to_string());
         while let Some(url) = next.take() {
             let (response, authorized) = self.get(&url, status_url, "application/json").await?;
@@ -560,10 +563,11 @@ impl BulkSubmitter {
             references.reserve(hinted);
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    self.stream_ndjson_lines(file_url, status_url, |line| {
-                        if let Ok(ReceiptLine {
-                            reference: Some(reference),
-                        }) = serde_json::from_str::<ReceiptLine>(line)
+                    self.lines(file_url, status_url, |line| {
+                        if let Some(line) = line
+                            && let Ok(ReceiptLine {
+                                reference: Some(reference),
+                            }) = serde_json::from_str::<ReceiptLine>(line)
                         {
                             references.insert(reference);
                         }
@@ -573,10 +577,20 @@ impl BulkSubmitter {
             }
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
-                    self.stream_ndjson_lines(file_url, status_url, |line| {
-                        if let Ok(value) = serde_json::from_str::<Value>(line) {
-                            errors.push(fhir::outcome_text(&value));
-                        }
+                    self.lines(file_url, status_url, |line| {
+                        let outcome = match line {
+                            // A line that is not JSON is no outcome.
+                            Some(line) => match serde_json::from_str::<Value>(line) {
+                                Ok(outcome) => Some(outcome),
+                                Err(_) => return,
+                            },
+                            None => None,
+                        };
+                        errors += 1;
+                        first_error.get_or_insert_with(|| match &outcome {
+                            Some(outcome) => fhir::outcome_text(outcome),
+                            None => format!("an outcome longer than {LINE_MAX} bytes"),
+                        });
                     })
                     .await?;
                 }
@@ -589,14 +603,22 @@ impl BulkSubmitter {
                 .and_then(|l| l["url"].as_str())
                 .map(str::to_string);
         }
-        Ok(Poll::Done { references, errors })
+        Ok(Poll::Done {
+            references,
+            errors,
+            first_error,
+        })
     }
 
-    async fn stream_ndjson_lines(
+    /// Reads a receipt file as it arrives, giving each line that is not blank
+    /// to `each` as text: a submission's receipts name every resource, so the
+    /// file is never held whole. A line over `LINE_MAX` is dropped as it
+    /// arrives, and given as `None`.
+    async fn lines(
         &self,
         url: &str,
         status_url: &str,
-        mut on_line: impl FnMut(&str),
+        mut each: impl FnMut(Option<&str>),
     ) -> Result<(), SendError> {
         let mut response = self
             .get(
@@ -610,14 +632,99 @@ impl BulkSubmitter {
             .map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
             })?;
+        let mut each = |line: Option<&str>| {
+            if line.is_none() {
+                tracing::warn!(
+                    "a receipt line at {} is longer than {LINE_MAX} bytes; dropped",
+                    shown(url)
+                );
+            }
+            each(line);
+        };
         let mut splitter = NdjsonChunkSplitter::default();
         while let Some(chunk) = response.chunk().await.map_err(|e| {
             SendError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
         })? {
-            splitter.push(&chunk, &mut on_line);
+            splitter.push(&chunk, &mut each);
         }
-        splitter.finish(&mut on_line);
+        splitter.finish(&mut each);
         Ok(())
+    }
+}
+
+/// One line `Lines` cuts.
+pub(crate) enum Line<'a> {
+    /// A line that is not blank, without its line feed.
+    Text(&'a [u8]),
+    /// A line longer than the maximum, told as soon as it is, once: the rest
+    /// of it is dropped as it arrives.
+    TooLong,
+}
+
+/// Cuts a stream of bytes into lines, holding only the unfinished one, and
+/// that only up to a maximum. Blank lines are skipped.
+pub(crate) struct Lines {
+    line: Vec<u8>,
+    max: usize,
+    /// Within a line already told as too long.
+    dropping: bool,
+}
+
+impl Lines {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            line: Vec::new(),
+            max,
+            dropping: false,
+        }
+    }
+
+    /// Gives `each` every line `chunk` finishes, and any line it makes too
+    /// long. Stops at the first error `each` returns.
+    pub(crate) fn push<E>(
+        &mut self,
+        mut chunk: &[u8],
+        each: &mut impl FnMut(Line) -> Result<(), E>,
+    ) -> Result<(), E> {
+        loop {
+            let end = chunk.iter().position(|b| *b == b'\n');
+            let piece = &chunk[..end.unwrap_or(chunk.len())];
+            if !self.dropping {
+                if self.line.len() + piece.len() > self.max {
+                    self.line.clear();
+                    self.dropping = true;
+                    each(Line::TooLong)?;
+                } else {
+                    self.line.extend_from_slice(piece);
+                }
+            }
+            let Some(end) = end else {
+                return Ok(());
+            };
+            if !std::mem::take(&mut self.dropping) {
+                self.emit(each)?;
+            }
+            chunk = &chunk[end + 1..];
+        }
+    }
+
+    /// The last line, when no line feed ended it.
+    pub(crate) fn end<E>(mut self, each: &mut impl FnMut(Line) -> Result<(), E>) -> Result<(), E> {
+        if self.dropping {
+            return Ok(());
+        }
+        self.emit(each)
+    }
+
+    fn emit<E>(&mut self, each: &mut impl FnMut(Line) -> Result<(), E>) -> Result<(), E> {
+        let blank = self.line.iter().all(u8::is_ascii_whitespace);
+        let told = if blank {
+            Ok(())
+        } else {
+            each(Line::Text(&self.line))
+        };
+        self.line.clear();
+        told
     }
 }
 
@@ -686,58 +793,54 @@ impl<'de> serde::Deserialize<'de> for ReceiptLine {
 }
 
 /// Splits arbitrarily chunked HTTP response bytes into non-empty NDJSON lines
-/// without buffering the whole receipt file in memory.
+/// without buffering the whole receipt file in memory: the lines `Lines` cuts
+/// (at most `LINE_MAX` bytes), as text, without a carriage return before the
+/// line feed or a byte-order mark before the first. A line too long is given
+/// as `None`.
 struct NdjsonChunkSplitter {
-    pending: Vec<u8>,
+    lines: Lines,
     first_line: bool,
 }
 
 impl Default for NdjsonChunkSplitter {
     fn default() -> Self {
         Self {
-            pending: Vec::new(),
+            lines: Lines::new(LINE_MAX),
             first_line: true,
         }
     }
 }
 
 impl NdjsonChunkSplitter {
-    fn push(&mut self, mut rest: &[u8], on_line: &mut impl FnMut(&str)) {
-        while let Some(nl) = rest.iter().position(|&b| b == b'\n') {
-            if self.pending.is_empty() {
-                self.emit(&rest[..nl], on_line);
-            } else {
-                self.pending.extend_from_slice(&rest[..nl]);
-                let line = std::mem::take(&mut self.pending);
-                self.emit(&line, on_line);
-                self.pending = line;
-                self.pending.clear();
-            }
-            rest = &rest[nl + 1..];
-        }
-        if !rest.is_empty() {
-            self.pending.extend_from_slice(rest);
-        }
+    fn push(&mut self, rest: &[u8], on_line: &mut impl FnMut(Option<&str>)) {
+        let first_line = &mut self.first_line;
+        let _ = self.lines.push(rest, &mut |line| {
+            Self::emit(first_line, line, on_line);
+            Ok::<(), std::convert::Infallible>(())
+        });
     }
 
-    fn finish(&mut self, on_line: &mut impl FnMut(&str)) {
-        if !self.pending.is_empty() {
-            let line = std::mem::take(&mut self.pending);
-            self.emit(&line, on_line);
-            self.pending = line;
-            self.pending.clear();
-        }
+    fn finish(self, on_line: &mut impl FnMut(Option<&str>)) {
+        let mut first_line = self.first_line;
+        let _ = self.lines.end(&mut |line| {
+            Self::emit(&mut first_line, line, on_line);
+            Ok::<(), std::convert::Infallible>(())
+        });
     }
 
-    fn emit(&mut self, raw: &[u8], on_line: &mut impl FnMut(&str)) {
+    fn emit(first_line: &mut bool, line: Line, on_line: &mut impl FnMut(Option<&str>)) {
+        let first = std::mem::take(first_line);
+        let Line::Text(raw) = line else {
+            on_line(None);
+            return;
+        };
         let mut slice = raw.strip_suffix(b"\r").unwrap_or(raw);
-        if self.first_line {
-            self.first_line = false;
+        if first {
             slice = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
         }
         let text = String::from_utf8_lossy(slice);
         if !text.trim().is_empty() {
-            on_line(&text);
+            on_line(Some(&text));
         }
     }
 }
@@ -818,6 +921,92 @@ mod tests {
             status
         ));
         assert!(!token_goes_to("/receipts/1", base, status));
+    }
+
+    /// Every line of `file` cut by `Lines` (at most 8 bytes) from pieces of
+    /// `size` bytes; `None` for one too long.
+    fn cut(file: &[u8], size: usize) -> Vec<Option<Vec<u8>>> {
+        let mut got = Vec::new();
+        let mut each = |line: Line| -> Result<(), ()> {
+            got.push(match line {
+                Line::Text(text) => Some(text.to_vec()),
+                Line::TooLong => None,
+            });
+            Ok(())
+        };
+        let mut lines = Lines::new(8);
+        for piece in file.chunks(size) {
+            lines.push(piece, &mut each).unwrap();
+        }
+        lines.end(&mut each).unwrap();
+        got
+    }
+
+    #[test]
+    fn receipt_lines_are_the_same_however_the_bytes_arrive() {
+        let file = b"{\"a\":1}\r\n\n \r\n{\"b\":2}\n123456789\n12345678\n123456789last\nend";
+        for size in 1..=file.len() {
+            let line = |text: &[u8]| Some(text.to_vec());
+            assert_eq!(
+                cut(file, size),
+                [
+                    line(b"{\"a\":1}\r"),
+                    line(b"{\"b\":2}"),
+                    None,
+                    line(b"12345678"),
+                    None,
+                    line(b"end"),
+                ],
+                "in pieces of {size}"
+            );
+        }
+        // Told once, as soon as it is too long, even with no line feed after it.
+        assert_eq!(cut(&[b'x'; 100], 3), [None]);
+        // An error from `each` stops the cut.
+        let mut told = 0;
+        let stopped = Lines::new(8).push(b"a\nb\nc\n", &mut |_| {
+            told += 1;
+            Err("stop")
+        });
+        assert_eq!((stopped, told), (Err("stop"), 1));
+    }
+
+    /// A receipt line too long to read does not hold the submission back: it
+    /// is dropped, and counts as an error in an outcome file.
+    #[tokio::test]
+    async fn a_receipt_line_over_the_limit_is_dropped() {
+        use axum::routing::get;
+        let long = format!("{{\"reference\":\"Patient/{}\"}}", "x".repeat(LINE_MAX));
+        let output = format!("{long}\n{{\"reference\":\"Patient/a\"}}\n");
+        let outcome = format!(
+            "{long}\n{{\"resourceType\":\"OperationOutcome\",\"issue\":[{{\"diagnostics\":\"bad\"}}]}}\n"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let manifest = json!({
+            "output": [{"url": format!("{base}/output")}],
+            "outcome": [{"url": format!("{base}/outcome")}],
+        });
+        let app = axum::Router::new()
+            .route("/status", get(move || async move { axum::Json(manifest) }))
+            .route("/output", get(move || async move { output }))
+            .route("/outcome", get(move || async move { outcome }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let bulk = BulkSubmitter::new(&base, "http://engine.test");
+        let polled = bulk.poll(&format!("{base}/status")).await.unwrap();
+        let Poll::Done {
+            references,
+            errors,
+            first_error,
+        } = polled
+        else {
+            panic!("{polled:?}");
+        };
+        assert_eq!(references, HashSet::from(["Patient/a".to_string()]));
+        assert_eq!(errors, 2);
+        let first_error = first_error.unwrap();
+        assert!(first_error.contains("longer than"), "{first_error}");
     }
 
     /// A server that answers every request with `answer`, then closes.
@@ -1044,7 +1233,7 @@ mod tests {
             for chunk in body.as_bytes().chunks(chunk_size) {
                 splitter.push(chunk, &mut |line| {
                     if let Ok(ReceiptLine { reference: Some(r) }) =
-                        serde_json::from_str::<ReceiptLine>(line)
+                        serde_json::from_str::<ReceiptLine>(line.unwrap())
                     {
                         refs.push(r);
                     }
@@ -1052,7 +1241,7 @@ mod tests {
             }
             splitter.finish(&mut |line| {
                 if let Ok(ReceiptLine { reference: Some(r) }) =
-                    serde_json::from_str::<ReceiptLine>(line)
+                    serde_json::from_str::<ReceiptLine>(line.unwrap())
                 {
                     refs.push(r);
                 }

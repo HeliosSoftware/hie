@@ -2888,11 +2888,15 @@ async fn streaming_receipt_poll_handles_fragmented_http_chunks() {
 
     let bulk = hie::bulk::BulkSubmitter::new(&base, "http://hie");
     match bulk.poll(&format!("{base}/status")).await.unwrap() {
-        hie::bulk::Poll::Done { references, errors } => {
+        hie::bulk::Poll::Done {
+            references,
+            errors,
+            first_error,
+        } => {
             assert_eq!(references.len(), 2);
             assert!(references.contains("Patient/p-1"));
             assert!(references.contains("Observation/obs-\u{00E9}"));
-            assert_eq!(errors, ["bad id"]);
+            assert_eq!((errors, first_error.as_deref()), (1, Some("bad id")));
         }
         hie::bulk::Poll::InProgress => panic!("expected Done"),
     }

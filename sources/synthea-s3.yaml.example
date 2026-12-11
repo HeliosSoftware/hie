@@ -13,6 +13,7 @@ source:
   pattern: "*.ndjson"
   poll_seconds: 30
   archive_prefix: synthea-processed
+  # max_whole_object_mib: 512         # most read into memory whole (not UTF-8 NDJSON)
 format: ndjson
 transform: transforms/fhir_passthrough.py
 delivery:
