@@ -96,11 +96,24 @@ fn zip_entries(reader: impl Read + Seek, limit: u64) -> Result<Vec<(String, Vec<
             .read_to_end(&mut data)?;
         left = left
             .checked_sub(data.len() as u64)
-            .with_context(|| format!("its files unpack to {}", over_limit(limit)))?;
+            .ok_or(ZipOverLimit(limit))?;
         out.push((path, data));
     }
     Ok(out)
 }
+
+/// A zip whose files unpack to more than the source's limit: refused for its
+/// size, so taken again once the limit is raised.
+#[derive(Debug)]
+struct ZipOverLimit(u64);
+
+impl std::fmt::Display for ZipOverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "its files unpack to {}", over_limit(self.0))
+    }
+}
+
+impl std::error::Error for ZipOverLimit {}
 
 fn over_limit(limit: u64) -> String {
     format!(
@@ -735,6 +748,17 @@ impl FeedRunner {
                 done.insert(key);
                 continue;
             }
+            // Refused for its size under a limit this large, it stays where it
+            // is and is not downloaded again; a raised limit takes it.
+            if let Some(mib) = self.whole_limit_mib()
+                && self
+                    .db
+                    .refused_for_size(&self.feed.id, &name, size, mib)
+                    .map_err(|e| ScanError(Taking, e))?
+            {
+                done.insert(key);
+                continue;
+            }
             // Under the lease, it is renewed before each download: a pass over
             // large objects outlives it, and another instance would take the
             // source and download the same ones. One that took it stops here.
@@ -868,12 +892,18 @@ impl FeedRunner {
     /// The most of an object of this source that is read into memory as a whole.
     /// Only object stores have a limit.
     fn whole_limit(&self) -> u64 {
+        self.whole_limit_mib()
+            .map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20))
+    }
+
+    /// `whole_limit` as the definition gives it; `None` for a source without one.
+    fn whole_limit_mib(&self) -> Option<u64> {
         match &self.feed.source {
             SourceConfig::S3 {
                 max_whole_object_mib,
                 ..
-            } => max_whole_object_mib.saturating_mul(1 << 20),
-            _ => u64::MAX,
+            } => Some(*max_whole_object_mib),
+            _ => None,
         }
     }
 
@@ -1009,6 +1039,11 @@ impl FeedRunner {
             return Ok(());
         }
         if keep && readable {
+            return Ok(());
+        }
+        // Refused for its size: it stays at its source, to be taken when the
+        // limit is raised.
+        if !readable && self.db.is_refused_for_size(file_id)? {
             return Ok(());
         }
         let archived = self
@@ -1150,6 +1185,22 @@ impl FeedRunner {
         }
     }
 
+    /// Records a file refused for its size under `mib`, with nothing for HFS to
+    /// read: it is left at its source.
+    fn refuse(&self, file: &NewFile, why: &str, mib: u64) -> Result<Admission> {
+        let file = NewFile {
+            source_key: None,
+            origin: None,
+            ..*file
+        };
+        let same = self.same_reader(file.name);
+        let admission = self.db.admit_refused(&file, why, mib, same.as_deref())?;
+        if let Admission::Admitted(_) = admission {
+            self.alert_unreadable(file.name, why)?;
+        }
+        Ok(admission)
+    }
+
     /// `admit` for an object on disk: UTF-8 NDJSON is streamed, anything else is
     /// read whole, within the source's limit.
     fn admit_on_disk(
@@ -1177,10 +1228,11 @@ impl FeedRunner {
         if reader.is_none() {
             return self.admit(file, self.read(file.name, &[]));
         }
-        let limit = self.whole_limit();
-        if file.size > limit {
-            let why = anyhow::anyhow!("the object is {}", over_limit(limit));
-            return self.admit(file, Err(why));
+        if let Some(mib) = self.whole_limit_mib()
+            && file.size > self.whole_limit()
+        {
+            let why = format!("the object is {}", over_limit(self.whole_limit()));
+            return Ok((self.refuse(file, &why, mib)?, false));
         }
         let mut bytes = Vec::with_capacity(file.size as usize);
         disk.rewound()?
@@ -1408,9 +1460,6 @@ impl FeedRunner {
             Body::Memory(bytes) => (None, bytes),
             Body::Disk(disk, _) => (Some((disk.rewound()?, disk)), Vec::new()),
         };
-        let container = self
-            .db
-            .insert_container(feed, &self.feed.name, name, sha, size)?;
         let wanted = match self.feed.format {
             Format::Csv => &["csv"][..],
             Format::Ndjson => &["ndjson", "jsonl"][..],
@@ -1420,13 +1469,37 @@ impl FeedRunner {
             Format::Fhir => &[][..],
         };
         let limit = self.whole_limit();
-        let entries = match tokio::task::spawn_blocking(move || match spooled {
+        let entries = tokio::task::spawn_blocking(move || match spooled {
             // `_disk` is held so a spooled zip stays until it is read.
             Some((reader, _disk)) => zip_entries(BufReader::new(reader), limit),
             None => zip_entries(std::io::Cursor::new(bytes), limit),
         })
-        .await?
+        .await?;
+        // Too large: refused as a loose object is, and left at its source.
+        if let Some(mib) = self.whole_limit_mib()
+            && let Err(e) = &entries
+            && e.is::<ZipOverLimit>()
         {
+            let file = NewFile {
+                feed,
+                source_name: &self.feed.name,
+                name,
+                sha,
+                size,
+                source_key: None,
+                origin: None,
+            };
+            return match self.refuse(&file, &format!("{e:#}"), mib)? {
+                Admission::Admitted(_) => Ok(()),
+                Admission::AlreadyTaken(original) => {
+                    self.duplicate(key, name, sha, size, original).await
+                }
+            };
+        }
+        let container = self
+            .db
+            .insert_container(feed, &self.feed.name, name, sha, size)?;
+        let entries = match entries {
             Ok(entries) => entries,
             Err(e) => {
                 self.db.fail_file(container, &format!("{e:#}"))?;
