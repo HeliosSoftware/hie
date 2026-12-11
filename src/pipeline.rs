@@ -958,7 +958,7 @@ impl FeedRunner {
             SourceConfig::S3 {
                 max_whole_object_mib,
                 ..
-            } => Some(*max_whole_object_mib),
+            } => Some((*max_whole_object_mib).min(i64::MAX as u64)),
             _ => None,
         }
     }
