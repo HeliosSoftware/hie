@@ -186,6 +186,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("files", "archived", "INTEGER NOT NULL DEFAULT 0"),
     ("files", "origin", "TEXT"),
     ("files", "source_name", "TEXT"),
+    // The `max_whole_object_mib` in force when the object was refused for its
+    // size; null on every other file.
+    ("files", "refused_over_mib", "INTEGER"),
     // The failing rows (rejected, not `filtered`) of the file's last finish: a
     // load's alert is raised again only when more rows fail than that.
     // `rejected_reported` counted filtered rows too; it is kept up to date for
@@ -596,8 +599,8 @@ fn storable_ref(reference: &str) -> Option<&str> {
 /// only the first, unless a predicate on their names is to pick one.
 fn taken_sql(same: Option<&dyn Fn(&str) -> bool>) -> String {
     // A manifest load's hash is of its URL or manifest, never content a
-    // file source took.
-    let sql = "SELECT id, name FROM files WHERE feed_id = $1 AND sha256 = $2 AND status <> 'duplicate' AND manifest IS NULL ORDER BY id";
+    // file source took. An object refused for its size was not taken either.
+    let sql = "SELECT id, name FROM files WHERE feed_id = $1 AND sha256 = $2 AND status <> 'duplicate' AND manifest IS NULL AND refused_over_mib IS NULL ORDER BY id";
     match same {
         Some(_) => sql.to_string(),
         None => format!("{sql} LIMIT 1"),
@@ -2125,10 +2128,53 @@ impl Db {
     pub fn has_file(&self, feed: &str, name: &str, size: u64) -> Result<bool> {
         Ok(self
             .query_one(
-                "SELECT 1 FROM files WHERE feed_id = $1 AND name = $2 AND size = $3 AND status <> 'duplicate' AND manifest IS NULL LIMIT 1",
+                "SELECT 1 FROM files WHERE feed_id = $1 AND name = $2 AND size = $3 AND status <> 'duplicate' AND manifest IS NULL AND refused_over_mib IS NULL LIMIT 1",
                 &params![feed, name, size],
             )?
             .is_some())
+    }
+
+    /// Whether a file of this name and size was refused for its size under a
+    /// limit of at least `limit_mib`: it is not downloaded again until the
+    /// limit is raised.
+    pub fn refused_for_size(
+        &self,
+        feed: &str,
+        name: &str,
+        size: u64,
+        limit_mib: u64,
+    ) -> Result<bool> {
+        Ok(self
+            .query_one(
+                "SELECT 1 FROM files WHERE feed_id = $1 AND name = $2 AND size = $3 AND refused_over_mib >= $4 LIMIT 1",
+                &params![feed, name, size, limit_mib],
+            )?
+            .is_some())
+    }
+
+    /// Whether this file was refused for its size.
+    pub fn is_refused_for_size(&self, file_id: i64) -> Result<bool> {
+        Ok(self
+            .query_one(
+                "SELECT 1 FROM files WHERE id = $1 AND refused_over_mib IS NOT NULL",
+                &params![file_id],
+            )?
+            .is_some())
+    }
+
+    /// Records a file refused for its size under `limit_mib`, as unreadable, in
+    /// one transaction: it never counts as taken (see `refused_for_size`).
+    pub fn admit_refused(
+        &self,
+        file: &NewFile,
+        reason: &str,
+        limit_mib: u64,
+        same: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Admission> {
+        match self.admit_read(file, Err((reason, Some(limit_mib))), same)? {
+            AdmitRead::Stands(admission) => Ok(admission),
+            AdmitRead::Failed(reason) => Err(anyhow::anyhow!(reason)),
+        }
     }
 
     /// The first file of the source that took this content (not as a
@@ -2327,7 +2373,7 @@ impl Db {
                 }),
                 same,
             )?,
-            Err(reason) => self.admit_read(file, Err(reason), same)?,
+            Err(reason) => self.admit_read(file, Err((reason, None)), same)?,
         };
         match done {
             AdmitRead::Stands(admission) => Ok(admission),
@@ -2418,7 +2464,7 @@ impl Db {
     fn admit_read(
         &self,
         file: &NewFile,
-        read: std::result::Result<Fill<'_>, &str>,
+        read: std::result::Result<Fill<'_>, (&str, Option<u64>)>,
         same: Option<&dyn Fn(&str) -> bool>,
     ) -> Result<AdmitRead> {
         self.transaction(|tx| {
@@ -2434,14 +2480,14 @@ impl Db {
                 return Ok(AdmitRead::Stands(Admission::AlreadyTaken(original)));
             }
             let now = now_ms();
-            let (status, finished_at, error) = match &read {
-                Ok(_) => ("processing", None, None),
-                Err(reason) => ("unreadable", Some(now), Some(*reason)),
+            let (status, finished_at, error, refused_over_mib) = match &read {
+                Ok(_) => ("processing", None, None, None),
+                Err((reason, limit)) => ("unreadable", Some(now), Some(*reason), *limit),
             };
             let file_id = tx
                 .query_one(
-                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at, finished_at, error, source_key, origin, source_name)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+                    "INSERT INTO files (feed_id, name, sha256, size, status, received_at, finished_at, error, source_key, origin, source_name, refused_over_mib)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
                     &params![
                         file.feed,
                         file.name,
@@ -2453,7 +2499,8 @@ impl Db {
                         error,
                         file.source_key,
                         file.origin,
-                        storable_name(file.source_name)
+                        storable_name(file.source_name),
+                        refused_over_mib
                     ],
                 )?
                 .map(|r| r.i64(0))
@@ -2505,7 +2552,7 @@ impl Db {
                         }
                     }
                 }
-                Err(reason) => tx.insert_events(&[Event::new("load.unreadable", file.feed)
+                Err((reason, _)) => tx.insert_events(&[Event::new("load.unreadable", file.feed)
                     .load(file_id)
                     .reason(reason)
                     .detail(json!({"name": file.name, "size": file.size}))])?,

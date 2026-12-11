@@ -166,6 +166,17 @@ fn receiving_runner_with(
     members: &str,
     delivery: &str,
 ) -> FeedRunner {
+    let source = ObjectSource::new(store, "in", "in/processed", "*", Duration::ZERO);
+    runner_over(source, db, bulk_dir, members, delivery)
+}
+
+fn runner_over(
+    source: ObjectSource,
+    db: Arc<Db>,
+    bulk_dir: &std::path::Path,
+    members: &str,
+    delivery: &str,
+) -> FeedRunner {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let transform = repo.join("transforms/fhir_passthrough.py");
     let feed: hie::config::FeedConfig = serde_yaml::from_str(&format!(
@@ -173,13 +184,7 @@ fn receiving_runner_with(
         transform.display().to_string().replace('\\', "/")
     ))
     .unwrap();
-    let source = Source::Object(ObjectSource::new(
-        store,
-        "in",
-        "in/processed",
-        "*",
-        Duration::ZERO,
-    ));
+    let source = Source::Object(source);
     let nowhere = "http://127.0.0.1:1";
     FeedRunner::with_source(
         feed,
@@ -411,6 +416,66 @@ async fn a_zip_that_unpacks_over_the_limit_is_refused() {
     assert_eq!(rows(&db, "SELECT id FROM records").len(), 0);
     let alerts = rows(&db, "SELECT kind FROM alerts");
     assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+}
+
+/// An object refused for its size stays in the bucket, is not downloaded again,
+/// and is taken once the limit is raised: a loose object and a zip, from a
+/// bucket the engine moves things in and from a read-only one.
+#[tokio::test]
+async fn an_object_refused_for_its_size_is_taken_once_the_limit_is_raised() {
+    let utf8 = many_patients().repeat(6);
+    let utf16: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(utf8.iter().flat_map(|b| [*b, 0]))
+        .collect();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("a.ndjson", options).unwrap();
+    std::io::Write::write_all(&mut zip, &utf8).unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+
+    for (key, body) in [("in/whole.ndjson", utf16), ("in/drop.zip", zip)] {
+        for read_only in [false, true] {
+            let case = format!("{key}, read only: {read_only}");
+            let store = Arc::new(On::default());
+            put(&store.inner, key, body.clone()).await;
+            let db = Arc::new(Db::in_memory().unwrap());
+            let bulk = tempfile::tempdir().unwrap();
+            let runner = |mib: u64| {
+                let source =
+                    ObjectSource::new(store.clone(), "in", "in/processed", "*", Duration::ZERO)
+                        .read_only(read_only);
+                let limit = format!("  max_whole_object_mib: {mib}\n");
+                runner_over(source, db.clone(), bulk.path(), &limit, SOURCE_OBJECTS)
+            };
+
+            let limited = runner(1);
+            let _ = limited.tick().await;
+            let _ = limited.tick().await;
+
+            let files = rows(&db, "SELECT status, error FROM files");
+            assert_eq!(files.len(), 1, "{case}: {files:?}");
+            assert_eq!(files[0]["status"], "unreadable", "{case}");
+            let error = files[0]["error"].as_str().unwrap();
+            assert!(error.contains("max_whole_object_mib"), "{case}: {error}");
+            assert_eq!(*store.got.lock().unwrap(), [key], "{case}");
+            assert!(
+                store.inner.head(&ObjectPath::from(key)).await.is_ok(),
+                "{case}: the object stays"
+            );
+            let alerts = rows(&db, "SELECT kind FROM alerts");
+            assert!(alerts.iter().any(|a| a["kind"] == "unreadable_file"));
+
+            let _ = runner(8).tick().await;
+
+            assert!(
+                !rows(&db, "SELECT id FROM records").is_empty(),
+                "{case}: not taken"
+            );
+            let duplicates = rows(&db, "SELECT id FROM files WHERE status = 'duplicate'");
+            assert!(duplicates.is_empty(), "{case}");
+        }
+    }
 }
 
 /// What an `On` store does before a read, with the key read.
