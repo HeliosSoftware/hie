@@ -73,12 +73,26 @@ pub enum Fetched {
     InPlace(InPlace),
 }
 
-/// The body could not be written to the spool directory: a local failure, not
-/// the store's. It keeps no `source` (no `io::Error`), so that `scan()` never
-/// takes a local "not found" or "permission denied" for the store refusing the
-/// object or the object having vanished.
+/// An object's body could not be written to the spool directory, or the copy of
+/// it HFS is handed to the bulk directory: a local failure, not the store's. It
+/// keeps no `source` (no `io::Error`), so that `scan()` never takes a local
+/// "not found" or "permission denied" for the store refusing the object or the
+/// object having vanished.
 #[derive(Debug)]
 pub struct SpoolError(pub(crate) String);
+
+impl SpoolError {
+    /// `what` failed with `e`. The text reaches the alert, so it names no local
+    /// path: a temporary file's error carries one in its payload, of which only
+    /// the kind is kept.
+    pub(crate) fn new(what: impl std::fmt::Display, e: &std::io::Error) -> Self {
+        let cause = match e.get_ref() {
+            Some(_) => e.kind().to_string(),
+            None => e.to_string(),
+        };
+        SpoolError(format!("{what}: {cause}"))
+    }
+}
 
 impl std::fmt::Display for SpoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1125,13 +1139,7 @@ impl ObjectSource {
         tracing::info!(key, size = got.meta.size, "downloading object");
         let spooling = |e: std::io::Error| {
             tracing::warn!(key, dir = %spool_dir.display(), "cannot write to the spool: {e}");
-            // This text reaches the alert, so it names no local path; a
-            // temporary file's error carries one in its payload.
-            let cause = match e.get_ref() {
-                Some(_) => e.kind().to_string(),
-                None => e.to_string(),
-            };
-            SpoolError(format!("spooling {key}: {cause}"))
+            SpoolError::new(format_args!("spooling {key}"), &e)
         };
         std::fs::create_dir_all(spool_dir).map_err(spooling)?;
         // No name that outlives the process: unlinked on Unix, delete-on-close

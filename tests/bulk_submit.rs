@@ -465,8 +465,28 @@ async fn a_marked_or_utf16_drop_is_handed_over_as_plain_utf8() {
     }
     std::fs::write(inbox.join("wide.ndjson"), &wide).unwrap();
 
+    // No copy can be written (a file where they go): both stay in the folder,
+    // and an alert names the first, not where it lies.
+    let blocked = root.join("data/bulk/handover");
+    std::fs::create_dir_all(root.join("data/bulk")).unwrap();
+    std::fs::write(&blocked, "in the way").unwrap();
+    let open = "SELECT message FROM alerts WHERE kind = 'spool' AND cleared_at IS NULL";
+    let _ = runner.tick().await;
+    assert!(inbox.join("marked.ndjson").exists());
+    assert!(inbox.join("wide.ndjson").exists());
+    let alerts = db.query_json(open, []).unwrap();
+    assert_eq!(alerts.len(), 1);
+    let message = alerts[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Exports: handing over marked.ndjson: "),
+        "{message}"
+    );
+    assert!(!message.contains(&*root.to_string_lossy()), "{message}");
+    std::fs::remove_file(&blocked).unwrap();
+
     // Pass 1: both are read, archived at once, and handed over as copies.
     runner.tick().await.unwrap();
+    assert!(db.query_json(open, []).unwrap().is_empty());
     assert_eq!(db.feed_counts("exports").unwrap()["submitted"], 3);
     assert!(!inbox.join("marked.ndjson").exists());
     assert!(!inbox.join("wide.ndjson").exists());

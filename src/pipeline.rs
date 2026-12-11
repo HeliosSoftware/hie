@@ -59,6 +59,38 @@ impl OnDisk {
     }
 }
 
+/// A writer that keeps the error a write failed with, so that it is told apart
+/// from one reading what is being written (`std::io::copy` returns both alike).
+struct Tracked<W> {
+    inner: W,
+    failed: Option<std::io::Error>,
+}
+
+impl<W: std::io::Write> Tracked<W> {
+    fn keep<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+        result.map_err(|e| {
+            let kind = e.kind();
+            // An interrupted write is tried again by the caller.
+            if kind != std::io::ErrorKind::Interrupted {
+                self.failed = Some(e);
+            }
+            kind.into()
+        })
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Tracked<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf);
+        self.keep(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let flushed = self.inner.flush();
+        self.keep(flushed)
+    }
+}
+
 /// Removes what is left in a source's spool directory: the system removes a
 /// spool file when its process dies, but not when the machine goes down at once.
 /// The directory itself stays, so a download starting in it cannot lose it.
@@ -710,7 +742,8 @@ impl FeedRunner {
         let mut done = HashSet::new();
         // The first object this pass could not fetch.
         let mut unfetched = None;
-        // The first one whose body could not be written to disk.
+        // The first one whose body, or the copy of it to hand over, could not
+        // be written to disk.
         let mut unspooled = None;
         // The smallest size, known from the listing, of an object that could
         // not be written to disk: one at least as large is not tried again.
@@ -789,11 +822,7 @@ impl FeedRunner {
                 // The local disk, not the store: a smaller object may still
                 // fit, so the pass goes on, and fails at the end.
                 Err(e) if e.downcast_ref::<SpoolError>().is_some() => {
-                    tracing::warn!(feed = %self.feed.id, key, "object not taken, will retry: {e:#}");
-                    unspooled.get_or_insert(e);
-                    if size > 0 {
-                        too_large = Some(too_large.map_or(size, |failed| failed.min(size)));
-                    }
+                    self.leave_unwritten(&key, size, e, &mut unspooled, &mut too_large);
                     continue;
                 }
                 // Announced, then gone before this pass reached it: nothing to take.
@@ -818,23 +847,32 @@ impl FeedRunner {
                     break;
                 }
             };
-            self.ingest(fetched)
-                .await
-                .map_err(|e| ScanError(Taking, e))?;
-            done.insert(key);
+            match self.ingest(fetched).await {
+                Ok(()) => {
+                    done.insert(key);
+                }
+                // The copy to hand over did not fit: as for the body above.
+                // Nothing of the object was stored.
+                Err(e) if e.downcast_ref::<SpoolError>().is_some() => {
+                    self.leave_unwritten(&key, size, e, &mut unspooled, &mut too_large);
+                }
+                Err(e) => return Err(ScanError(Taking, e)),
+            }
         }
         // A message is deleted only once every object it announced was dealt with;
         // any message left in the queue (that of an object this pass could not
         // fetch, every message of a pass that failed before this) comes back.
         let settled = source.settle_notifications(&notifications, &done).await;
-        // Only a listing of the whole bucket, every object in it dealt with,
+        // Only a listing of the whole bucket or folder, every object in it dealt with,
         // shows that no object waits for the disk any more (taken, or gone).
         // A pass that reads the queue sees only what it announced: the
         // message of the object that did not fit is invisible meanwhile. With
         // a queue, the alert therefore clears at the next full listing
         // (`relist_seconds`).
-        let cleared =
-            matches!(*source, Source::Object(_)) && notifications.listed() && whole && !stopped;
+        let cleared = matches!(*source, Source::Object(_) | Source::Folder(_))
+            && notifications.listed()
+            && whole
+            && !stopped;
         self.spool_state(unspooled.as_ref(), cleared)
             .map_err(|e| ScanError(Taking, e))?;
         if stopped {
@@ -863,9 +901,27 @@ impl FeedRunner {
             .map_err(|e| ScanError(Notifications, e))
     }
 
+    /// Notes an object left for a later pass because the local disk would not
+    /// take it: the first failure is the one reported, and `too_large` keeps
+    /// the smallest listed size that failed.
+    fn leave_unwritten(
+        &self,
+        key: &str,
+        size: u64,
+        e: anyhow::Error,
+        unspooled: &mut Option<anyhow::Error>,
+        too_large: &mut Option<u64>,
+    ) {
+        tracing::warn!(feed = %self.feed.id, key, "object not taken, will retry: {e:#}");
+        unspooled.get_or_insert(e);
+        if size > 0 {
+            *too_large = Some(too_large.map_or(size, |failed| failed.min(size)));
+        }
+    }
+
     /// Opens a `spool` alert when a pass could not write an object to disk, and
     /// clears it once a pass with no such failure has `cleared` it: it listed
-    /// the whole bucket and dealt with every object in it.
+    /// the whole bucket or folder and dealt with every object in it.
     fn spool_state(&self, failure: Option<&anyhow::Error>, cleared: bool) -> Result<()> {
         let feed = &self.feed.id;
         match failure {
@@ -1057,20 +1113,35 @@ impl FeedRunner {
     /// (see `reader::handover_bytes`) under the bulk directory, where the
     /// engine serves it and removes it once the receipts are in. Each copy
     /// has a name of its own, so two runners never share one.
+    ///
+    /// A copy that cannot be written is a `SpoolError`; any other error of
+    /// `write`, such as one reading the file, comes back as it is.
     fn stage_handover(
         &self,
-        sha: &str,
-        write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+        file: &NewFile,
+        write: impl FnOnce(&mut Tracked<std::fs::File>) -> Result<()>,
     ) -> Result<PathBuf> {
+        // A bucket's key names the object; a folder's is a local path.
+        let object = match (file.origin, file.source_key) {
+            (Some("store"), Some(key)) => key,
+            _ => file.name,
+        };
         let dir = self.bulk_dir.join("handover");
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let path = dir.join(format!("{sha}-{}.ndjson", bulk::token()));
-        let mut out =
-            std::fs::File::create(&path).with_context(|| format!("writing {}", path.display()))?;
-        let written = write(&mut out).and_then(|()| {
-            out.sync_all()
-                .with_context(|| format!("writing {}", path.display()))
-        });
+        let failed = |e: std::io::Error| {
+            tracing::warn!(feed = %self.feed.id, object, dir = %dir.display(), "cannot write the copy to hand over: {e}");
+            anyhow::Error::new(SpoolError::new(format_args!("handing over {object}"), &e))
+        };
+        std::fs::create_dir_all(&dir).map_err(failed)?;
+        let path = dir.join(format!("{}-{}.ndjson", file.sha, bulk::token()));
+        let mut out = Tracked {
+            inner: std::fs::File::create(&path).map_err(failed)?,
+            failed: None,
+        };
+        let written = write(&mut out);
+        let written = match out.failed.take() {
+            Some(e) => Err(failed(e)),
+            None => written.and_then(|()| out.inner.sync_all().map_err(failed)),
+        };
         if let Err(e) = written {
             Self::remove_staged(&path);
             return Err(e);
@@ -1249,7 +1320,7 @@ impl FeedRunner {
                 Ok(text) => {
                     drop(bytes);
                     // UTF-16, or marked UTF-8: HFS is handed the decoded text.
-                    let copy = self.stage_handover(file.sha, |out| {
+                    let copy = self.stage_handover(file, |out| {
                         std::io::Write::write_all(out, text.as_bytes())?;
                         Ok(())
                     })?;
@@ -1268,7 +1339,7 @@ impl FeedRunner {
     fn stage_unmarked(&self, file: &NewFile, disk: &OnDisk) -> Result<PathBuf> {
         let name = file.name;
         let body = disk.rewound()?;
-        self.stage_handover(file.sha, |out| {
+        self.stage_handover(file, |out| {
             let mut hashing = reader::HashingReader::new(body);
             let mut bom = [0u8; 3];
             if hashing.read_exact(&mut bom).is_err() || bom != [0xEF, 0xBB, 0xBF] {
@@ -3003,6 +3074,80 @@ mod disk_error_tests {
         }
     }
 
+    /// An S3 source `s` that keeps its files under `bulk_dir`.
+    fn runner(delivery: &str, bulk_dir: &std::path::Path) -> (FeedRunner, Arc<Db>) {
+        let feed: FeedConfig = serde_yaml::from_str(&format!(
+            "id: s\nname: S\nsource:\n  type: s3\n  bucket: b\nformat: ndjson\ntransform: t.py\n{delivery}"
+        ))
+        .unwrap();
+        let db = Arc::new(Db::in_memory().unwrap());
+        let source = Source::Object(crate::source::ObjectSource::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "in",
+            "in/processed",
+            "*",
+            Duration::ZERO,
+        ));
+        let runner = FeedRunner::with_source(
+            feed,
+            source,
+            db.clone(),
+            Arc::new(FhirClient::new("http://127.0.0.1:9")),
+            Arc::new(Alerter::new(db.clone(), None)),
+            "python3",
+            std::path::Path::new("hie_runtime"),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .with_bulk_dir(bulk_dir);
+        (runner, db)
+    }
+
+    /// A copy that cannot be written is the local disk's failure: it names the
+    /// object and no local path, and nothing of it is left. A failure reading
+    /// the object is not taken for one.
+    #[test]
+    fn a_handover_copy_that_cannot_be_written_is_a_spool_error() {
+        let bulk = tempfile::tempdir().unwrap();
+        let (runner, _) = runner("", bulk.path());
+        let file = NewFile {
+            feed: "s",
+            source_name: "S",
+            name: "a.ndjson",
+            sha: "sha",
+            size: 1,
+            source_key: Some("in/a.ndjson"),
+            origin: Some("store"),
+        };
+        let copies = bulk.path().join("handover");
+        let left = || std::fs::read_dir(&copies).map_or(0, |dir| dir.count());
+        // Every write to it fails as on a full disk.
+        #[cfg(target_os = "linux")]
+        {
+            let error = runner
+                .stage_handover(&file, |out| {
+                    out.inner = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+                    std::io::copy(&mut &b"{}\n"[..], out)?;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(error.downcast_ref::<SpoolError>().is_some(), "{error:#}");
+            let text = format!("{error:#}");
+            assert!(text.starts_with("handing over in/a.ndjson: "), "{text}");
+            assert!(!text.contains(&*bulk.path().to_string_lossy()), "{text}");
+            assert_eq!(left(), 0);
+        }
+
+        let error = runner
+            .stage_handover(&file, |out| {
+                std::io::copy(&mut FailingDisk(std::io::Cursor::new(b"{}\n")), out)?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.downcast_ref::<SpoolError>().is_none(), "{error:#}");
+        assert_eq!(left(), 0);
+    }
+
     /// A disk that cannot be read says nothing about the file: it is left to a
     /// later pass. Bad content makes it unreadable for good.
     #[test]
@@ -3013,29 +3158,7 @@ mod disk_error_tests {
             "",
             "delivery:\n  method: bulk_submit\n  bulk_from: source_objects\n",
         ] {
-            let feed: FeedConfig = serde_yaml::from_str(&format!(
-                "id: s\nname: S\nsource:\n  type: s3\n  bucket: b\nformat: ndjson\ntransform: t.py\n{delivery}"
-            ))
-            .unwrap();
-            let db = Arc::new(Db::in_memory().unwrap());
-            let source = Source::Object(crate::source::ObjectSource::new(
-                Arc::new(object_store::memory::InMemory::new()),
-                "in",
-                "in/processed",
-                "*",
-                Duration::ZERO,
-            ));
-            let runner = FeedRunner::with_source(
-                feed,
-                source,
-                db.clone(),
-                Arc::new(FhirClient::new("http://127.0.0.1:9")),
-                Arc::new(Alerter::new(db.clone(), None)),
-                "python3",
-                std::path::Path::new("hie_runtime"),
-                "http://127.0.0.1:9",
-                "http://127.0.0.1:9",
-            );
+            let (runner, db) = runner(delivery, std::path::Path::new("data/bulk"));
             let file = NewFile {
                 feed: "s",
                 source_name: "S",

@@ -833,16 +833,50 @@ const SQLITE_CREATE_SUBMISSION_CLAIM: &str =
      RETURNING file_id";
 
 /// One batch of [`Db::create_submission_for_files`] on SQLite: the pending
-/// records of file `$3` after id `$5`. SQLite keeps, in memory
-/// (`temp_store`), the former pages of every row one statement of a
-/// transaction changes, so a large file is claimed a batch at a time.
+/// records of file `$3` after id `$5` and up to id `$6`, as far as
+/// [`claim_batch_end`] says. SQLite keeps, in memory (`temp_store`), the former
+/// pages of every row one statement of a transaction changes, so a large file
+/// is claimed a batch at a time, bounded in rows and in bytes.
 const SQLITE_CLAIM_FILE_BATCH: &str =
     "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
-     WHERE id IN (SELECT id FROM records
-                  WHERE file_id = $3 AND (feed_id || '') = $4 AND id > $5
-                      AND status = 'pending' AND submission IS NULL
-                  ORDER BY id LIMIT 500)
+     WHERE id IN (SELECT id FROM records INDEXED BY records_file
+                  WHERE file_id = $3 AND (feed_id || '') = $4 AND id > $5 AND id <= $6
+                      AND status = 'pending' AND submission IS NULL)
      RETURNING id";
+
+/// The records the next batch can take, with the bytes each one holds:
+/// `octet_length` reads a text's size without loading it.
+const SQLITE_CLAIM_FILE_SIZES: &str =
+    "SELECT id, octet_length(raw) + COALESCE(octet_length(original_raw), 0)
+                + COALESCE(octet_length(resources), 0)
+     FROM records
+     WHERE file_id = ?1 AND (feed_id || '') = ?2 AND id > ?3
+         AND status = 'pending' AND submission IS NULL
+     ORDER BY id LIMIT 500";
+
+/// The last id of the next [`SQLITE_CLAIM_FILE_BATCH`] after `after`: the batch
+/// closes with the record that brings it to [`SINK_BYTES`], so it takes at
+/// least one. Rows are stepped one at a time and none past that record is read:
+/// testing `status` walks every page of the `raw` stored before it. `None` when
+/// nothing is left.
+fn claim_batch_end(
+    conn: &rusqlite::Connection,
+    file_id: i64,
+    feed: &str,
+    after: i64,
+) -> Result<Option<i64>> {
+    #[cfg(test)]
+    STATEMENTS.with(|n| n.set(n.get() + 1));
+    let mut statement = conn.prepare_cached(SQLITE_CLAIM_FILE_SIZES)?;
+    let mut rows = statement.query(rusqlite::params![file_id, feed, after])?;
+    let (mut end, mut bytes) = (None, 0);
+    while bytes < SINK_BYTES {
+        let Some(row) = rows.next()? else { break };
+        end = Some(row.get(0)?);
+        bytes += row.get::<_, i64>(1)? as usize;
+    }
+    Ok(end)
+}
 
 const SQLITE_SETTLE_SENT: &str =
     "UPDATE records SET status = 'sent', response = ?1, error_kind = NULL, error = NULL, updated_at = ?2
@@ -3323,20 +3357,19 @@ impl Db {
             )?;
             let mut records = 0;
             for (file_id, expected) in files {
-                let claimed = if matches!(&*tx.conn, Conn::Sqlite(_)) {
+                let claimed = if !tx.postgres {
                     // Each batch starts where the last one ended: looking for
                     // what is still pending from the first row would read the
                     // file again every time.
                     let (mut claimed, mut after) = (0, 0);
-                    loop {
-                        let params = params![token, now, file_id, feed, after];
-                        let taken = tx.query(SQLITE_CLAIM_FILE_BATCH, &params)?;
-                        if taken.is_empty() {
-                            break claimed;
-                        }
-                        claimed += taken.len();
-                        after = taken.iter().map(|r| r.i64(0)).max().unwrap_or(after);
+                    while let Conn::Sqlite(c) = &*tx.conn
+                        && let Some(end) = claim_batch_end(c, *file_id, feed, after)?
+                    {
+                        let params = params![token, now, file_id, feed, after, end];
+                        claimed += tx.query(SQLITE_CLAIM_FILE_BATCH, &params)?.len();
+                        after = end;
                     }
+                    claimed
                 } else {
                     tx.execute(
                         "UPDATE records SET status = 'submitted', submission = $1, updated_at = $2
@@ -7428,7 +7461,7 @@ mod tests {
             assert_pk_seek(
                 &format!("claim_file_batch ({phase})"),
                 SQLITE_CLAIM_FILE_BATCH,
-                &params!["tok", 1000_i64, 1_i64, "feed", 0_i64],
+                &params!["tok", 1000_i64, 1_i64, "feed", 0_i64, 500_i64],
             );
             assert_pk_seek(
                 &format!("settle_sent ({phase})"),
@@ -7480,7 +7513,12 @@ mod tests {
             assert_uses_records_file(
                 &format!("create_submission_for_files ({phase})"),
                 SQLITE_CLAIM_FILE_BATCH,
-                &params!["tok", 1000_i64, file, "feed", 0_i64],
+                &params!["tok", 1000_i64, file, "feed", 0_i64, 500_i64],
+            );
+            assert_uses_records_file(
+                &format!("claim_batch_end ({phase})"),
+                SQLITE_CLAIM_FILE_SIZES,
+                &params![file, "feed", 0_i64],
             );
             // submittable_files fast-exit probe uses records_feed_status* and never scans records.
             let probe_plan: Vec<String> = db
@@ -7667,8 +7705,8 @@ mod tests {
         assert_eq!(submitted(), 1201);
 
         // SQLite takes it in three batches, not in one statement whose former
-        // pages it would hold in memory all at once: two more statements than
-        // a file that fits one batch.
+        // pages it would hold in memory all at once: two more batches than a
+        // file that fits one, each a look at the sizes and a claim.
         if !db.is_postgres() {
             db.execute(
                 "UPDATE records SET status = 'pending', submission = NULL WHERE id = 1",
@@ -7680,8 +7718,96 @@ mod tests {
                 db.create_submission_for_files("tok-3", "feed", "sub-3", &json!({}), &[(file, 1)])
                     .unwrap()
             );
-            assert_eq!(large - (statements() - before), 2);
+            assert_eq!(large - (statements() - before), 4);
         }
+    }
+
+    /// SQLite counts its memory for the whole process, so the measurement runs
+    /// in a child process of its own, where no other test adds to it.
+    #[test]
+    fn a_claim_statement_is_bounded_by_bytes() {
+        const CHILD: &str = "HIE_TEST_CLAIM_MEMORY";
+        if test_database_url().is_some() {
+            return;
+        }
+        if std::env::var_os(CHILD).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{module}::a_claim_statement_is_bounded_by_bytes"))
+                .args(["--exact", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && out.contains("1 passed"),
+                "{out}{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        }
+
+        // Each record is under SINK_BYTES, so two make a batch.
+        const RECORDS: usize = 24;
+        const RECORD_BYTES: usize = SINK_BYTES / 2;
+        const CACHE_KIB: i64 = 2048;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("hie.db")).unwrap();
+        let file = db
+            .insert_file(
+                "feed",
+                "Feed",
+                "wide.ndjson",
+                "sha-wide",
+                1000,
+                "processing",
+                None,
+                Some("s3/wide.ndjson"),
+                Some("store"),
+            )
+            .unwrap();
+        let filler = "x".repeat(RECORD_BYTES);
+        for line in 1..=RECORDS {
+            let row = json!({"resourceType": "Patient", "id": format!("p-{line}"), "x": filler});
+            db.insert_records(file, "feed", &[(line as i64, row, None)])
+                .unwrap();
+        }
+        db.execute("UPDATE records SET status = 'pending'", &[])
+            .unwrap();
+        // A small page cache, so that what is left to measure is what the
+        // claim itself holds.
+        db.with(|c| {
+            c.batch(&format!(
+                "PRAGMA cache_size = -{CACHE_KIB}; PRAGMA shrink_memory"
+            ))
+        })
+        .unwrap();
+
+        // SAFETY: both calls only read SQLite's global memory counters.
+        let (before, statements) = unsafe {
+            rusqlite::ffi::sqlite3_memory_highwater(1);
+            (
+                rusqlite::ffi::sqlite3_memory_used(),
+                STATEMENTS.with(std::cell::Cell::get),
+            )
+        };
+        assert!(
+            db.create_submission_for_files("tok", "feed", "sub", &json!({}), &[(file, RECORDS)])
+                .unwrap()
+        );
+        let grew = unsafe { rusqlite::ffi::sqlite3_memory_highwater(0) } - before;
+        let statements = STATEMENTS.with(std::cell::Cell::get) - statements;
+        println!(
+            "claim: {statements} statements, SQLite peak +{} KiB",
+            grew / 1024
+        );
+
+        let bound = CACHE_KIB * 1024 + 3 * SINK_BYTES as i64;
+        assert!(grew < bound, "the claim held {grew} bytes, over {bound}");
+        assert!(
+            statements > RECORDS as u64,
+            "{statements} statements: a batch took more than two records"
+        );
     }
 
     #[test]
