@@ -576,10 +576,19 @@ async fn a_bulk_poll_sends_the_token_only_to_the_fhir_server_and_status_origins(
         hie::bulk::Poll::Done {
             references, errors, ..
         } => {
-            for id in 1..=6 {
-                assert!(references.contains(&format!("Patient/{id}")).unwrap());
-            }
-            assert!(!references.contains("Patient/7").unwrap());
+            let mut references: Vec<String> = references.into_iter().collect();
+            references.sort();
+            assert_eq!(
+                references,
+                [
+                    "Patient/1",
+                    "Patient/2",
+                    "Patient/3",
+                    "Patient/4",
+                    "Patient/5",
+                    "Patient/6"
+                ]
+            );
             assert_eq!(errors, 1);
         }
         other => panic!("expected the poll to finish, got {other:?}"),

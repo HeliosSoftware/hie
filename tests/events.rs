@@ -3143,7 +3143,7 @@ fn a_file_admitted_in_chunks_is_one_load_with_every_rejected_row() {
             .collect::<Vec<_>>()
     });
     let (_, unreadable) = db
-        .admit_file_chunked(&file, &mut || Ok(chunks.next()), None)
+        .admit_file_chunked(&file, &mut || Ok(Ok(chunks.next())), None)
         .unwrap();
     assert_eq!(unreadable, None);
 

@@ -506,11 +506,9 @@ pub enum SourceConfig {
         queue: Option<String>,
         #[serde(default = "default_relist_seconds")]
         relist_seconds: u64,
-        /// The most, in MiB, that is read into memory as a whole: an object
-        /// that is not UTF-8 NDJSON, or such a file within a zip, each on its
-        /// own. A larger one is refused as unreadable, and taken again when the
-        /// limit is raised. UTF-8 NDJSON is streamed. A zip is unpacked to disk,
-        /// one file at a time, and may unpack to 64 times this in all.
+        /// The most, in MiB, that is read into memory as a whole: an object that
+        /// is not UTF-8 NDJSON, or what a zip unpacks to. A larger one is
+        /// refused as unreadable. UTF-8 NDJSON objects are streamed.
         #[serde(
             default = "default_max_whole_object_mib",
             skip_serializing_if = "is_default_max_whole_object_mib"

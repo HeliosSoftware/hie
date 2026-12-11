@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 
 use anyhow::{Context, Result, bail};
-use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::Format;
-use crate::fhir::DeliveryKey;
 
 /// One record cut from a source object. `line` is the 1-based line in the file
 /// for CSV and NDJSON, and the 1-based entry index for a FHIR Bundle, so a
@@ -535,199 +534,19 @@ pub fn analyze_passthrough_ndjson_line(line: &str) -> PassthroughLine {
 
 /// Streams UTF-8 NDJSON lines from `reader`, skipping blank lines while
 /// preserving 1-based physical line numbers matching `str::lines().enumerate()`.
+/// The lines are cut by `NdjsonChunks`, with its limits: a line it cannot take
+/// (over `MAX_LINE_BYTES`, not UTF-8, or UTF-16 text) fails the whole stream.
 pub fn stream_passthrough_ndjson<R: BufRead>(
     reader: R,
-    on_row: impl FnMut(i64, PassthroughLine) -> Result<()>,
-) -> Result<usize> {
-    stream_passthrough_within(reader, MAX_LINE_BYTES, on_row)
-}
-
-/// `stream_passthrough_ndjson` with a given longest line: a longer one is not
-/// held. HFS reads these lines from the object itself, so one whose
-/// `resourceType` and `id` can be read is a row to hand over like any other.
-fn stream_passthrough_within<R: BufRead>(
-    mut reader: R,
-    max_line: usize,
     mut on_row: impl FnMut(i64, PassthroughLine) -> Result<()>,
 ) -> Result<usize> {
-    let mut buf = Vec::new();
-    let mut line_no = 0i64;
+    let mut lines = NdjsonChunks::new(reader);
     let mut count = 0usize;
-    loop {
-        buf.clear();
-        // Room for the terminator past the longest line.
-        let n = (&mut reader)
-            .take(max_line as u64 + 2)
-            .read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        line_no += 1;
-        let complete = buf.ends_with(b"\n");
-        let mut line = buf.as_slice();
-        if let Some(rest) = line.strip_suffix(b"\n") {
-            line = rest.strip_suffix(b"\r").unwrap_or(rest);
-        }
-        if line.len() > max_line {
-            let long = probe_long_line(&mut reader, line, complete)?;
-            count += 1;
-            let row = match long.key {
-                Some(key) => PassthroughLine::Ready {
-                    resource_ref: crate::fhir::request_url(&key),
-                    raw: not_kept(line, &key).to_string(),
-                },
-                None => PassthroughLine::ParseRejected {
-                    raw: start_of(line).to_string(),
-                    error: format!("line {line_no} is longer than {max_line} bytes{UNIDENTIFIED}"),
-                },
-            };
-            on_row(line_no, row)?;
-            continue;
-        }
-        let line = std::str::from_utf8(line).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stream did not contain valid UTF-8",
-            )
-        })?;
-        if line.trim().is_empty() {
-            continue;
-        }
+    while let Some((line_no, line, _)) = lines.next_line()? {
         count += 1;
         on_row(line_no, analyze_passthrough_ndjson_line(line))?;
     }
     Ok(count)
-}
-
-/// Reads past the rest of the current line without keeping it.
-fn skip_line(input: &mut impl BufRead) -> Result<()> {
-    loop {
-        let buf = input.fill_buf().context("reading NDJSON")?;
-        if buf.is_empty() {
-            return Ok(());
-        }
-        match buf.iter().position(|&b| b == b'\n') {
-            Some(i) => {
-                input.consume(i + 1);
-                return Ok(());
-            }
-            None => {
-                let n = buf.len();
-                input.consume(n);
-            }
-        }
-    }
-}
-
-/// The record text of a line that was not kept: its first bytes.
-fn start_of(held: &[u8]) -> Value {
-    let shown = &held[..held.len().min(REJECTED_PREFIX_BYTES)];
-    json!({ "_text": String::from_utf8_lossy(shown) })
-}
-
-const NOT_KEPT: &str = "_line_not_kept";
-const UNIDENTIFIED: &str = " and no resourceType and id could be read from it";
-
-/// The record of a long line handed to HFS in its object. It has no top-level
-/// `resourceType`, so it can never be delivered as if it were the resource.
-fn not_kept(held: &[u8], key: &DeliveryKey) -> Value {
-    let mut raw = start_of(held);
-    if let DeliveryKey::Id { resource_type, id } = key {
-        raw[NOT_KEPT] = json!({ "resourceType": resource_type, "id": id });
-    }
-    raw
-}
-
-/// The key a record of a line that was not kept stands for.
-pub fn not_kept_key(raw: &Value) -> Option<DeliveryKey> {
-    match crate::transform::check_resource(raw.get(NOT_KEPT)?) {
-        Ok(key @ DeliveryKey::Id { .. }) => Some(key),
-        _ => None,
-    }
-}
-
-struct LongLine {
-    /// Absent when the line is not a JSON object with a `resourceType` and an `id`.
-    key: Option<DeliveryKey>,
-}
-
-/// Reads a line too long to hold, of which `held` is the start, for its
-/// `resourceType` and `id`, and leaves `input` at the next line. Other values
-/// are passed over without being kept.
-fn probe_long_line(input: &mut impl BufRead, held: &[u8], complete: bool) -> Result<LongLine> {
-    let mut rest = RestOfLine {
-        input,
-        done: complete,
-    };
-    let probed = {
-        let mut json = serde_json::Deserializer::from_reader(BufReader::new(held.chain(&mut rest)));
-        (&mut json)
-            .deserialize_map(LongLineKey)
-            .and_then(|key| json.end().map(|()| key))
-    };
-    let key = match probed {
-        Ok(key) => key,
-        Err(e) if e.is_io() => return Err(anyhow::Error::new(e).context("reading NDJSON")),
-        Err(_) => None,
-    };
-    // A line that is not JSON is left part way.
-    std::io::copy(&mut rest, &mut std::io::sink()).context("reading NDJSON")?;
-    Ok(LongLine { key })
-}
-
-struct LongLineKey;
-
-impl<'de> Visitor<'de> for LongLineKey {
-    type Value = Option<DeliveryKey>;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a JSON object")
-    }
-    fn visit_map<A: MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> std::result::Result<Self::Value, A::Error> {
-        let mut resource_type = None;
-        let mut id = None;
-        while let Some(key) = map.next_key::<StrCow<'de>>()? {
-            match key.0.as_ref() {
-                "resourceType" => resource_type = map.next_value::<OptString>()?.0,
-                "id" => id = map.next_value::<OptString>()?.0,
-                // Unlike `ValidatingAny`, this keeps none of a string.
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(resource_type
-            .zip(id)
-            .filter(|(t, i)| !t.is_empty() && !i.is_empty())
-            .map(|(resource_type, id)| DeliveryKey::Id { resource_type, id }))
-    }
-}
-
-/// What is left of the current line, up to its line feed, which it takes too.
-struct RestOfLine<'a, R> {
-    input: &'a mut R,
-    done: bool,
-}
-
-impl<R: BufRead> Read for RestOfLine<'_, R> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.done || out.is_empty() {
-            return Ok(0);
-        }
-        let buf = self.input.fill_buf()?;
-        let window = &buf[..buf.len().min(out.len())];
-        let (n, used) = match window.iter().position(|&b| b == b'\n') {
-            Some(i) => (i, i + 1),
-            None => (window.len(), window.len()),
-        };
-        out[..n].copy_from_slice(&window[..n]);
-        self.done = used != n || used == 0;
-        self.input.consume(used);
-        // A line feed alone gives nothing to return, which is the end here.
-        Ok(n)
-    }
 }
 
 /// Cuts a source object into records according to the feed's format.
@@ -883,23 +702,21 @@ fn ndjson_record(line_no: i64, line: &str) -> Option<SourceRecord> {
 const CHUNK_BYTES: usize = 8 << 20;
 /// The longest line `NdjsonChunks` reads: a line is held, and parsed, whole.
 const MAX_LINE_BYTES: usize = 64 << 20;
-/// How much of a line over the limit is kept, as the text of its rejected record.
-const REJECTED_PREFIX_BYTES: usize = 256;
 
 /// Reads NDJSON from a stream a chunk at a time, giving the same records as
 /// `read_ndjson` over the decoded file while holding only one chunk of them,
-/// bounded in records and in bytes. A line over `MAX_LINE_BYTES` is dropped
-/// without being held, and is a rejected record with its first bytes as text;
-/// the rest of the file is read. UTF-16 text makes the file unreadable: that is read whole, by `read`, within a
-/// limit the caller sets.
+/// bounded in records and in bytes. A line over `MAX_LINE_BYTES` makes the file
+/// unreadable, and so does UTF-16 text: that is read whole, by `read`, within a
+/// limit the caller sets. The lines it cuts are also what
+/// `stream_passthrough_ndjson` preflights.
 pub struct NdjsonChunks<R> {
     input: R,
-    line: Vec<u8>,
+    /// The last line read, whole: its terminator and, on the first, a byte-order mark.
+    line: String,
     line_no: i64,
     done: bool,
     chunk_bytes: usize,
     max_line: usize,
-    handed_over: bool,
 }
 
 impl<R: BufRead> NdjsonChunks<R> {
@@ -912,18 +729,10 @@ impl<R: BufRead> NdjsonChunks<R> {
             chunk_bytes,
             max_line,
             input,
-            line: Vec::new(),
+            line: String::new(),
             line_no: 0,
             done: false,
-            handed_over: false,
         }
-    }
-
-    /// For records HFS will read from the object itself: a line too long to
-    /// hold is a record to hand over when its `resourceType` and `id` can be read.
-    pub fn handed_over(mut self, handed_over: bool) -> Self {
-        self.handed_over = handed_over;
-        self
     }
 
     /// The next records, at most `max` (and at least one), fewer when their
@@ -934,71 +743,71 @@ impl<R: BufRead> NdjsonChunks<R> {
         let max = max.max(1);
         let mut chunk = Vec::new();
         let mut bytes = 0;
-        while chunk.len() < max && bytes < self.chunk_bytes && !self.done {
-            bytes += self.read_line(&mut chunk)?;
+        while chunk.len() < max && bytes < self.chunk_bytes {
+            let Some((line_no, text, read)) = self.next_line()? else {
+                break;
+            };
+            chunk.extend(ndjson_record(line_no, text));
+            bytes += read;
         }
         Ok((!chunk.is_empty()).then_some(chunk))
     }
 
-    /// Reads one line into `chunk`; returns the bytes its record came from.
-    fn read_line(&mut self, chunk: &mut Vec<SourceRecord>) -> Result<usize> {
-        self.line.clear();
-        // Room for a byte-order mark and the terminator past the longest line.
-        let read = (&mut self.input)
-            .take(self.max_line as u64 + 5)
-            .read_until(b'\n', &mut self.line)
-            .context("reading NDJSON")?;
-        if read == 0 {
-            self.done = true;
-            return Ok(0);
-        }
-        self.line_no += 1;
-        let mut line = self.line.as_slice();
-        if self.line_no == 1 {
-            if line.starts_with(&[0xFF, 0xFE]) || line.starts_with(&[0xFE, 0xFF]) {
-                bail!("UTF-16 text is not read a chunk at a time");
+    /// The next line that is not blank: its number in the file, its text
+    /// without its terminator, and the bytes it took in the file; `None` at the
+    /// end. An error means the whole file is unreadable.
+    pub fn next_line(&mut self) -> Result<Option<(i64, &str, usize)>> {
+        let (start, end, read) = loop {
+            if self.done {
+                return Ok(None);
             }
-            line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
-        }
-        // As `str::lines`: a carriage return belongs to the terminator only
-        // before a line feed.
-        if let Some(rest) = line.strip_suffix(b"\n") {
-            line = rest.strip_suffix(b"\r").unwrap_or(rest);
-        }
-        if line.len() > self.max_line {
-            // Too long to hold: the file goes on.
-            let complete = self.line.ends_with(b"\n");
-            let mut message = format!(
-                "line {} is longer than {} bytes",
-                self.line_no, self.max_line
-            );
-            let mut raw = start_of(line);
-            let mut parse_error = true;
-            if self.handed_over {
-                let long = probe_long_line(&mut self.input, line, complete)?;
-                match long.key {
-                    Some(key) => {
-                        raw = not_kept(line, &key);
-                        parse_error = false;
-                    }
-                    None => message.push_str(UNIDENTIFIED),
+            let mut line = std::mem::take(&mut self.line).into_bytes();
+            line.clear();
+            // Room for a byte-order mark and the terminator past the longest line.
+            let read = (&mut self.input)
+                .take(self.max_line as u64 + 5)
+                .read_until(b'\n', &mut line)
+                .context("reading NDJSON")?;
+            if read == 0 {
+                self.done = true;
+                return Ok(None);
+            }
+            self.line_no += 1;
+            let mut start = 0;
+            if self.line_no == 1 {
+                if line.starts_with(&[0xFF, 0xFE]) || line.starts_with(&[0xFE, 0xFF]) {
+                    bail!("UTF-16 text is not read a chunk at a time");
                 }
-            } else if !complete {
-                skip_line(&mut self.input)?;
+                if line.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    start = 3;
+                }
             }
-            chunk.push(SourceRecord {
-                line: self.line_no,
-                raw,
-                parse_error: parse_error.then_some(message),
-            });
-            return Ok(read);
-        }
-        // A line feed is never part of a longer UTF-8 sequence, so checking
-        // line by line accepts exactly what checking the whole file does.
-        let text = std::str::from_utf8(line).map_err(|_| anyhow::anyhow!(NOT_TEXT))?;
-        let before = chunk.len();
-        chunk.extend(ndjson_record(self.line_no, text));
-        Ok(if chunk.len() > before { read } else { 0 })
+            // As `str::lines`: a carriage return belongs to the terminator only
+            // before a line feed.
+            let mut end = line.len();
+            if line[start..end].ends_with(b"\n") {
+                end -= 1;
+                if line[start..end].ends_with(b"\r") {
+                    end -= 1;
+                }
+            }
+            if end - start > self.max_line {
+                bail!(
+                    "line {} is longer than {} bytes",
+                    self.line_no,
+                    self.max_line
+                );
+            }
+            // A line feed is never part of a longer UTF-8 sequence, so checking
+            // line by line accepts exactly what checking the whole file does.
+            let line = String::from_utf8(line).map_err(|_| anyhow::anyhow!(NOT_TEXT))?;
+            let blank = line[start..end].trim().is_empty();
+            self.line = line;
+            if !blank {
+                break (start, end, read);
+            }
+        };
+        Ok(Some((self.line_no, &self.line[start..end], read)))
     }
 }
 
@@ -1230,147 +1039,15 @@ mod tests {
     }
 
     #[test]
-    fn a_line_over_the_limit_is_one_rejected_record() {
-        let read = |file: &str| {
-            NdjsonChunks::with_limits(file.as_bytes(), 100, 7)
-                .next_chunk(10)
-                .unwrap()
-                .unwrap()
-        };
+    fn a_line_over_the_limit_makes_the_file_unreadable() {
+        let read = |file: &str| NdjsonChunks::with_limits(file.as_bytes(), 100, 7).next_chunk(10);
         // Seven bytes, with and without what is not part of the line.
         for file in ["{\"a\":1}", "{\"a\":1}\r\n", "\u{feff}{\"a\":1}\r\n"] {
-            let records = read(file);
-            assert_eq!(records.len(), 1, "{file:?}");
-            assert!(records[0].parse_error.is_none(), "{file:?}");
+            assert_eq!(read(file).unwrap().unwrap().len(), 1, "{file:?}");
         }
-        // Over the limit: that line alone is rejected, with or without a final
-        // line feed, and the lines around it are read.
-        for file in [
-            "{}\n{\"a\":\"a much longer line\"}\n{\"b\":1}\n",
-            "{}\n{\"a\":\"a much longer line\"}\n{\"b\":1}",
-            "{}\n{\"a\":12}\n{\"b\":1}\n",
-        ] {
-            let records = read(file);
-            let lines: Vec<_> = records.iter().map(|r| r.line).collect();
-            assert_eq!(lines, [1, 2, 3], "{file:?}");
-            assert!(records[0].parse_error.is_none() && records[2].parse_error.is_none());
-            let error = records[1].parse_error.as_deref().unwrap();
-            assert!(error.contains("line 2 is longer than 7 bytes"), "{error}");
-            assert!(
-                records[1].raw["_text"]
-                    .as_str()
-                    .unwrap()
-                    .starts_with("{\"a\":")
-            );
-        }
-        // A last line over the limit, without a line feed, ends the file.
-        let records = read("{}\n{\"a\":\"a much longer line\"}");
-        assert_eq!(records.len(), 2);
-        assert!(records[1].parse_error.is_some());
-    }
-
-    #[test]
-    fn a_line_over_the_limit_is_one_rejected_row_on_the_passthrough_path() {
-        let file = "{}\n{\"a\":\"a much longer line\"}\n{\"b\":1}";
-        let mut rows = Vec::new();
-        let count = stream_passthrough_within(file.as_bytes(), 7, |line, row| {
-            rows.push((line, row));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(count, 3);
-        assert!(matches!(
-            &rows[1],
-            (2, PassthroughLine::ParseRejected { error, .. })
-                if error.starts_with("line 2 is longer than 7 bytes")
-        ));
-        assert_eq!(rows[2].0, 3);
-    }
-
-    /// Both readers of a file HFS reads itself, with lines over 40 bytes.
-    #[test]
-    fn a_long_line_hfs_will_read_is_handed_over_by_its_type_and_id() {
-        const MAX: usize = 40;
-        let pad = "x".repeat(20_000);
-        // Whether the line is identified, as `Binary/b`.
-        let cases = [
-            (
-                format!(r#"{{"resourceType":"Binary","data":"{pad}","id":"b"}}"#),
-                true,
-            ),
-            (
-                format!(
-                    r#"{{"id":"b","meta":{{"id":"n","a":["{pad}"]}},"resourceType":"Binary"}}"#
-                ),
-                true,
-            ),
-            (
-                format!(r#"{{"resourceType":"Binary","data":"{pad}"}}"#),
-                false,
-            ),
-            (
-                format!(r#"{{"resourceType":"Binary","meta":{{"id":"b"}},"data":"{pad}"}}"#),
-                false,
-            ),
-            (
-                format!(r#"{{"resourceType":"Binary","id":"b","data":"{pad}"#),
-                false,
-            ),
-            (
-                format!(r#"{{"resourceType":"Binary","id":"b","data":"{pad}"}} x"#),
-                false,
-            ),
-            (format!(r#"["{pad}"]"#), false),
-        ];
-        for (long, identified) in &cases {
-            for end in ["\n", "\r\n", ""] {
-                let tail = if end.is_empty() {
-                    String::new()
-                } else {
-                    format!("{{\"resourceType\":\"P\",\"id\":\"z\"}}{end}")
-                };
-                let file = format!("{long}{end}{tail}");
-                let what = format!("{} {end:?}", &long[..40]);
-
-                let mut rows = Vec::new();
-                stream_passthrough_within(file.as_bytes(), MAX, |_, row| {
-                    rows.push(row);
-                    Ok(())
-                })
-                .unwrap();
-                assert_eq!(rows.len(), if end.is_empty() { 1 } else { 2 }, "{what}");
-                let records = NdjsonChunks::with_limits(file.as_bytes(), 1 << 20, MAX)
-                    .handed_over(true)
-                    .next_chunk(10)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(records.len(), rows.len(), "{what}");
-                if !end.is_empty() {
-                    assert_eq!(records[1].raw["id"], "z", "{what}");
-                    assert!(
-                        matches!(&rows[1], PassthroughLine::Ready { resource_ref, .. }
-                        if resource_ref == "P/z")
-                    );
-                }
-
-                let raw = &records[0].raw;
-                assert!(raw.get("resourceType").is_none(), "{what}");
-                assert!(crate::transform::check_resource(raw).is_err(), "{what}");
-                if *identified {
-                    assert!(records[0].parse_error.is_none(), "{what}");
-                    assert!(not_kept_key(raw).is_some(), "{what}");
-                    assert!(
-                        matches!(&rows[0], PassthroughLine::Ready { resource_ref, .. }
-                        if resource_ref == "Binary/b"),
-                        "{what}"
-                    );
-                } else {
-                    let error = records[0].parse_error.as_deref().unwrap();
-                    assert!(error.ends_with(UNIDENTIFIED), "{what}: {error}");
-                    assert!(not_kept_key(raw).is_none(), "{what}");
-                    assert!(matches!(&rows[0], PassthroughLine::ParseRejected { .. }));
-                }
-            }
+        for file in ["{\"a\":12}\n", "{}\n{\"a\":\"a much longer line\"}\n"] {
+            let error = read(file).unwrap_err().to_string();
+            assert!(error.contains("is longer than 7 bytes"), "{error}");
         }
     }
 

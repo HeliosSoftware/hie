@@ -6,6 +6,7 @@
 //! are therefore mapped to records by `Type/id`, which every pass-through record
 //! carries.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,8 +16,6 @@ use crate::credentials::Credentials;
 use crate::destination::Destination;
 use crate::fhir::{self, SendError};
 use crate::manifest::{LINE_MAX, origin};
-
-pub mod references;
 
 /// Whether `path` lies inside `dir`, as the filesystem resolves both (symbolic
 /// links and `..` included). A path that cannot be resolved, because it is missing
@@ -193,37 +192,18 @@ fn redirected_to(response: &reqwest::Response, from: &str) -> Option<String> {
 }
 
 /// What a status poll found.
+#[derive(Debug)]
 pub enum Poll {
     InProgress,
     Done {
-        /// `Type/id` of every resource HFS stored, kept on disk.
-        references: references::References,
+        /// `Type/id` of every resource HFS stored.
+        references: HashSet<String>,
         /// How many outcomes HFS gave about lines it could not store.
         errors: usize,
         /// The first of them.
         first_error: Option<String>,
     },
 }
-
-impl std::fmt::Debug for Poll {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Poll::InProgress => f.write_str("InProgress"),
-            Poll::Done {
-                errors,
-                first_error,
-                ..
-            } => f
-                .debug_struct("Done")
-                .field("errors", errors)
-                .field("first_error", first_error)
-                .finish_non_exhaustive(),
-        }
-    }
-}
-
-/// How many receipt references are collected before they go to the file.
-const REFERENCE_BATCH: usize = 5_000;
 
 /// The most of a refusal's body kept: an OperationOutcome is far smaller,
 /// and a longer body (a proxy's page) is drained but not kept.
@@ -533,18 +513,7 @@ impl BulkSubmitter {
     /// One poll of the status URL. Done means every page of the status manifest and
     /// every receipt file were read.
     pub async fn poll(&self, status_url: &str) -> Result<Poll, SendError> {
-        self.poll_in(status_url, &std::env::temp_dir().join("hie-bulk"))
-            .await
-    }
-
-    /// `poll`, keeping the references of the receipts in a temporary file
-    /// inside `dir`: they grow with the submission, so they are not held in
-    /// memory. The file goes with the `Poll` that holds it.
-    pub async fn poll_in(&self, status_url: &str, dir: &Path) -> Result<Poll, SendError> {
-        let mut references = references::References::new(dir)
-            .map_err(|e| SendError::Transient(format!("receipt references: {e:#}")))?;
-        let mut batch: Vec<String> = Vec::new();
-        let mut store_error: Option<String> = None;
+        let mut references = HashSet::new();
         let mut errors = 0;
         let mut first_error = None;
         let mut next = Some(status_url.to_string());
@@ -582,20 +551,25 @@ impl BulkSubmitter {
                     e.without_url()
                 ))
             })?;
+            let hinted: usize = manifest["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["count"].as_u64())
+                .fold(0usize, |acc, n| {
+                    acc.saturating_add(usize::try_from(n).unwrap_or(usize::MAX))
+                })
+                .min(500_000);
+            references.reserve(hinted);
             for entry in manifest["output"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
                     self.lines(file_url, status_url, |line| {
-                        if let Some(Ok(ReceiptLine {
-                            reference: Some(reference),
-                        })) = line.map(serde_json::from_str::<ReceiptLine>)
+                        if let Some(line) = line
+                            && let Ok(ReceiptLine {
+                                reference: Some(reference),
+                            }) = serde_json::from_str::<ReceiptLine>(line)
                         {
-                            batch.push(reference);
-                            if batch.len() >= REFERENCE_BATCH {
-                                if let Err(e) = references.insert_batch(&batch) {
-                                    store_error.get_or_insert(format!("{e:#}"));
-                                }
-                                batch.clear();
-                            }
+                            references.insert(reference);
                         }
                     })
                     .await?;
@@ -604,9 +578,12 @@ impl BulkSubmitter {
             for entry in manifest["outcome"].as_array().into_iter().flatten() {
                 if let Some(file_url) = entry["url"].as_str() {
                     self.lines(file_url, status_url, |line| {
-                        let outcome = match line.map(serde_json::from_str::<Value>) {
-                            Some(Ok(value)) => Some(value),
-                            Some(Err(_)) => return,
+                        let outcome = match line {
+                            // A line that is not JSON is no outcome.
+                            Some(line) => match serde_json::from_str::<Value>(line) {
+                                Ok(outcome) => Some(outcome),
+                                Err(_) => return,
+                            },
                             None => None,
                         };
                         errors += 1;
@@ -626,12 +603,6 @@ impl BulkSubmitter {
                 .and_then(|l| l["url"].as_str())
                 .map(str::to_string);
         }
-        if let Err(e) = references.insert_batch(&batch) {
-            store_error.get_or_insert(format!("{e:#}"));
-        }
-        if let Some(e) = store_error {
-            return Err(SendError::Transient(format!("receipt references: {e}")));
-        }
         Ok(Poll::Done {
             references,
             errors,
@@ -639,10 +610,10 @@ impl BulkSubmitter {
         })
     }
 
-    /// Reads a receipt file as it arrives, giving each line that is not blank to
-    /// `each`: a submission's receipts name every resource, so the file is
-    /// never held whole. A line over `LINE_MAX` is dropped as it arrives, and
-    /// given as `None`.
+    /// Reads a receipt file as it arrives, giving each line that is not blank
+    /// to `each` as text: a submission's receipts name every resource, so the
+    /// file is never held whole. A line over `LINE_MAX` is dropped as it
+    /// arrives, and given as `None`.
     async fn lines(
         &self,
         url: &str,
@@ -661,29 +632,23 @@ impl BulkSubmitter {
             .map_err(|e| {
                 SendError::Transient(format!("fetching {}: {}", shown(url), e.without_url()))
             })?;
-        let mut lines = Lines::new(LINE_MAX);
-        let mut json = |line: Line| -> Result<(), SendError> {
-            match line {
-                Line::Text(line) => {
-                    let line = line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line);
-                    each(Some(&String::from_utf8_lossy(line)));
-                }
-                Line::TooLong => {
-                    tracing::warn!(
-                        "a receipt line at {} is longer than {LINE_MAX} bytes; dropped",
-                        shown(url)
-                    );
-                    each(None);
-                }
+        let mut each = |line: Option<&str>| {
+            if line.is_none() {
+                tracing::warn!(
+                    "a receipt line at {} is longer than {LINE_MAX} bytes; dropped",
+                    shown(url)
+                );
             }
-            Ok(())
+            each(line);
         };
+        let mut splitter = NdjsonChunkSplitter::default();
         while let Some(chunk) = response.chunk().await.map_err(|e| {
             SendError::Transient(format!("reading {}: {}", shown(url), e.without_url()))
         })? {
-            lines.push(&chunk, &mut json)?;
+            splitter.push(&chunk, &mut each);
         }
-        lines.end(&mut json)
+        splitter.finish(&mut each);
+        Ok(())
     }
 }
 
@@ -827,6 +792,59 @@ impl<'de> serde::Deserialize<'de> for ReceiptLine {
     }
 }
 
+/// Splits arbitrarily chunked HTTP response bytes into non-empty NDJSON lines
+/// without buffering the whole receipt file in memory: the lines `Lines` cuts
+/// (at most `LINE_MAX` bytes), as text, without a carriage return before the
+/// line feed or a byte-order mark before the first. A line too long is given
+/// as `None`.
+struct NdjsonChunkSplitter {
+    lines: Lines,
+    first_line: bool,
+}
+
+impl Default for NdjsonChunkSplitter {
+    fn default() -> Self {
+        Self {
+            lines: Lines::new(LINE_MAX),
+            first_line: true,
+        }
+    }
+}
+
+impl NdjsonChunkSplitter {
+    fn push(&mut self, rest: &[u8], on_line: &mut impl FnMut(Option<&str>)) {
+        let first_line = &mut self.first_line;
+        let _ = self.lines.push(rest, &mut |line| {
+            Self::emit(first_line, line, on_line);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    fn finish(self, on_line: &mut impl FnMut(Option<&str>)) {
+        let mut first_line = self.first_line;
+        let _ = self.lines.end(&mut |line| {
+            Self::emit(&mut first_line, line, on_line);
+            Ok::<(), std::convert::Infallible>(())
+        });
+    }
+
+    fn emit(first_line: &mut bool, line: Line, on_line: &mut impl FnMut(Option<&str>)) {
+        let first = std::mem::take(first_line);
+        let Line::Text(raw) = line else {
+            on_line(None);
+            return;
+        };
+        let mut slice = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if first {
+            slice = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+        }
+        let text = String::from_utf8_lossy(slice);
+        if !text.trim().is_empty() {
+            on_line(Some(&text));
+        }
+    }
+}
+
 /// A stable id for a drop: the same files submitted again get the same id, so HFS
 /// refuses the repeat instead of ingesting it twice.
 pub fn submission_id(source_id: &str, file_hashes: &[&str]) -> String {
@@ -866,7 +884,6 @@ pub fn token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     /// The token goes by origin: scheme, host and port all count, the path does not.
     #[test]
@@ -986,11 +1003,7 @@ mod tests {
         else {
             panic!("{polled:?}");
         };
-        let both = ["Patient/a".to_string(), "Patient/b".to_string()];
-        assert_eq!(
-            references.contains_many(&both).unwrap(),
-            HashSet::from(["Patient/a".to_string()])
-        );
+        assert_eq!(references, HashSet::from(["Patient/a".to_string()]));
         assert_eq!(errors, 2);
         let first_error = first_error.unwrap();
         assert!(first_error.contains("longer than"), "{first_error}");
@@ -1215,24 +1228,24 @@ mod tests {
             "{\"reference\":\"Encounter/e-last\"}",
         );
         for chunk_size in [1, 2, 3, 5, 11, 32, 1024] {
+            let mut splitter = NdjsonChunkSplitter::default();
             let mut refs = Vec::new();
-            let mut each = |line: Line| -> Result<(), ()> {
-                if let Line::Text(text) = line {
-                    let text = text.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(text);
-                    let text = String::from_utf8_lossy(text);
+            for chunk in body.as_bytes().chunks(chunk_size) {
+                splitter.push(chunk, &mut |line| {
                     if let Ok(ReceiptLine { reference: Some(r) }) =
-                        serde_json::from_str::<ReceiptLine>(&text)
+                        serde_json::from_str::<ReceiptLine>(line.unwrap())
                     {
                         refs.push(r);
                     }
-                }
-                Ok(())
-            };
-            let mut lines = Lines::new(LINE_MAX);
-            for chunk in body.as_bytes().chunks(chunk_size) {
-                lines.push(chunk, &mut each).unwrap();
+                });
             }
-            lines.end(&mut each).unwrap();
+            splitter.finish(&mut |line| {
+                if let Ok(ReceiptLine { reference: Some(r) }) =
+                    serde_json::from_str::<ReceiptLine>(line.unwrap())
+                {
+                    refs.push(r);
+                }
+            });
             assert_eq!(
                 refs,
                 [

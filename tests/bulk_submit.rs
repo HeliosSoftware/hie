@@ -199,14 +199,6 @@ fn events(db: &hie::db::Db) -> Vec<Value> {
     .collect()
 }
 
-/// A line over the longest the engine holds (64 MiB).
-fn long_binary() -> String {
-    format!(
-        "{{\"resourceType\":\"Binary\",\"data\":\"{}\",\"id\":\"long\"}}\n",
-        "x".repeat(65 << 20)
-    )
-}
-
 #[tokio::test]
 async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     let Some(python) = python() else {
@@ -261,15 +253,11 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     std::fs::create_dir_all(&inbox).unwrap();
     std::fs::write(
         inbox.join("export.ndjson"),
-        format!(
-            "{}{}",
-            concat!(
-                "{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n",
-                "{\"resourceType\":\"Observation\",\"id\":\"o1\",\"subject\":{\"reference\":\"Patient/p1\"}}\n",
-                "{\"resourceType\":\"Observation\"}\n",
-                "not json\n",
-            ),
-            long_binary(),
+        concat!(
+            "{\"resourceType\":\"Patient\",\"id\":\"p1\"}\n",
+            "{\"resourceType\":\"Observation\",\"id\":\"o1\",\"subject\":{\"reference\":\"Patient/p1\"}}\n",
+            "{\"resourceType\":\"Observation\"}\n",
+            "not json\n",
         ),
     )
     .unwrap();
@@ -280,7 +268,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     let counts = db.feed_counts("exports").unwrap();
     assert_eq!(
         (counts["submitted"].as_i64(), counts["rejected"].as_i64()),
-        (Some(3), Some(2))
+        (Some(2), Some(2))
     );
     assert!(
         inbox.join("export.ndjson").exists(),
@@ -289,10 +277,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
     {
         let subs = consumer.submissions.lock().unwrap();
         let sub = subs.values().next().expect("HFS received the submission");
-        assert_eq!(
-            sub.references,
-            ["Patient/p1", "Observation/o1", "Binary/long"]
-        );
+        assert_eq!(sub.references, ["Patient/p1", "Observation/o1"]);
         assert_eq!(sub.errors.len(), 2);
     }
     let open = db
@@ -308,7 +293,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
 
     // Pass 2: HFS is still working.
     runner.tick().await.unwrap();
-    assert_eq!(db.feed_counts("exports").unwrap()["submitted"], 3);
+    assert_eq!(db.feed_counts("exports").unwrap()["submitted"], 2);
 
     // Pass 3, after the engine's 2 s wait between polls: the receipts are in; the
     // records get their dispositions and the object is archived.
@@ -321,7 +306,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
             counts["rejected"].as_i64(),
             counts["submitted"].as_i64()
         ),
-        (Some(3), Some(2), Some(0))
+        (Some(2), Some(2), Some(0))
     );
     let sent = db
         .query_json(
@@ -344,12 +329,6 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
             .contains("neither id nor identifier")
     );
     assert_eq!(rejected[1]["line"], 4);
-    // The long line was settled by its receipt, without being kept.
-    assert_eq!(sent[2]["response"][0]["reference"], "Binary/long");
-    let held = db
-        .query_json("SELECT length(raw) AS n FROM records WHERE line = 5", [])
-        .unwrap();
-    assert!(held[0]["n"].as_i64().unwrap() < 1000, "{held:?}");
     // No transform ran on these rows: none names a transform code, the rows
     // delivered and the rows the preflight refused alike.
     assert_eq!(
@@ -360,7 +339,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
         .unwrap()[0]["n"],
         0
     );
-    assert_eq!(sent.len() + rejected.len(), 5);
+    assert_eq!(sent.len() + rejected.len(), 4);
     assert!(!inbox.join("export.ndjson").exists());
     assert!(inbox.join("processed").read_dir().unwrap().any(|e| {
         e.unwrap()
@@ -377,7 +356,7 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
         "done"
     );
 
-    // The submission in the event log: opened over the three records handed over,
+    // The submission in the event log: opened over the two records handed over,
     // one delivery per receipt, settled once with its counts. It is named by its
     // run's key, never by its token.
     let log = events(&db);
@@ -398,18 +377,17 @@ async fn an_ndjson_drop_goes_through_bulk_submit_and_its_receipts_come_back() {
             "submission.opened",
             "record.delivered",
             "record.delivered",
-            "record.delivered",
             "submission.settled"
         ]
     );
-    assert_eq!(submission[0]["detail"]["records"], 3);
+    assert_eq!(submission[0]["detail"]["records"], 2);
     assert_eq!(
         (
-            &submission[4]["detail"]["sent"],
-            &submission[4]["detail"]["rejected"],
-            &submission[4]["detail"]["failures"]
+            &submission[3]["detail"]["sent"],
+            &submission[3]["detail"]["rejected"],
+            &submission[3]["detail"]["failures"]
         ),
-        (&json!(3), &json!(0), &json!(0))
+        (&json!(2), &json!(0), &json!(0))
     );
     let token = db.query_json("SELECT token FROM submissions", []).unwrap()[0]["token"]
         .as_str()
@@ -752,10 +730,6 @@ async fn a_zipped_export_is_staged_and_submitted() {
         zip.write_all(b"{\"resourceType\":\"Observation\",\"id\":\"o1\"}\n{\"resourceType\":\"Observation\"}\n").unwrap();
         zip.start_file("out/manifest.json", options).unwrap();
         zip.write_all(b"{\"output\": []}\n").unwrap();
-        // Stored, so the zip is within what it may unpack to.
-        let stored = options.compression_method(zip::CompressionMethod::Stored);
-        zip.start_file("out/Binary.ndjson", stored).unwrap();
-        zip.write_all(long_binary().as_bytes()).unwrap();
         zip.finish().unwrap();
         buf.into_inner()
     };
@@ -772,7 +746,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
             counts["submitted"].as_i64(),
             counts["rejected"].as_i64()
         ),
-        (Some(4), Some(4), Some(1)),
+        (Some(3), Some(3), Some(1)),
         "{counts}"
     );
     assert!(
@@ -788,7 +762,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
         .iter()
         .map(|r| r["source_key"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(staged.len(), 3, "{staged:?}");
+    assert_eq!(staged.len(), 2, "{staged:?}");
     assert!(
         staged
             .iter()
@@ -801,10 +775,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
         let sub = subs.values().next().expect("HFS received the submission");
         let mut refs = sub.references.clone();
         refs.sort();
-        assert_eq!(
-            refs,
-            ["Binary/long", "Observation/o1", "Patient/p1", "Patient/p2"]
-        );
+        assert_eq!(refs, ["Observation/o1", "Patient/p1", "Patient/p2"]);
     }
 
     // Passes 2 and 3: receipts in, records settled, staged entries removed.
@@ -814,7 +785,7 @@ async fn a_zipped_export_is_staged_and_submitted() {
     let counts = db.feed_counts("exports").unwrap();
     assert_eq!(
         (counts["sent"].as_i64(), counts["submitted"].as_i64()),
-        (Some(4), Some(0)),
+        (Some(3), Some(0)),
         "{counts}"
     );
     assert!(
@@ -2248,54 +2219,6 @@ async fn a_transformed_submission_written_to_the_store_carries_the_source_tag() 
     settle_until_sent(&runner, &db, "drops", 1).await;
 }
 
-/// Receipts for far more resources than one batch are kept in a file, not in
-/// memory, and answer the same lookups as a set would: every reference named
-/// is found, and one that was never named is not.
-#[tokio::test]
-async fn many_receipts_are_kept_on_disk_and_looked_up() {
-    const N: usize = 12_000;
-    let (listener, base) = bind().await;
-    let manifest = json!({
-        "output": [{"url": format!("{base}/output")}],
-        "outcome": [],
-    });
-    let output: String = (0..N)
-        .map(|i| format!("{{\"reference\":\"Observation/o{i}\"}}\n"))
-        .collect();
-    let app = Router::new()
-        .route(
-            "/status",
-            get(move || async move { Json(manifest.clone()) }),
-        )
-        .route("/output", get(move || async move { output.clone() }));
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-    let dir = tempfile::tempdir().unwrap();
-    let bulk = hie::bulk::BulkSubmitter::new(&base, "http://engine.test");
-    let polled = bulk
-        .poll_in(&format!("{base}/status"), &dir.path().join("references"))
-        .await
-        .unwrap();
-    let hie::bulk::Poll::Done {
-        references, errors, ..
-    } = polled
-    else {
-        panic!("{polled:?}");
-    };
-    assert_eq!(errors, 0);
-    let asked: Vec<String> = (0..N + 5).map(|i| format!("Observation/o{i}")).collect();
-    let found = references.contains_many(&asked).unwrap();
-    assert_eq!(found.len(), N);
-    assert!(found.contains("Observation/o0") && found.contains(&format!("Observation/o{}", N - 1)));
-    assert!(!references.contains("Observation/o12000").unwrap());
-    drop(references);
-    // The file goes with the poll.
-    let left = std::fs::read_dir(dir.path().join("references"))
-        .unwrap()
-        .count();
-    assert_eq!(left, 0);
-}
-
 /// Upgrading a 0.3.2 SQLite database in place adds `records.resource_ref`,
 /// settles open 0.3.2 submissions and pending records that only carry
 /// `resources` (with `resource_ref IS NULL`), preflights new passthrough
@@ -2970,8 +2893,9 @@ async fn streaming_receipt_poll_handles_fragmented_http_chunks() {
             errors,
             first_error,
         } => {
-            assert!(references.contains("Patient/p-1").unwrap());
-            assert!(references.contains("Observation/obs-\u{00E9}").unwrap());
+            assert_eq!(references.len(), 2);
+            assert!(references.contains("Patient/p-1"));
+            assert!(references.contains("Observation/obs-\u{00E9}"));
             assert_eq!((errors, first_error.as_deref()), (1, Some("bad id")));
         }
         hie::bulk::Poll::InProgress => panic!("expected Done"),
