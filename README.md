@@ -35,7 +35,7 @@ docker run --rm -p 8090:8090 --user "$(id -u):10001" \
 
 The image runs as an unprivileged user; see [Container user](docs/running.md#container-user) for what that means for mounted folders.
 
-From source, with Rust 1.90+ and Python 3.9+:
+From source, with Rust 1.95+ and Python 3.9+:
 
 ```bash
 cargo run -- check      # validate hie.yaml and sources/
