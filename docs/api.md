@@ -398,7 +398,7 @@ With `HIE_AUTH_ENABLED=true`, every request under `/api` needs a bearer token si
 | `HIE_AUTH_ISSUER` | | Expected `iss`; required when enabled |
 | `HIE_AUTH_AUDIENCE` | | Expected `aud`, when the provider sets one |
 | `HIE_AUTH_ALGORITHMS` | `RS256,RS384,ES256,ES384` | Accepted signing algorithms |
-| `HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL` | `10` | Seconds between JWKS refreshes |
+| `HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL` | `10` | Seconds between JWKS refreshes; at least 1, or startup stops |
 
 What a token may do is decided by its scopes (the `scope`, `scp` or `roles` claim, as HFS reads them):
 

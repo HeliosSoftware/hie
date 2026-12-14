@@ -114,7 +114,7 @@ async fn the_api_requires_a_valid_bearer_token_when_auth_is_on() {
         issuer: Some(ISSUER.into()),
         audience: Some("hie".into()),
         algorithms: vec!["RS256".into()],
-        jwks_min_refresh_interval: 0,
+        jwks_min_refresh_interval: 1,
     };
     let auth = hie::auth::build(&settings).await.unwrap();
     assert!(auth.is_some());
@@ -218,7 +218,7 @@ async fn scopes_decide_what_a_token_may_do() {
         issuer: Some(ISSUER.into()),
         audience: Some("hie".into()),
         algorithms: vec!["RS256".into()],
-        jwks_min_refresh_interval: 0,
+        jwks_min_refresh_interval: 1,
     };
     let auth = hie::auth::build(&settings).await.unwrap();
     let (api, _dir) = engine(auth).await;
@@ -388,7 +388,7 @@ async fn an_enabled_configuration_without_an_issuer_is_refused() {
         issuer: None,
         audience: None,
         algorithms: vec!["RS256".into()],
-        jwks_min_refresh_interval: 0,
+        jwks_min_refresh_interval: 1,
     };
     let err = match hie::auth::build(&settings).await {
         Err(e) => e.to_string(),

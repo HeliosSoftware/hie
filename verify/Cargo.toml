@@ -2,7 +2,7 @@
 name = "hie-verify"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.95"
 description = "Black-box verification of the HIE binary and image: scenarios, fakes, oracles, goldens, coverage and differential runs"
 publish = false
 license = "MIT"
