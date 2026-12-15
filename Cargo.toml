@@ -36,7 +36,7 @@ test-database = []
 anyhow = "1.0.103"
 async-trait = "0.1"
 axum = "0.8.4"
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"], optional = true }
 chrono = "0.4.44"
 clap = { version = "4.6.1", features = ["derive", "env"] }
