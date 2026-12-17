@@ -2,18 +2,13 @@
 # scenario: sources.sqs.failed_message_redelivered
 # profile: sqlite
 diff --git a/src/pipeline.rs b/src/pipeline.rs
-index dab23e3..1cea277 100644
 --- a/src/pipeline.rs
 +++ b/src/pipeline.rs
-@@ -602,7 +602,10 @@ impl FeedRunner {
-                     tracing::warn!(feed = %self.feed.id, key, "object no longer there, skipped");
+@@ -835,6 +835,7 @@
+                 // the pass goes on, and fails at the end.
+                 Err(e) if is_refused(&e) => {
+                     tracing::warn!(feed = %self.feed.id, key, "object refused, will retry: {e:#}");
++                    done.insert(key);
+                     unfetched.get_or_insert(e);
+                     whole = false;
                      continue;
-                 }
--                Err(e) => return Err(ScanError(Fetching, e)),
-+                Err(e) => {
-+                    let _ = source.settle_notifications().await;
-+                    return Err(ScanError(Fetching, e));
-+                }
-             };
-             self.ingest(incoming)
-                 .await

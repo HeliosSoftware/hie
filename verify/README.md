@@ -229,7 +229,8 @@ survives fails the command. `--only <name>` runs one.
 `self-check` checks the tool: no dependency on the engine crate and no `hie::`
 path in `verify/src`, an idempotent normaliser, a canary oracle that fires on
 a leaking dummy target, coverage that fails when a tag is removed, unique ids
-and known capabilities, valid expected failures and superseded files,
+and known capabilities, mutation patches that apply to the current source and
+name scenarios on the selected profile, valid expected failures and superseded files,
 `profiles.toml` in step with the code, and the stand-ins' protocol vectors
 (SigV4, MLLP framing, JWT/JWKS, webhook signatures).
 

@@ -723,7 +723,7 @@ impl FakeClock {
         // The engine reads the file on every clock call: it must never see
         // it empty, so the new offset replaces it whole.
         let tmp = self.file.with_extension("rc.tmp");
-        std::fs::write(&tmp, format!("{secs:+.3}s\n"))?;
+        std::fs::write(&tmp, format!("{secs:+.3}\n"))?;
         std::fs::rename(&tmp, &self.file)?;
         Ok(())
     }

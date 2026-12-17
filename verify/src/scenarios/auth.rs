@@ -27,7 +27,7 @@ const TRANSFORMS: &str = "hie/transforms";
 const ALL: &str = "hie/*";
 
 /// An instance that requires bearer tokens from `idp`, refreshing its JWKS
-/// without a minimum interval unless the scenario sets one.
+/// at most once per second unless the scenario sets a longer interval.
 fn with_auth(b: InstanceBuilder, idp: &FakeIdp) -> InstanceBuilder {
     let observer = idp.clone();
     b.observer(move || observer.current_token(READ))
@@ -35,7 +35,7 @@ fn with_auth(b: InstanceBuilder, idp: &FakeIdp) -> InstanceBuilder {
         .env("HIE_AUTH_JWKS_URL", &idp.jwks_url())
         .env("HIE_AUTH_ISSUER", ISSUER)
         .env("HIE_AUTH_AUDIENCE", AUDIENCE)
-        .env("HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL", "0")
+        .env("HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL", "1")
 }
 
 /// The scope a request needs, as `docs/api.md` states it: every method on
@@ -540,13 +540,21 @@ pub fn register(r: &mut Registry) {
                 // The provider rotates: the next key is published beside the old one.
                 idp.publish(&[DEFAULT_KID, "hv-next"]);
                 let next = idp.jwt().kid("hv-next").claim("scope", READ).sign();
-                cx.check_eq("auth.jwks.new_key_after_refresh", hie.as_token(&next).get("/api/sources").await?.status, 200)?;
+                cx.wait_until("new signing key accepted", Duration::from_secs(5), || async {
+                    let status = hie.as_token(&next).get("/api/sources").await?.status;
+                    Ok((status == 200).then_some(()))
+                }).await?;
+                cx.passed("auth.jwks.new_key_after_refresh");
                 cx.check_eq("auth.jwks.refetched_on_unknown_kid", idp.jwks_fetches(), 2)?;
                 // Then retires the old one. The engine learns it at its next
                 // refresh, which an unknown kid triggers.
                 idp.publish(&["hv-next"]);
                 let stray = idp.jwt().kid("hv-stray").signed_by("hv-next").claim("scope", READ).sign();
-                cx.check_eq("auth.jwks.unknown_kid_401", hie.as_token(&stray).get("/api/sources").await?.status, 401)?;
+                let status = cx.wait_until("unknown kid triggers the next refresh", Duration::from_secs(5), || async {
+                    let status = hie.as_token(&stray).get("/api/sources").await?.status;
+                    Ok((idp.jwks_fetches() > 2).then_some(status))
+                }).await?;
+                cx.check_eq("auth.jwks.unknown_kid_401", status, 401)?;
                 let r = hie.as_token(&old).get("/api/sources").await?;
                 cx.check_eq("auth.jwks.retired_key_401", r.status, 401)?;
                 cx.check_eq("auth.jwks.next_key_still_works", hie.as_token(&next).get("/api/sources").await?.status, 200)?;
@@ -593,7 +601,6 @@ pub fn register(r: &mut Registry) {
                 idp.add_key(SigningKey::rsa("hv-next", RsaKey::B, Algorithm::RS256)?);
                 idp.set_jwks_max_age(Some(1));
                 let hie = with_auth(cx.hie("hie"), &idp)
-                    .env("HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL", "3600")
                     .start()
                     .await?;
                 let i = idp.clone();
@@ -611,8 +618,9 @@ pub fn register(r: &mut Registry) {
                     async move { Ok((i.jwks_fetches() >= seen + 2).then_some(())) }
                 })
                 .await?;
-                // The interval forbids a refetch on an unknown kid: what the
-                // engine knows came from the background refresh.
+                // Only the background task could have installed the rotated key:
+                // a lookup triggered by either request can no longer fetch it.
+                idp.faults.on("GET", "/jwks", None, Fault::Status(503));
                 let next = idp.jwt().kid("hv-next").claim("scope", READ).sign();
                 let old = idp.jwt().claim("scope", READ).sign();
                 let statuses = (
@@ -637,6 +645,7 @@ pub fn register(r: &mut Registry) {
                     ("no issuer", vec![("HIE_AUTH_JWKS_URL", idp.jwks_url())], "HIE_AUTH_* configuration"),
                     ("empty issuer", vec![("HIE_AUTH_JWKS_URL", idp.jwks_url()), ("HIE_AUTH_ISSUER", "  ".into())], "HIE_AUTH_* configuration"),
                     ("no algorithm", vec![("HIE_AUTH_JWKS_URL", idp.jwks_url()), ("HIE_AUTH_ISSUER", ISSUER.into()), ("HIE_AUTH_ALGORITHMS", " , ".into())], "HIE_AUTH_* configuration"),
+                    ("zero refresh interval", vec![("HIE_AUTH_JWKS_URL", idp.jwks_url()), ("HIE_AUTH_ISSUER", ISSUER.into()), ("HIE_AUTH_JWKS_MIN_REFRESH_INTERVAL", "0".into())], "must be at least 1 second"),
                     ("JWKS unreachable", vec![("HIE_AUTH_JWKS_URL", "http://127.0.0.1:9/jwks".into()), ("HIE_AUTH_ISSUER", ISSUER.into())], "fetching the JWKS at"),
                     ("JWKS answers 500", vec![("HIE_AUTH_JWKS_URL", format!("{}-broken", idp.jwks_url())), ("HIE_AUTH_ISSUER", ISSUER.into())], "fetching the JWKS at"),
                 ];
