@@ -4,14 +4,13 @@
 diff --git a/src/pipeline.rs b/src/pipeline.rs
 --- a/src/pipeline.rs
 +++ b/src/pipeline.rs
-@@ -583,6 +583,10 @@ impl FeedRunner {
+@@ -737,6 +737,9 @@
              .list_meta()
              .await
              .map_err(|e| ScanError(Listing, e))?;
-+        source
-+            .settle_notifications()
-+            .await
++        let announced = listed.iter().map(|(key, _, _)| key.clone()).collect();
++        source.settle_notifications(&notifications, &announced).await
 +            .map_err(|e| ScanError(Notifications, e))?;
-         for (key, name, size) in listed {
-             // Someone else's bucket keeps what we took: known by name and size,
-             // it is not downloaded again just to recognise its hash.
+         let leased = self.leased.load(Ordering::Acquire);
+         // The objects this pass dealt with: taken, already taken, or gone.
+         let mut done = HashSet::new();

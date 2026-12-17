@@ -1771,6 +1771,56 @@ fn s3(r: &mut Registry) {
     );
 
     r.add(
+        scn!("sources.s3.raised_whole_object_limit")
+            .caps(&["sources.s3.whole_object_limit"])
+            .about("a CSV announced by the queue above the size limit raises an alert and stays in the bucket until a listing under a raised limit takes it")
+            .run(|cx| async move {
+                let secret = cx.canary("s3-secret");
+                let ring = keyring(&[(AK, &secret)]);
+                let s3 = cx.fake_s3("s3", "drops", Access::Signed(ring.clone())).await?;
+                let queue = cx.fake_sqs(ring).await?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                store_credential(&hie, "bucket-key", AK, &secret).await?;
+                let mut def = on_demand(s3_source("limited", &s3,
+                    json!({"credential": "bucket-key", "queue": queue.engine_url(),
+                           "relist_seconds": 3600, "max_whole_object_mib": 1})));
+                create_source(&hie, def.clone()).await?;
+                quiet(&cx, &hie, "limited").await?;
+                let mut csv = b"id,name\n1,Patient\n".to_vec();
+                csv.resize(1024 * 1024 + 1, b'\n');
+                let lists = s3.ops_of("list").len();
+                let notice = sqs::s3_event("drops", "in/large.csv", csv.len());
+                s3.put_object("in/large.csv", csv);
+                queue.send(&notice.to_string());
+                let loads = settle(&cx, &hie, "limited", 1).await?;
+                cx.check("sources.s3.whole_object_refused",
+                    loads.len() == 1 && loads[0]["status"] == "unreadable"
+                        && loads[0]["error"].as_str().is_some_and(|e| e.contains("max_whole_object_mib"))
+                        && s3.object("in/large.csv").is_some(),
+                    format!("loads {loads:?}, keys {:?}", s3.keys()))?;
+                wait_alert(&cx, &hie, "unreadable_file", "large.csv").await?;
+                check(&cx, &hie, "limited").await?;
+                cx.check_eq("sources.s3.whole_object_queue_refusal",
+                    (s3.ops_of("list").len(), queue.remaining()), (lists, Vec::<String>::new()))?;
+                let gets = s3.ops_of("get").len();
+                hie.restart().await?;
+                check(&cx, &hie, "limited").await?;
+                cx.check_eq("sources.s3.whole_object_skipped", (s3.ops_of("get").len(), s3.ops_of("list").len() > lists), (gets, true))?;
+
+                let lists = s3.ops_of("list").len();
+                def["source"]["max_whole_object_mib"] = json!(2);
+                hie.put("/api/sources/limited", def).await?.ok_json(200)?;
+                let loads = settle(&cx, &hie, "limited", 2).await?;
+                cx.check("sources.s3.whole_object_recovered",
+                    loads.len() == 2 && loads.iter().any(|l| l["sent"] == 1)
+                        && hfs.ledger_len() == 1 && s3.ops_of("list").len() > lists,
+                    format!("loads after raising the limit {loads:?}"))?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("sources.s3.read_only")
             .caps(&["sources.s3.read_only"])
             .about("a read-only source writes nothing, skips what it took by name and size, and records nothing for the same content under a new name")
@@ -2515,7 +2565,7 @@ fn sqs_notifications(r: &mut Registry) {
     r.add(
         scn!("sources.s3.spool_failure")
             .caps(&["sources.s3.spool"])
-            .about("an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails, the object is neither taken nor skipped and its announcement stays; once it can, the object is taken and nothing is left in bulk_dir")
+            .about("an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails, the object is neither taken nor skipped and its announcement stays. After recovery the queue pass takes the object and leaves bulk_dir empty, and the next full listing clears the alert")
             .run(|cx| async move {
                 let secret = cx.canary("s3-secret");
                 let ring = keyring(&[(AK, &secret)]);
@@ -2566,7 +2616,7 @@ fn sqs_notifications(r: &mut Registry) {
                 let alerts = alerts_of(&hie, "spool").await?;
                 cx.check(
                     "sources.s3.spool_alert_raised",
-                    alerts.len() == 1
+                    alerts.len() == 1 && alerts[0]["cleared_at"].is_null()
                         && alerts[0]["message"].as_str().is_some_and(|m| {
                             m.contains("spooling in/a.ndjson") && !m.contains("data/bulk")
                         }),
@@ -2601,6 +2651,22 @@ fn sqs_notifications(r: &mut Registry) {
                     left.is_empty(),
                     format!("left under bulk_dir: {left:?}"),
                 )?;
+                let id = &alerts[0]["id"];
+                check(&cx, &hie, "sp").await?;
+                let after_queue = alerts_of(&hie, "spool").await?;
+                cx.check("sources.s3.spool_alert_waits_for_listing",
+                    after_queue.iter().any(|a| &a["id"] == id && a["cleared_at"].is_null()),
+                    format!("alerts after queue recovery {after_queue:?}"))?;
+
+                // A fresh runner lists the bucket before it reads the queue.
+                let lists = s3.ops_of("list").len();
+                hie.restart().await?;
+                check(&cx, &hie, "sp").await?;
+                let after_listing = alerts_of(&hie, "spool").await?;
+                cx.check("sources.s3.spool_alert_cleared",
+                    s3.ops_of("list").len() > lists &&
+                        after_listing.iter().any(|a| &a["id"] == id && a["cleared_at"].is_string()),
+                    format!("alerts after listing {after_listing:?}"))?;
                 Ok(())
             }),
     );
@@ -3275,7 +3341,7 @@ fn fhir_server(r: &mut Registry) {
 
     r.add(
         scn!("sources.fhir_server.echoed_secrets_out_of_api")
-            .caps(&["sources.fhir_server.error_bodies"])
+            .caps(&["sources.fhir_server.error_bodies", "sources.alert.listener"])
             .about("when the server or its token endpoint answers an error whose body echoes the bearer token or the client secret, the failed pass reports a fixed sentence and no API answer (sources, checks, loads, events, alerts, monitoring) carries either")
             // The engine log is asserted by sources.fhir_server.echoed_secrets_withheld.
             .allow(Allow::Canary { canary: "source-token", channel: "log" })
@@ -3283,19 +3349,6 @@ fn fhir_server(r: &mut Registry) {
             .run(|cx| async move {
                 let (hie, token, secret) = echoing_servers(&cx).await?;
                 let mut api = BTreeMap::new();
-                for path in [
-                    "/api/sources",
-                    "/api/sources/bearer",
-                    "/api/sources/cc",
-                    "/api/loads",
-                    "/api/events?source=bearer",
-                    "/api/events?source=cc",
-                    "/api/alerts",
-                    "/api/monitoring/status",
-                ] {
-                    let body = String::from_utf8_lossy(&hie.get(path).await?.body).to_string();
-                    api.insert(path.to_string(), body.contains(&token) || body.contains(&secret));
-                }
                 let fixed = "listing the source failed; the engine log has the details";
                 let mut checks = Vec::new();
                 for id in ["bearer", "cc"] {
@@ -3312,6 +3365,23 @@ fn fhir_server(r: &mut Registry) {
                     checks,
                     vec![(Some("failed".to_string()), Some(fixed.to_string())); 2],
                 )?;
+                for path in [
+                    "/api/sources",
+                    "/api/sources/bearer",
+                    "/api/sources/cc",
+                    "/api/loads",
+                    "/api/events?source=bearer",
+                    "/api/events?source=cc",
+                    "/api/alerts",
+                    "/api/monitoring/status",
+                ] {
+                    let body = String::from_utf8_lossy(&hie.get(path).await?.body).to_string();
+                    api.insert(path.to_string(), body.contains(&token) || body.contains(&secret));
+                }
+                let listener_alerts = alerts_of(&hie, "listener").await?;
+                cx.check("sources.fhir_server.no_listener_alert",
+                    listener_alerts.is_empty(),
+                    "the outgoing FHIR requests raised an inbound listener alert")?;
                 let leaked: Vec<String> =
                     api.into_iter().filter(|(_, l)| *l).map(|(p, _)| p).collect();
                 cx.check_eq("sources.fhir_server.echo_not_in_api", leaked, Vec::<String>::new())?;

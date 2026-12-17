@@ -1260,6 +1260,34 @@ fn stores(r: &mut Registry) {
             }),
     );
 
+    r.add(
+        scn!("ingest.store.postgres_from_yaml")
+            .caps(&["ingest.store_postgres_yaml"])
+            .about("a PostgreSQL URL in hie.yaml opens the configured database when the environment provides no override")
+            .profiles(&[Profile::Postgres])
+            .run(|cx| async move {
+                let url = cx.pg_url().context("the postgres profile gives a database")?;
+                let (_, address) = url.split_once("://").context("expected a PostgreSQL URL")?;
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs)
+                    .no_env("HIE_DATABASE_URL")
+                    .set("database", format!("PostgreSQL://{address}"))
+                    .prepare().await?;
+                // The URL can contain the operator's PostgreSQL password.
+                // Keep this config private and remove it before artifact collection.
+                let config = hie.path("hie.yaml");
+                tempfile::NamedTempFile::new_in(hie.dir())?.persist(&config)?;
+                let _private_config = tempfile::TempPath::try_from_path(config)?;
+                hie.start().await?;
+                let tables = pg_count(&url, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')").await?;
+                cx.check("ingest.store.yaml_opens_postgres", tables > 0, "no tables in the configured database")?;
+                cx.check("ingest.store.yaml_no_url_directory",
+                    !hie.path("PostgreSQL:").exists() && !hie.path("postgresql:").exists(),
+                    "a local directory was created from the database URL")?;
+                Ok(())
+            }),
+    );
+
     // The only scenario that sets HIE_TEST_DATABASE_URL, which a released
     // binary does not read (docs/development.md). It points at this run's own
     // throwaway database, dropped with it.

@@ -128,9 +128,9 @@ covers = ["alert_kind:unreadable_file"]
 
 [[capability]]
 id = "sources.alert.listener"
-summary = "An MLLP port that cannot be bound raises a listener alert and is tried again"
+summary = "An MLLP port that cannot be bound raises a listener alert and is tried again. An outbound FHIR request failure raises no listener alert"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.mllp.listening", "sources.alert.listener_raised", "sources.mllp.listener_retried"]
+assertions = ["sources.mllp.listening", "sources.alert.listener_raised", "sources.mllp.listener_retried", "sources.fhir_server.no_listener_alert"]
 covers = ["alert_kind:listener"]
 
 [[capability]]
@@ -201,10 +201,16 @@ assertions = ["sources.sqs.redelivery_pass_failed", "sources.sqs.redelivered_tak
 
 
 [[capability]]
-id = "sources.s3.spool"
-summary = "an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails without taking or skipping the object or deleting its announcement, and a spool alert opens that names no local path; afterwards it is taken and bulk_dir is left empty"
+id = "sources.s3.whole_object_limit"
+summary = "An announced CSV larger than max_whole_object_mib raises an unreadable_file alert and stays in the bucket without repeated downloads. A full listing takes it when the limit is raised"
 profiles = ["sqlite", "postgres"]
-assertions = ["sources.s3.spool_failure_holds", "sources.s3.spool_failure_logged", "sources.s3.spool_alert_raised", "sources.s3.spool_recovered"]
+assertions = ["sources.s3.whole_object_refused", "sources.s3.whole_object_queue_refusal", "sources.s3.whole_object_skipped", "sources.s3.whole_object_recovered"]
+
+[[capability]]
+id = "sources.s3.spool"
+summary = "an object read as a stream for $bulk-submit is spooled under bulk_dir: while the spool cannot be written the pass fails without taking or skipping the object or deleting its announcement, and a spool alert opens that names no local path; afterwards it is taken and bulk_dir is left empty. The alert stays open through queue recovery and clears on a full listing"
+profiles = ["sqlite", "postgres"]
+assertions = ["sources.s3.spool_failure_holds", "sources.s3.spool_failure_logged", "sources.s3.spool_alert_raised", "sources.s3.spool_recovered", "sources.s3.spool_alert_waits_for_listing", "sources.s3.spool_alert_cleared"]
 covers = ["alert_kind:spool"]
 
 [[capability]]
@@ -1279,7 +1285,7 @@ covers = []
 
 [[capability]]
 id = "auth.startup"
-summary = "auth on with a missing JWKS URL or issuer, an empty algorithm list or an unreachable JWKS refuses the start"
+summary = "auth on with a missing JWKS URL or issuer, an empty algorithm list, a zero refresh interval or an unreachable JWKS refuses the start"
 profiles = ["sqlite", "postgres"]
 assertions = ["auth.startup.refused"]
 covers = ["env:HIE_AUTH_JWKS_URL", "env:HIE_AUTH_ISSUER", "env:HIE_AUTH_ALGORITHMS"]
@@ -1530,6 +1536,12 @@ summary = "HIE_DATABASE_URL puts the store in PostgreSQL, whatever hie.yaml's da
 profiles = ["postgres"]
 assertions = ["ingest.store.no_sqlite_file", "ingest.store.rows_in_postgres"]
 covers = ["env:HIE_DATABASE_URL"]
+
+[[capability]]
+id = "ingest.store_postgres_yaml"
+summary = "A PostgreSQL URL in hie.yaml opens that database without creating a local directory from the URL"
+profiles = ["postgres"]
+assertions = ["ingest.store.yaml_opens_postgres", "ingest.store.yaml_no_url_directory"]
 
 [[capability]]
 id = "ingest.store_selection"

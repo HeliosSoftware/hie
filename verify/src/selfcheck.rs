@@ -39,6 +39,7 @@ pub async fn run(repo: &Path) -> Result<i32> {
         "expected failures name real scenarios, dates and engine lines",
         expected_failures(repo),
     ));
+    checks.push(("mutations apply to this checkout", mutations_apply(repo)));
     checks.push(("catalog: superseded test files exist", superseded(repo)));
     checks.push((
         "profiles.toml matches the profiles and tiers",
@@ -319,6 +320,43 @@ fn registry(repo: &Path) -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+fn mutations_apply(repo: &Path) -> Result<()> {
+    let registry = Registry::all();
+    let mut stale = Vec::new();
+    for mutation in crate::mutate::load(repo)? {
+        let profile = Profile::parse(&mutation.profile)
+            .with_context(|| format!("{}: unknown profile {}", mutation.name, mutation.profile))?;
+        for scenario in &mutation.scenarios {
+            if !registry
+                .scenarios
+                .iter()
+                .any(|s| s.id == scenario && s.profiles.contains(&profile))
+            {
+                stale.push(format!(
+                    "{}: no scenario {scenario} on {}",
+                    mutation.name, mutation.profile
+                ));
+            }
+        }
+        let output = std::process::Command::new("git")
+            .args(["apply", "--check", "--whitespace=nowarn"])
+            .arg(&mutation.path)
+            .current_dir(repo)
+            .output()?;
+        if !output.status.success() {
+            stale.push(format!(
+                "{}: {}",
+                mutation.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    if !stale.is_empty() {
+        bail!("{}", stale.join("\n"));
     }
     Ok(())
 }
