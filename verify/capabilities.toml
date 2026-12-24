@@ -1083,6 +1083,8 @@ assertions = [
   "api.loads.id_now_manifest.retry_409",
   "api.loads.id_now_manifest.reprocess_409",
   "api.loads.id_now_manifest.nothing_changed",
+  "api.loads.id_now_manifest.manifest_deleted_204",
+  "api.loads.id_now_manifest.taken_over",
 ]
 supersedes = ["tests/loads.rs"]
 
