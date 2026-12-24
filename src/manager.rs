@@ -462,10 +462,9 @@ impl SourceManager {
             ),
             &self.bulk_dir,
         )?;
-        // Created again while the deleted one's runner still finishes under
-        // this instance's lease, or left so by a stop: it is run again.
+        // Created again after a delete here, whose runner may still be ending.
         self.db
-            .mark_lease_deleted(&feed.id, crate::pipeline::instance_id(), false)?;
+            .source_starts(&feed.id, crate::pipeline::instance_id())?;
         if self.stamp_source && feed.direct_bulk() && !feed.is_manifest() {
             tracing::warn!(
                 feed = %feed.id,
@@ -985,19 +984,11 @@ impl SourceManager {
         // Its waiting checks will not be answered here, so they fail first: a
         // store that refuses leaves the source as it was, for the delete to be
         // sent again. Another instance holding the source may still run its own
-        // definition of it, and keeps them.
+        // definition of it, and keeps them. The other instances are told with it
+        // that this one takes no more rows, though its runner may hold the lease
+        // until it has ended.
         self.db
-            .fail_pending_checks(
-                id,
-                crate::pipeline::instance_id(),
-                crate::db::CheckFailure::Deleted,
-            )
-            // The lease stays until the runner has ended; the other instances
-            // are told now that it takes no more rows.
-            .and_then(|_| {
-                self.db
-                    .mark_lease_deleted(id, crate::pipeline::instance_id(), true)
-            })
+            .delete_source(id, crate::pipeline::instance_id())
             .map_err(|e| {
                 if crate::db::is_busy(&e) {
                     ManagerError::StoreBusy

@@ -127,7 +127,9 @@ pub(super) async fn submit_manifest(
     let admitted = match admission {
         Admission::New(admitted) => admitted,
         Admission::Existing(load) => {
-            let detail = load_detail(&s, load)?.ok_or_else(|| super::not_found("load"))?;
+            let detail = load_detail(&s, load)
+                .await?
+                .ok_or_else(|| super::not_found("load"))?;
             return Ok((StatusCode::OK, located(load), axum::Json(detail)).into_response());
         }
         Admission::InProgress => {
@@ -180,7 +182,7 @@ pub(super) async fn submit_manifest(
     match s.db.manifest_dispatch(&token, deadline_ms) {
         Ok(true) => {}
         Ok(false) => {
-            if let Some(detail) = load_detail(&s, load).ok().flatten() {
+            if let Some(detail) = load_detail(&s, load).await.ok().flatten() {
                 return Ok(
                     (StatusCode::ACCEPTED, located(load), axum::Json(detail)).into_response()
                 );
@@ -255,7 +257,7 @@ async fn listed(s: &AppState, token: &str, load: i64, accepted: bool, known: Val
         }
     }
     let answer = match written {
-        Some(_) => load_detail(s, load).ok().flatten(),
+        Some(_) => load_detail(s, load).await.ok().flatten(),
         None => None,
     };
     match answer {
@@ -303,7 +305,7 @@ async fn refused(
         Some(true) => {}
         // Its source moved it meanwhile: answered as it is now.
         Some(false) => {
-            let detail = load_detail(s, load).ok().flatten().unwrap_or(known);
+            let detail = load_detail(s, load).await.ok().flatten().unwrap_or(known);
             return (StatusCode::ACCEPTED, located(load), axum::Json(detail)).into_response();
         }
         None => return (StatusCode::ACCEPTED, located(load), axum::Json(known)).into_response(),

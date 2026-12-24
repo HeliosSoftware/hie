@@ -301,6 +301,15 @@ impl From<ManagerError> for ApiError {
 
 type ApiResult = Result<Json<Value>, ApiError>;
 
+/// A store error, told apart when the store was only busy.
+fn store_error(e: anyhow::Error) -> ApiError {
+    if crate::db::is_busy(&e) {
+        ApiError::store_busy()
+    } else {
+        e.into()
+    }
+}
+
 fn not_found(what: &str) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, format!("{what} not found"))
 }
@@ -1107,8 +1116,16 @@ fn manifest_load(row: &mut Value) -> bool {
 }
 
 /// One load as `GET /api/loads/{id}` answers it, its failures included;
-/// `None` when there is no such load.
-fn load_detail(s: &AppState, file_id: i64) -> Result<Option<Value>, ApiError> {
+/// `None` when there is no such load. On a blocking thread, as the lists: it
+/// may read the sources folder.
+async fn load_detail(s: &AppState, file_id: i64) -> Result<Option<Value>, ApiError> {
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || read_load_detail(&s, file_id))
+        .await
+        .map_err(anyhow::Error::new)?
+}
+
+fn read_load_detail(s: &AppState, file_id: i64) -> Result<Option<Value>, ApiError> {
     let Some(mut load) = load_rows(s, &[file_id])?.into_iter().next() else {
         return Ok(None);
     };
@@ -1157,14 +1174,10 @@ async fn list_files(
 /// purpose included, as kind `filtered`), each with sample rows, so a
 /// person can see what went wrong and retry the rows after a fix.
 async fn get_load(State(s): State<AppState>, Path(file_id): Path<i64>) -> ApiResult {
-    // On a blocking thread, as the lists: it may read the sources folder.
-    tokio::task::spawn_blocking(move || {
-        load_detail(&s, file_id)?
-            .map(Json)
-            .ok_or_else(|| not_found(&format!("load {file_id}")))
-    })
-    .await
-    .map_err(anyhow::Error::new)?
+    load_detail(&s, file_id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found(&format!("load {file_id}")))
 }
 
 #[derive(Deserialize, Default)]
@@ -1185,7 +1198,8 @@ async fn retry_load(
         s.db.query_json(
             "SELECT feed_id, CASE WHEN manifest IS NULL THEN 0 ELSE 1 END AS manifest FROM files WHERE id = $1 AND listed = 1",
             params![file_id],
-        )?
+        )
+        .map_err(store_error)?
         .into_iter()
         .next()
         .ok_or_else(|| not_found(&format!("load {file_id}")))?;
@@ -1280,7 +1294,8 @@ async fn reprocess(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let raw = body.and_then(|Json(b)| b.raw);
     let source_id =
-        s.db.query_json("SELECT feed_id FROM records WHERE id = $1", params![id])?
+        s.db.query_json("SELECT feed_id FROM records WHERE id = $1", params![id])
+            .map_err(store_error)?
             .first()
             .and_then(|r| r["feed_id"].as_str())
             .map(str::to_string)

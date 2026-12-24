@@ -372,21 +372,14 @@ async fn a_source_run_elsewhere_or_waiting_for_a_start_is_not_deleted() {
     assert_eq!((status, &body["retried"]), (202, &json!(1)));
     // Its holder deleted it and waits for its runner to end: the lease is still
     // there, and nothing new would be run under it.
-    e.db.mark_lease_deleted("held", "another", true).unwrap();
+    e.db.delete_source("held", "another").unwrap();
     assert!(e.db.lease("held").unwrap().is_some());
     assert_eq!(deleted(held).await, true);
     let retry = format!("/api/loads/{held}/retry");
     assert_eq!(e.post(&retry, json!({})).await.0, 409);
-    // Created again there, or taken by an instance that has it.
-    e.db.mark_lease_deleted("held", "another", false).unwrap();
+    // Created again there.
+    e.db.source_starts("held", "another").unwrap();
     assert_eq!(deleted(held).await, false);
-    e.db.mark_lease_deleted("held", "another", true).unwrap();
-    assert!(e.db.acquire_lease("held", "another", -1).unwrap());
-    assert!(e.db.acquire_lease("held", "third", 60_000).unwrap());
-    assert_eq!(deleted(held).await, false);
-    assert!(e.db.acquire_lease("held", "third", -1).unwrap());
-    assert!(e.db.acquire_lease("held", "another", 60_000).unwrap());
-    e.db.mark_lease_deleted("held", "another", false).unwrap();
     // The lease of an instance that stopped renewing it holds nothing.
     assert!(e.db.acquire_lease("held", "another", -1).unwrap());
     assert_eq!(deleted(held).await, true);

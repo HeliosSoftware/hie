@@ -1611,9 +1611,10 @@ fn unquoted(text: &str) -> String {
 pub fn source_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")))
-        .collect();
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()
+        .with_context(|| format!("reading {}", dir.display()))?;
+    entries.retain(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")));
     entries.sort();
     Ok(entries)
 }
@@ -1664,7 +1665,10 @@ pub fn find_source(
 /// not a start could run it: the sources that have a definition on disk. None
 /// when there is no such folder.
 pub fn defined_ids(dir: &Path, ids: &SourceIds) -> Result<HashSet<String>> {
-    if !dir.exists() {
+    let there = dir
+        .try_exists()
+        .with_context(|| format!("reading {}", dir.display()))?;
+    if !there {
         return Ok(HashSet::new());
     }
     let mut known = ids.known.lock().expect("source ids lock");
