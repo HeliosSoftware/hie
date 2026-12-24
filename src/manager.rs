@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -160,6 +160,38 @@ async fn hand_over(id: &str, mut predecessors: Vec<RunnerTask>, grace: Duration)
     }
 }
 
+/// The sweeps of a source's deletes that may still run, by source id.
+type SweepMap = Mutex<HashMap<String, Vec<tokio::sync::watch::Receiver<()>>>>;
+
+/// A delete's sweep of the alerts its runner leaves open, not done yet. Its
+/// end, in whatever way, signals the runners of the source created again and
+/// takes its entry out of the map.
+struct Sweep {
+    manager: Weak<SourceManager>,
+    id: String,
+    /// Nothing is ever sent: it closes. `None` only while this is dropped.
+    done: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        drop(self.done.take());
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        let mut sweeps = manager
+            .sweeps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(left) = sweeps.get_mut(&self.id) {
+            left.retain(|s| s.has_changed().is_ok());
+            if left.is_empty() {
+                sweeps.remove(&self.id);
+            }
+        }
+    }
+}
+
 pub struct SourceManager {
     python: String,
     runtime_dir: PathBuf,
@@ -183,6 +215,10 @@ pub struct SourceManager {
     /// Per source id, in the order they were started, the runner tasks that may
     /// still run, deleted sources included. Locked only inside `sources`.
     runners: Mutex<HashMap<String, Vec<RunnerTask>>>,
+    /// Per source id, the deletes whose sweep of its alerts has not run yet:
+    /// a runner of the source created again makes no pass before them. Apart
+    /// from `runners`, whose tasks are aborted when they take too long.
+    sweeps: SweepMap,
     handover_grace_ms: AtomicU64,
     /// Set by `stop`, under `sources`: no runner starts after it.
     stopping: AtomicBool,
@@ -247,6 +283,7 @@ impl SourceManager {
             secrets,
             sources: Mutex::new(BTreeMap::new()),
             runners: Mutex::new(HashMap::new()),
+            sweeps: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             source_ids: Default::default(),
             webhook_sender: Mutex::new(None),
@@ -336,6 +373,32 @@ impl SourceManager {
             tasks.retain(|t| !t.finished());
             !tasks.is_empty() || sources.contains_key(id)
         });
+    }
+
+    /// Announces the sweep of a delete of source `id`, over when dropped.
+    fn sweep(self: &Arc<Self>, id: &str) -> Sweep {
+        let (done, over) = tokio::sync::watch::channel(());
+        self.sweeps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(id.to_string())
+            .or_default()
+            .push(over);
+        Sweep {
+            manager: Arc::downgrade(self),
+            id: id.to_string(),
+            done: Some(done),
+        }
+    }
+
+    /// The sweeps of source `id` that may still run.
+    fn sweeps_of(&self, id: &str) -> Vec<tokio::sync::watch::Receiver<()>> {
+        self.sweeps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The lock a change of source `id` holds. The map keeps it while a handle
@@ -439,11 +502,17 @@ impl SourceManager {
         // source started before it has ended: after its current record, or
         // aborted after `grace`. Spawned here, so the order is the order of `start`.
         let predecessors = tasks.clone();
+        let sweeps = self.sweeps_of(&id);
         let (done, ended) = tokio::sync::watch::channel(());
         let manager = Arc::downgrade(self);
         let task = tokio::spawn(async move {
             let _done = done;
             hand_over(&id, predecessors, grace).await;
+            // What a delete of the source has still to clear goes first: a
+            // pass would take an alert about to end for its own.
+            for mut sweep in sweeps {
+                while sweep.changed().await.is_ok() {}
+            }
             // Every earlier runner has ended: the registrations the current
             // definition does not need can go.
             if let Some(manager) = manager.upgrade() {
@@ -937,19 +1006,25 @@ impl SourceManager {
         }
         let manager = Arc::downgrade(self);
         let grace = Duration::from_millis(self.handover_grace_ms.load(Ordering::Relaxed));
+        // Known before the source's lock is let go, so a create sees it.
+        let sweep = self.sweep(id);
         let id = id.to_string();
         tokio::spawn(async move {
             hand_over(&id, halted, grace).await;
-            // The runner has ended, alerts it raised while it drained
-            // included; a runner of a source created again starts only now.
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            pause_point!(await manager, "manager:sweep:before");
+            // The runner has ended, and what only it would clear is no one's
+            // any more, the alerts it raised while it drained included. A
+            // runner of the source created again makes its first pass only
+            // once this is done.
             let ended_at = crate::db::now_ms();
-            if let Some(manager) = manager.upgrade() {
-                manager.cleanup_refs(&id).await;
-                // What only the ended runner would clear is no one's any more.
-                manager
-                    .alerts
-                    .end_orphans(&id, ended_at, crate::pipeline::instance_id());
-            }
+            manager
+                .alerts
+                .end_orphans(&id, ended_at, crate::pipeline::instance_id());
+            drop(sweep);
+            manager.cleanup_refs(&id).await;
         });
         // Answered once its port is closed and its connections ended: nothing
         // is acknowledged for the source after the delete. Waited for last,
