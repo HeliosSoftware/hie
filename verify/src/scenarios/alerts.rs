@@ -1396,23 +1396,30 @@ fn source_delete(r: &mut Registry) {
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 let all = loop {
                     let all = alerts(&hie).await?;
-                    let left = all.iter().any(|x| ended.contains(&x["id"].as_i64().unwrap_or(0)) && x["cleared_at"].is_null());
+                    let left = all.iter().any(|x| x["cleared_at"].is_null() && x["id"].as_i64().is_some_and(|id| ended.contains(&id)));
                     if !left || std::time::Instant::now() > deadline {
                         break all;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 };
-                let wrong: Vec<&Value> = all
+                // Each alert is still listed, once, cleared by its source's delete.
+                let source_of = |id: i64| before.iter().find(|x| x["id"] == id).map(|x| x["source_id"].clone());
+                let wrong: Vec<(i64, Vec<&Value>)> = ended
                     .iter()
-                    .filter(|x| ended.contains(&x["id"].as_i64().unwrap_or(0)))
-                    .filter(|x| {
-                        x["cleared_reason"] != format!("{}: the source was deleted", x["source_id"].as_str().unwrap_or(""))
+                    .map(|id| (*id, all.iter().filter(|x| x["id"] == *id).collect::<Vec<_>>()))
+                    .filter(|(id, rows)| {
+                        let source = source_of(*id).unwrap_or_default();
+                        let reason = format!("{}: the source was deleted", source.as_str().unwrap_or(""));
+                        !(rows.len() == 1
+                            && rows[0]["source_id"] == source
+                            && rows[0]["cleared_at"].is_string()
+                            && rows[0]["cleared_reason"] == reason)
                     })
                     .collect();
                 cx.check(
                     "alerts.source_delete.rule_alerts_cleared",
                     ended.len() == ending.len() && wrong.is_empty(),
-                    format!("alerts {ended:?} open before the deletes, not ended by them: {wrong:?}"),
+                    format!("alerts {ended:?} open before the deletes; the rows of those not ended by them: {wrong:?}"),
                 )?;
                 let hook = w.clone();
                 let sent = ended.clone();
