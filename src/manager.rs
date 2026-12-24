@@ -2,7 +2,7 @@
 //! through the API, persisted as the files `config::load` reads, and run without
 //! a restart.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ pub enum ManagerError {
     InvalidDefinition(String),
     NotFound(String),
     Conflict(String),
+    /// The rows are those of a source that was deleted: nothing would run them.
+    SourceDeleted(String),
     /// What the request asks has no meaning for this kind of source.
     NotSupported(String),
     /// Too much running already; the same request may succeed later.
@@ -298,6 +300,80 @@ impl SourceManager {
         Ok(admit(&feed))
     }
 
+    /// Those of `ids` whose source was deleted, as this instance sees it: it has
+    /// no such source, no other instance runs one, and no file in the sources
+    /// folder has the id (a definition that waits for the next start). A folder
+    /// that cannot be read leaves that unknown: an error when `strict`, and
+    /// otherwise none of them is called deleted. Reads files: not for an async
+    /// worker.
+    pub fn deleted_sources<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+        strict: bool,
+    ) -> Result<HashSet<String>> {
+        let mut absent: HashSet<&str> = ids.into_iter().collect();
+        {
+            let sources = self.sources.lock().expect("manager mutex");
+            absent.retain(|id| !sources.contains_key(*id));
+        }
+        let mut deleted = HashSet::new();
+        for id in absent {
+            if !self.db.runs_elsewhere(id, crate::pipeline::instance_id())? {
+                deleted.insert(id.to_string());
+            }
+        }
+        if deleted.is_empty() {
+            return Ok(deleted);
+        }
+        match crate::config::defined_ids(&self.sources_dir, &self.source_ids) {
+            Ok(defined) => deleted.retain(|id| !defined.contains(id)),
+            Err(e) => {
+                tracing::warn!("which sources are deleted cannot be told: {e:#}");
+                anyhow::ensure!(
+                    !strict,
+                    "the sources folder cannot be read, so whether the source was deleted is not known; nothing was changed"
+                );
+                deleted.clear();
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Runs `put_back`, which puts rows of source `id` back at the start,
+    /// unless the source was deleted (`SourceDeleted`) or that cannot be told:
+    /// then nothing changes. Under the source's lock: a delete through this
+    /// instance comes before it or after it, never during.
+    pub async fn unless_deleted<T>(
+        self: &Arc<Self>,
+        id: &str,
+        put_back: impl FnOnce() -> Result<T>,
+    ) -> Result<T, ManagerError> {
+        let of_store = |e: anyhow::Error| {
+            if crate::db::is_busy(&e) {
+                ManagerError::StoreBusy
+            } else {
+                ManagerError::Internal(e)
+            }
+        };
+        let lock = self.source_lock(id);
+        let _changing = lock.lock().await;
+        let (manager, source) = (self.clone(), id.to_string());
+        let deleted = tokio::task::spawn_blocking(move || {
+            manager
+                .deleted_sources([source.as_str()], true)
+                .map(|deleted| !deleted.is_empty())
+        })
+        .await
+        .map_err(anyhow::Error::new)?
+        .map_err(of_store)?;
+        if deleted {
+            return Err(ManagerError::SourceDeleted(format!(
+                "source {id} was deleted, so nothing would run the rows again; they stay as they are"
+            )));
+        }
+        put_back().map_err(of_store)
+    }
+
     /// Whether the FHIR server answers, as this engine sees it.
     pub fn destination(&self) -> Arc<crate::destination::Destination> {
         self.fhir.destination().clone()
@@ -386,6 +462,9 @@ impl SourceManager {
             ),
             &self.bulk_dir,
         )?;
+        // Created again after a delete here, whose runner may still be ending.
+        self.db
+            .source_starts(&feed.id, crate::pipeline::instance_id())?;
         if self.stamp_source && feed.direct_bulk() && !feed.is_manifest() {
             tracing::warn!(
                 feed = %feed.id,
@@ -410,13 +489,15 @@ impl SourceManager {
         #[cfg(all(test, feature = "secrets-native"))]
         let runner = runner.with_pause(self.pause.lock().expect("pause mutex").clone());
         let runner = Arc::new(runner);
-        let control = Arc::new(RunnerControl::default());
         let id = feed.id.clone();
         let grace = Duration::from_millis(self.handover_grace_ms.load(Ordering::Relaxed));
         let mut sources = self.sources.lock().expect("manager mutex");
         if self.stopping.load(Ordering::Acquire) {
             anyhow::bail!("the engine is stopping");
         }
+        let control = Arc::new(sources.get(&id).map_or_else(RunnerControl::default, |p| {
+            RunnerControl::replacing(&p.control)
+        }));
         let previous = sources.insert(
             id.clone(),
             Managed {
@@ -901,17 +982,20 @@ impl SourceManager {
     pub async fn delete(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
         let lock = self.source_lock(id);
         let _changing = lock.lock().await;
-        self.require(id)?;
+        let control = {
+            let sources = self.sources.lock().expect("manager mutex");
+            sources.get(id).map(|managed| managed.control.clone())
+        }
+        .ok_or_else(|| ManagerError::NotFound(format!("source {id} not found")))?;
         // Its waiting checks will not be answered here, so they fail first: a
         // store that refuses leaves the source as it was, for the delete to be
         // sent again. Another instance holding the source may still run its own
-        // definition of it, and keeps them.
-        self.db
-            .fail_pending_checks(
-                id,
-                crate::pipeline::instance_id(),
-                crate::db::CheckFailure::Deleted,
-            )
+        // definition of it, and keeps them. The other instances are told with it
+        // that this one takes no more rows, though its runner may hold the lease
+        // until it has ended; the runner stops with it, so it takes no lease
+        // that does not say so.
+        control
+            .stop_recorded(|| self.db.delete_source(id, crate::pipeline::instance_id()))
             .map_err(|e| {
                 if crate::db::is_busy(&e) {
                     ManagerError::StoreBusy

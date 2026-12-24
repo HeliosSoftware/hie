@@ -1060,6 +1060,34 @@ covers = ["route:GET /api/loads/{file_id}"]
 supersedes = ["tests/api.rs"]
 
 [[capability]]
+id = "api.loads.source_deleted"
+summary = "A load of a deleted source says so (source_deleted), and POST /api/loads/{id}/retry and /api/records/{id}/reprocess answer 409 source_deleted with nothing changed, until a source is created with the id"
+profiles = ["sqlite", "postgres"]
+assertions = [
+  "api.loads.source_deleted.false_while_running",
+  "api.loads.source_deleted.deleted_204",
+  "api.loads.source_deleted.true_after_delete",
+  "api.loads.source_deleted.retry_409",
+  "api.loads.source_deleted.reprocess_409",
+  "api.loads.source_deleted.nothing_changed",
+  "api.loads.source_deleted.taken_over",
+]
+supersedes = ["tests/loads.rs"]
+
+[[capability]]
+id = "api.loads.source_held_elsewhere"
+summary = "A source another instance holds is not deleted for an instance that lacks it: its loads say so and its rows can be put back; once the holder deletes it, both refuse at once, also while its last delivery is in flight"
+profiles = ["postgres"]
+assertions = [
+  "api.loads.source_held_elsewhere.not_deleted",
+  "api.loads.source_held_elsewhere.retry_202",
+  "api.loads.source_held_elsewhere.deleted_204",
+  "api.loads.source_held_elsewhere.refused_while_it_ends",
+  "api.loads.source_held_elsewhere.unfinished_says_deleted",
+  "api.loads.source_held_elsewhere.in_flight_settled",
+]
+
+[[capability]]
 id = "api.monitoring.status"
 summary = "Monitoring status (GET /api/monitoring/status) and per-source reports (/stats and /failures): needs_you, last_24h, by_source_type, destination, daily buckets"
 profiles = ["sqlite", "postgres"]

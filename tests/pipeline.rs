@@ -1313,6 +1313,42 @@ async fn a_halted_runner_delivers_nothing_more() {
     assert!(rows.values().all(|r| r.0 != "sent"), "{rows:?}");
 }
 
+/// A pass that was past its stop check when the source was deleted finds the
+/// lease free, or lapsed under another instance: it leaves it, since nothing in
+/// it would say that this instance deleted the source.
+#[tokio::test]
+async fn a_halted_runner_takes_no_lease_and_renews_its_own() {
+    let Some(python) = python() else {
+        eprintln!("skipping: no Python 3.9+ found (set HIE_TEST_PYTHON)");
+        return;
+    };
+    let probe = Probe::new(&python, "  request_seconds: 30\n", true, "id,mode\n").await;
+    let db = &probe.app.db;
+    let me = hie::pipeline::instance_id();
+    let runner = probe.manager.runner("probe").unwrap();
+    let started = std::time::Instant::now();
+    while db.lease("probe").unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no first pass");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    probe.manager.delete("probe").await.unwrap();
+    while db.lease("probe").unwrap().is_some() {
+        assert!(started.elapsed() < Duration::from_secs(30), "still held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(!runner.pass().await.unwrap());
+    assert!(db.lease("probe").unwrap().is_none());
+    assert!(db.acquire_lease("probe", "other", -1).unwrap());
+    db.delete_source("probe", "other").unwrap();
+    assert!(!runner.pass().await.unwrap());
+    assert!(db.lease("probe").unwrap().is_none());
+    // Its own, run out and taken by nobody, it renews to finish its pass.
+    assert!(db.acquire_lease("probe", me, -1).unwrap());
+    assert!(runner.pass().await.unwrap());
+    assert_eq!(db.lease("probe").unwrap().unwrap().owner, me);
+}
+
 #[tokio::test]
 async fn deleted_sources_leave_no_runner_slots_behind() {
     let Some(python) = python() else {

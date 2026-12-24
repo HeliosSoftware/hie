@@ -1,0 +1,15 @@
+# mutation: put rows back although their source was deleted
+# scenario: api.loads.deleted_source_refuses_retry
+# profile: sqlite
+diff --git a/src/manager.rs b/src/manager.rs
+--- a/src/manager.rs
++++ b/src/manager.rs
+@@ -366,7 +366,7 @@ impl SourceManager {
+         .await
+         .map_err(anyhow::Error::new)?
+         .map_err(of_store)?;
+-        if deleted {
++        if false && deleted {
+             return Err(ManagerError::SourceDeleted(format!(
+                 "source {id} was deleted, so nothing would run the rows again; they stay as they are"
+             )));

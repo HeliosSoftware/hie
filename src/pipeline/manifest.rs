@@ -60,11 +60,7 @@ impl FeedRunner {
             if self.db.is_paused(&self.feed.id)? {
                 return Ok(());
             }
-            if leased
-                && !self
-                    .db
-                    .acquire_lease(&self.feed.id, &self.instance, self.lease_ttl_ms())?
-            {
+            if leased && !self.take_lease()? {
                 tracing::info!(feed = %self.feed.id, "another instance took the source during the pass; its manifest loads are left to it");
                 return Ok(());
             }
@@ -142,11 +138,7 @@ impl FeedRunner {
         if self.halted() {
             return Ok(false);
         }
-        if leased
-            && !self
-                .db
-                .acquire_lease(&self.feed.id, &self.instance, self.lease_ttl_ms())?
-        {
+        if leased && !self.take_lease()? {
             return Ok(false);
         }
         self.db.manifest_claim_holds(&due.token, claim)

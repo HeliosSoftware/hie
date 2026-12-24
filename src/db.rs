@@ -189,6 +189,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // The `max_whole_object_mib` in force when the object was refused for its
     // size; null on every other file.
     ("files", "refused_over_mib", "INTEGER"),
+    // The holder that deleted the source while its runner still finishes: the
+    // lease keeps others from running the source, but it takes no more rows.
+    // Counts only while it names the lease's owner.
+    ("source_leases", "deleted_by", "TEXT"),
     // The failing rows (rejected, not `filtered`) of the file's last finish: a
     // load's alert is raised again only when more rows fail than that.
     // `rejected_reported` counted filtered rows too; it is kept up to date for
@@ -4266,6 +4270,16 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Renews the lease `owner` has on a source for `ttl_ms`, even one that ran
+    /// out and nobody took. `false` when it has none: none is taken.
+    pub fn renew_lease(&self, feed: &str, owner: &str, ttl_ms: i64) -> Result<bool> {
+        let n = self.execute(
+            "UPDATE source_leases SET until = $3 WHERE feed_id = $1 AND owner = $2",
+            &params![feed, owner, now_ms() + ttl_ms],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Lets go of a source, so another instance may take it at once.
     pub fn release_lease(&self, feed: &str, owner: &str) -> Result<()> {
         self.execute(
@@ -4273,6 +4287,29 @@ impl Db {
             &params![feed, owner],
         )
         .map(drop)
+    }
+
+    /// The source starts on instance `owner`: a mark an earlier delete there left
+    /// on the lease (`delete_source`) no longer holds, whoever has the lease now.
+    pub fn source_starts(&self, feed: &str, owner: &str) -> Result<()> {
+        self.execute(
+            "UPDATE source_leases SET deleted_by = NULL WHERE feed_id = $1 AND deleted_by = $2",
+            &params![feed, owner],
+        )
+        .map(drop)
+    }
+
+    /// Whether an instance other than `owner` holds the source and still runs
+    /// it: one that deleted it and waits for its runner to end does not.
+    pub fn runs_elsewhere(&self, feed: &str, owner: &str) -> Result<bool> {
+        Ok(self
+            .query_one(
+                "SELECT 1 FROM source_leases
+                 WHERE feed_id = $1 AND owner <> $2 AND until >= $3
+                   AND (deleted_by IS NULL OR deleted_by <> owner)",
+                &params![feed, owner, now_ms()],
+            )?
+            .is_some())
     }
 
     /// Who holds a source now, if anyone still does.
@@ -5313,29 +5350,36 @@ impl Db {
         })
     }
 
-    /// Fails every pending check of the source with the failure's fixed reason,
-    /// with the loads since each was asked for, unless an instance other than
-    /// `owner` held the source when the statement ran: that one may still answer
-    /// them.
-    pub fn fail_pending_checks(
-        &self,
-        feed: &str,
-        owner: &str,
-        failure: CheckFailure,
-    ) -> Result<u64> {
-        self.execute(
-            "UPDATE checks SET status = 'failed',
-               file_count = (SELECT COUNT(*) FROM files
-                             WHERE files.feed_id = checks.feed_id AND files.id > checks.after_file AND files.listed = 1
-                               AND (files.listed_at IS NULL OR files.listed_at < $4)),
-               upto_file = (SELECT COALESCE(MAX(id), 0) FROM files WHERE feed_id = $1), cutoff_at = $4,
-               finished_at = CASE WHEN requested_at > $4 THEN requested_at ELSE $4 END,
-               reason = $2
-             WHERE feed_id = $1 AND status = 'pending'
-               AND NOT EXISTS (SELECT 1 FROM source_leases
-                               WHERE feed_id = $1 AND owner <> $3 AND until >= $4)",
-            &params![feed, failure.reason(), owner, now_ms()],
-        )
+    /// What a delete of the source on instance `owner` leaves in the store, both
+    /// or neither, and nothing while another instance holds the source:
+    /// - every pending check fails, with the loads since each was asked for:
+    ///   another holder may still answer them;
+    /// - the lease `owner` has, if any, names it in `deleted_by` too. Its runner
+    ///   may renew that lease until it has ended (it takes no other:
+    ///   `RunnerControl::stop_recorded`); only this tells the other instances
+    ///   that nothing new will be run under it.
+    pub fn delete_source(&self, feed: &str, owner: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let now = now_ms();
+            tx.execute(
+                "UPDATE source_leases SET deleted_by = $2 WHERE feed_id = $1 AND owner = $2",
+                &params![feed, owner],
+            )?;
+            tx.execute(
+                "UPDATE checks SET status = 'failed',
+                   file_count = (SELECT COUNT(*) FROM files
+                                 WHERE files.feed_id = checks.feed_id AND files.id > checks.after_file AND files.listed = 1
+                                   AND (files.listed_at IS NULL OR files.listed_at < $4)),
+                   upto_file = (SELECT COALESCE(MAX(id), 0) FROM files WHERE feed_id = $1), cutoff_at = $4,
+                   finished_at = CASE WHEN requested_at > $4 THEN requested_at ELSE $4 END,
+                   reason = $2
+                 WHERE feed_id = $1 AND status = 'pending'
+                   AND NOT EXISTS (SELECT 1 FROM source_leases
+                                   WHERE feed_id = $1 AND owner <> $3 AND until >= $4)",
+                &params![feed, CheckFailure::Deleted.reason(), owner, now],
+            )?;
+            Ok(())
+        })
     }
 
     /// One check, with up to `limit` of its loads after load `after` (each with
@@ -6428,6 +6472,91 @@ mod tests {
         assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
     }
 
+    /// A delete is told to the other instances whatever its runner does with the
+    /// lease afterwards, and stops being told once the source starts again.
+    #[test]
+    fn a_delete_marks_the_lease_until_the_source_starts_again() {
+        let db = Db::in_memory().unwrap();
+        let runs = || db.runs_elsewhere("lab", "c").unwrap();
+
+        // Deleted while its runner holds the lease, which it renews and ends.
+        assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
+        assert!(runs());
+        db.delete_source("lab", "a").unwrap();
+        assert_eq!(db.lease("lab").unwrap().unwrap().owner, "a");
+        assert!(!runs());
+        assert!(db.renew_lease("lab", "a", 60_000).unwrap());
+        assert!(!runs(), "renewed by the runner that ends");
+        // Created again there: that runner's lease counts.
+        db.source_starts("lab", "a").unwrap();
+        assert!(runs());
+        db.release_lease("lab", "a").unwrap();
+
+        // Nothing to mark: no lease, or one another instance let run out.
+        db.delete_source("lab", "a").unwrap();
+        assert!(!db.renew_lease("lab", "a", 60_000).unwrap());
+        assert!(db.acquire_lease("lab", "a", -1).unwrap());
+        db.delete_source("lab", "b").unwrap();
+        assert!(!db.renew_lease("lab", "b", 60_000).unwrap());
+        // Its owner, back before anyone took it, has it still; deleted there
+        // too, its lease says so whatever the other delete was.
+        assert!(db.renew_lease("lab", "a", 60_000).unwrap());
+        assert!(runs());
+        db.delete_source("lab", "a").unwrap();
+        db.delete_source("lab", "b").unwrap();
+        assert!(!runs());
+
+        // The instance that deleted it went away; another runs it, and keeps it
+        // when the first, which has it no more, deletes nothing of its own.
+        assert!(db.renew_lease("lab", "a", -1).unwrap());
+        assert!(db.acquire_lease("lab", "b", 60_000).unwrap());
+        assert!(runs());
+        db.delete_source("lab", "a").unwrap();
+        assert!(runs());
+        assert!(db.acquire_lease("lab", "b", -1).unwrap());
+        db.delete_source("lab", "b").unwrap();
+        assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
+        assert!(runs());
+        db.delete_source("lab", "b").unwrap();
+        assert!(runs());
+        // The first starts it again while the other holds it, and takes it later:
+        // its old mark does not come back.
+        db.source_starts("lab", "b").unwrap();
+        assert!(db.acquire_lease("lab", "a", -1).unwrap());
+        assert!(db.acquire_lease("lab", "b", 60_000).unwrap());
+        assert!(runs());
+    }
+
+    /// A delete the store refuses leaves the checks waiting and the lease as it was.
+    #[test]
+    fn a_delete_the_store_refuses_changes_nothing() {
+        let db = Db::in_memory().unwrap();
+        if db.is_postgres() {
+            eprintln!("SQLite only: the triggers that refuse are SQLite's");
+            return;
+        }
+        assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
+        let check = db.insert_check("lab").unwrap();
+        db.execute(
+            "CREATE TRIGGER no_failing BEFORE UPDATE ON checks
+             BEGIN SELECT RAISE(ABORT, 'a test refuses the checks'); END",
+            &params![],
+        )
+        .unwrap();
+        assert!(db.delete_source("lab", "a").is_err());
+        assert!(db.runs_elsewhere("lab", "c").unwrap());
+        db.execute("DROP TRIGGER no_failing", &params![]).unwrap();
+        db.execute(
+            "CREATE TRIGGER no_mark BEFORE UPDATE OF deleted_by ON source_leases
+             BEGIN SELECT RAISE(ABORT, 'a test refuses the mark'); END",
+            &params![],
+        )
+        .unwrap();
+        assert!(db.delete_source("lab", "a").is_err());
+        let left = db.check(check, 0, 10).unwrap().unwrap();
+        assert_eq!(left["status"], "pending");
+    }
+
     /// A submission row as a pass would have left it.
     fn submission_row(db: &Db, token: &str, status: &str, stamped: bool, at: i64) {
         db.execute(
@@ -7301,8 +7430,7 @@ mod tests {
         db.answer_checks("lab", &[check], Some(CheckFailure::Listing))
             .unwrap();
         db.answer_checks("lab", &[check], None).unwrap();
-        db.fail_pending_checks("lab", "me", CheckFailure::Deleted)
-            .unwrap();
+        db.delete_source("lab", "me").unwrap();
         let answered = status(&db, check);
         assert_eq!(answered["status"], "failed");
         assert_eq!(answered["reason"], CheckFailure::Listing.reason());
@@ -7313,19 +7441,11 @@ mod tests {
         let deleted = db.insert_check("lab").unwrap();
         let since = file(&db, "lab", "b.csv");
         assert!(db.acquire_lease("lab", "other", 60_000).unwrap());
-        assert_eq!(
-            db.fail_pending_checks("lab", "me", CheckFailure::Deleted)
-                .unwrap(),
-            0
-        );
+        db.delete_source("lab", "me").unwrap();
         assert_eq!(status(&db, deleted)["status"], "pending");
         db.release_lease("lab", "other").unwrap();
         assert!(db.acquire_lease("lab", "me", 60_000).unwrap());
-        assert_eq!(
-            db.fail_pending_checks("lab", "me", CheckFailure::Deleted)
-                .unwrap(),
-            1
-        );
+        db.delete_source("lab", "me").unwrap();
         let failed = status(&db, deleted);
         assert_eq!(failed["reason"], "the source was deleted");
         assert_eq!(failed["file_count"], 1);

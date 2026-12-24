@@ -975,3 +975,47 @@ async fn a_transform_save_restarts_nothing_while_a_definition_cannot_be_read() {
     assert!(Arc::ptr_eq(&before[0], &after[0]), "s1 restarted");
     assert!(Arc::ptr_eq(&before[1], &after[1]), "s2 restarted");
 }
+
+/// A runner that was replaced may still be taking the source's lease when the
+/// source is deleted: the delete waits for it, and marks that lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_waits_for_a_replaced_runner_that_takes_the_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    std::fs::create_dir_all(a.root.join("inbox")).unwrap();
+    let mut definition = json!({
+        "id": "s", "name": "s",
+        "source": {"type": "folder", "path": "inbox", "pattern": "*.csv", "poll_seconds": 3600},
+        "transform": "transforms/t.py"
+    });
+    a.manager.create(&definition, None).await.unwrap();
+
+    // In the place of its runner, between the check that it was not stopped
+    // and the lease it takes.
+    let leasing = a.manager.sources.lock().unwrap()["s"]
+        .control
+        .leasing
+        .clone();
+    let (db, me) = (a.db.clone(), crate::pipeline::instance_id());
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+    let taking = std::thread::spawn(move || {
+        let _leasing = leasing.lock().unwrap();
+        held.send(()).unwrap();
+        goes_on.recv().unwrap();
+        assert!(db.acquire_lease("s", me, 60_000).unwrap());
+    });
+    is_held.recv().unwrap();
+    definition["contact"] = json!("Lab IT");
+    a.manager.replace("s", &definition).await.unwrap();
+    let manager = a.manager.clone();
+    let deleting = tokio::spawn(async move { manager.delete("s").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let early = deleting.is_finished();
+    go_on.send(()).unwrap();
+    taking.join().unwrap();
+    deleting.await.unwrap().unwrap();
+    assert!(!early, "deleted while the lease was being taken");
+    assert!(!a.db.runs_elsewhere("s", "other").unwrap());
+}
