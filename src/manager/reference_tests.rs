@@ -1185,3 +1185,23 @@ async fn a_clean_stop_does_not_wait_for_a_sweep() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     sweep.release();
 }
+
+/// A delete that cannot remove the definition's file fails, and leaves no
+/// sweep for a later start of the source to wait for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_fails_leaves_no_sweep_to_wait_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    a.manager.create(&folder_source(), None).await.unwrap();
+    let feed = a.manager.source("s").unwrap();
+    // A directory in its place: it is there, and not a file to remove.
+    let file = a.manager.file_for("s");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(a.manager.delete("s").await.is_err());
+    assert!(a.manager.sweeps.lock().unwrap().is_empty());
+    a.drop_failing("after.ndjson");
+    a.manager.start(feed).unwrap();
+    assert!(comes(SOON, || a.load_done("after.ndjson")).await);
+}

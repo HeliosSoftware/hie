@@ -217,7 +217,8 @@ pub struct SourceManager {
     runners: Mutex<HashMap<String, Vec<RunnerTask>>>,
     /// Per source id, the deletes whose sweep of its alerts has not run yet:
     /// a runner of the source created again makes no pass before them. Apart
-    /// from `runners`, whose tasks are aborted when they take too long.
+    /// from `runners`, whose tasks are aborted when they take too long. Locked
+    /// inside `sources` or alone, and nothing else inside it.
     sweeps: SweepMap,
     handover_grace_ms: AtomicU64,
     /// Set by `stop`, under `sources`: no runner starts after it.
@@ -988,13 +989,16 @@ impl SourceManager {
                     ManagerError::Internal(e)
                 }
             })?;
-        let (removed, halted) = {
+        let (removed, halted, sweep) = {
             let mut sources = self.sources.lock().expect("manager mutex");
             let removed = sources.remove(id);
+            // Known as soon as the source is gone, so any start after it waits;
+            // over if this returns before the sweep is handed to its task.
+            let sweep = removed.is_some().then(|| self.sweep(id));
             let mut runners = self.runners.lock().expect("manager mutex");
             Self::reap(&mut runners, &sources);
             let halted = runners.get(id).cloned().unwrap_or_default();
-            (removed, halted)
+            (removed, halted, sweep)
         };
         let Some(managed) = removed else {
             return Err(ManagerError::NotFound(format!("source {id} not found")));
@@ -1006,8 +1010,6 @@ impl SourceManager {
         }
         let manager = Arc::downgrade(self);
         let grace = Duration::from_millis(self.handover_grace_ms.load(Ordering::Relaxed));
-        // Known before the source's lock is let go, so a create sees it.
-        let sweep = self.sweep(id);
         let id = id.to_string();
         tokio::spawn(async move {
             hand_over(&id, halted, grace).await;
