@@ -839,17 +839,15 @@ async fn the_launcher_applies_the_configured_limits_and_no_cpu_limit() {
     };
     // SAFETY: getrlimit fills the struct it is given.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CPU, &mut own) }, 0);
-    // Python reports RLIM_INFINITY as -1.
-    let as_reported = |v: libc::rlim_t| {
-        if v == libc::RLIM_INFINITY {
-            json!(-1)
-        } else {
-            json!(v)
-        }
+    // Python before 3.15 reports RLIM_INFINITY as -1, later ones as it is.
+    let reported = |v: &Value| match v.as_i64() {
+        Some(-1) => libc::RLIM_INFINITY,
+        _ => serde_json::from_value(v.clone()).unwrap(),
     };
+    let cpu = &r["rlimits"]["RLIMIT_CPU"];
     assert_eq!(
-        r["rlimits"]["RLIMIT_CPU"],
-        json!([as_reported(own.rlim_cur), as_reported(own.rlim_max)])
+        (reported(&cpu[0]), reported(&cpu[1])),
+        (own.rlim_cur, own.rlim_max)
     );
     t.close().await;
 }
