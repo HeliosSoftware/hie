@@ -285,6 +285,9 @@ impl From<ManagerError> for ApiError {
             ManagerError::SourceDeleted(m) => {
                 ApiError::new(StatusCode::CONFLICT, m).code("source_deleted")
             }
+            ManagerError::NotRetryable(m) => {
+                ApiError::new(StatusCode::CONFLICT, m).code("not_retryable")
+            }
             ManagerError::NotSupported(m) => {
                 ApiError::new(StatusCode::BAD_REQUEST, m).code("not_supported")
             }
@@ -1217,7 +1220,7 @@ async fn retry_load(
         .ok_or_else(|| not_found(&format!("load {file_id}")))?;
     let retried = s
         .manager
-        .unless_deleted(&source_id, || {
+        .put_rows_back(&source_id, || {
             s.db.reprocess_rejected(file_id, reason.as_deref())
         })
         .await?;
@@ -1302,7 +1305,7 @@ async fn reprocess(
             .ok_or_else(|| not_found(&format!("record {id}")))?;
     let found = s
         .manager
-        .unless_deleted(&source_id, || s.db.reprocess(id, raw.as_ref()))
+        .put_rows_back(&source_id, || s.db.reprocess(id, raw.as_ref()))
         .await?;
     if !found {
         return Err(not_found(&format!("record {id}")));
