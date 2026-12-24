@@ -1119,6 +1119,126 @@ pub fn register(r: &mut Registry) {
     );
 
     r.add(
+        scn!("api.loads.deleted_source_refuses_retry")
+            .caps(&["api.loads.source_deleted"])
+            .about("after its source is deleted a load says source_deleted, and a Retry or a reprocess answers 409 source_deleted and changes nothing; a source created again with the id takes the rows")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let def = filter_folder_source("del", "Deleted Source");
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                hie.post("/api/sources", def.clone()).await?.ok_json(201)?;
+                let csv = cx.fixture("api-cli/grouped_failures.csv")?;
+                let load_id = drop_and_settle(&cx, &hie, "del", "grouped_failures.csv", &csv, 1).await?;
+                let load = format!("/api/loads/{load_id}");
+                let records = format!("/api/records?file_id={load_id}&limit=100");
+                let running = hie.get_json(&load).await?;
+                cx.check_eq("api.loads.source_deleted.false_while_running", running["source_deleted"].as_bool(), Some(false))?;
+
+                cx.check_eq("api.loads.source_deleted.deleted_204", hie.delete("/api/sources/del").await?.status, 204)?;
+                let before = (hie.get_json(&load).await?, hie.get_json(&records).await?);
+                let listed = hie.get_json("/api/loads").await?;
+                let own = hie.get_json("/api/sources/del/loads").await?;
+                cx.check(
+                    "api.loads.source_deleted.true_after_delete",
+                    before.0["source_deleted"] == true
+                        && listed["loads"][0]["source_deleted"] == true
+                        && own["loads"][0]["source_deleted"] == true,
+                    format!("detail {} listed {listed} own {own}", before.0),
+                )?;
+
+                let rid = before.1["records"]
+                    .as_array()
+                    .and_then(|rs| rs.iter().find(|r| r["status"] == "rejected"))
+                    .and_then(|r| r["id"].as_i64())
+                    .context("a rejected record")?;
+                let retry = hie.post_empty(&format!("{load}/retry")).await?;
+                cx.check(
+                    "api.loads.source_deleted.retry_409",
+                    retry.status == 409 && retry.json()?["code"] == "source_deleted",
+                    format!("retry: {} {:?}", retry.status, retry.json()),
+                )?;
+                let again = hie
+                    .post(
+                        &format!("/api/records/{rid}/reprocess"),
+                        json!({"raw": {"id": "fixed", "action": "ok", "val": "1"}}),
+                    )
+                    .await?;
+                cx.check(
+                    "api.loads.source_deleted.reprocess_409",
+                    again.status == 409 && again.json()?["code"] == "source_deleted",
+                    format!("reprocess: {} {:?}", again.status, again.json()),
+                )?;
+                let after = (hie.get_json(&load).await?, hie.get_json(&records).await?);
+                cx.check(
+                    "api.loads.source_deleted.nothing_changed",
+                    after == before,
+                    format!("before {before:?} after {after:?}"),
+                )?;
+
+                hie.post("/api/sources", def).await?.ok_json(201)?;
+                let taken = hie.get_json(&load).await?;
+                let retried = hie.post_empty(&format!("{load}/retry")).await?.ok_json(202)?;
+                cx.check(
+                    "api.loads.source_deleted.taken_over",
+                    taken["source_deleted"] == false && retried["retried"] == 7,
+                    format!("load {taken} retry {retried}"),
+                )?;
+                cx.wait_loads_settled(&hie, "del", 1, Duration::from_secs(20)).await?;
+                Ok(())
+            }),
+    );
+
+    r.add(
+        scn!("api.loads.source_held_elsewhere_not_deleted")
+            .caps(&["api.loads.source_held_elsewhere"])
+            .about("an instance without the source, whose holder is another instance on the store, does not call it deleted and puts its rows back for the holder")
+            .multi_instance()
+            .budget(60)
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let mut def = filter_folder_source("far", "Far Source");
+                def["source"]["poll_seconds"] = json!(1);
+                let a = cx.hie("a").hfs(&hfs).source(def).start().await?;
+                let b = cx.hie("b").hfs(&hfs).start().await?;
+                let csv = cx.fixture("api-cli/grouped_failures.csv")?;
+                let load_id = drop_and_settle(&cx, &a, "far", "grouped_failures.csv", &csv, 1).await?;
+                let load = format!("/api/loads/{load_id}");
+
+                let missing = b.get("/api/sources/far").await?;
+                let seen = b.get_json(&load).await?;
+                cx.check(
+                    "api.loads.source_held_elsewhere.not_deleted",
+                    missing.status == 404 && seen["source_deleted"] == false,
+                    format!("source on b: {}, load on b: {seen}", missing.status),
+                )?;
+                let retried = b.post_empty(&format!("{load}/retry")).await?;
+                cx.check(
+                    "api.loads.source_held_elsewhere.retry_202",
+                    retried.status == 202 && retried.json()?["retried"] == 7,
+                    format!("retry on b: {} {:?}", retried.status, retried.json()),
+                )?;
+                cx.wait_loads_settled(&a, "far", 1, Duration::from_secs(20)).await?;
+
+                // Deleted where it ran, it is deleted for both.
+                cx.check_eq("api.loads.source_held_elsewhere.deleted_204", a.delete("/api/sources/far").await?.status, 204)?;
+                let h = b.clone();
+                let path = load.clone();
+                cx.wait_until("b to see the source deleted", Duration::from_secs(20), move || {
+                    let (h, path) = (h.clone(), path.clone());
+                    async move { Ok((h.get_json(&path).await?["source_deleted"] == true).then_some(())) }
+                })
+                .await?;
+                let refused = b.post_empty(&format!("{load}/retry")).await?;
+                cx.check(
+                    "api.loads.source_held_elsewhere.refused_once_deleted",
+                    refused.status == 409 && refused.json()?["code"] == "source_deleted",
+                    format!("retry on b after the delete: {} {:?}", refused.status, refused.json()),
+                )?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("api.monitoring.status_and_reports")
             .caps(&["api.monitoring.status"])
             .about("GET /api/monitoring/status, /api/sources/{id}/stats, and /api/sources/{id}/failures")

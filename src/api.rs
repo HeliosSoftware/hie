@@ -282,6 +282,9 @@ impl From<ManagerError> for ApiError {
             }
             ManagerError::NotFound(m) => ApiError::new(StatusCode::NOT_FOUND, m),
             ManagerError::Conflict(m) => ApiError::new(StatusCode::CONFLICT, m),
+            ManagerError::SourceDeleted(m) => {
+                ApiError::new(StatusCode::CONFLICT, m).code("source_deleted")
+            }
             ManagerError::NotSupported(m) => {
                 ApiError::new(StatusCode::BAD_REQUEST, m).code("not_supported")
             }
@@ -1013,8 +1016,16 @@ fn load_rows(s: &AppState, ids: &[i64]) -> Result<Vec<Value>, ApiError> {
         ),
         ids,
     )?;
+    let deleted = s
+        .manager
+        .deleted_sources(rows.iter().filter_map(|row| row["source_id"].as_str()))?;
     let mut methods: std::collections::HashMap<String, Value> = Default::default();
     for row in &mut rows {
+        row["source_deleted"] = Value::Bool(
+            row["source_id"]
+                .as_str()
+                .is_some_and(|id| deleted.contains(id)),
+        );
         if manifest_load(row) {
             continue;
         }
@@ -1155,7 +1166,8 @@ struct RetryBody {
     reason: Option<String>,
 }
 
-/// Puts a load's rejected rows back at the start: all of them, or those with one reason.
+/// Puts a load's rejected rows back at the start: all of them, or those with one
+/// reason. Refused, with nothing changed, once the load's source was deleted.
 async fn retry_load(
     State(s): State<AppState>,
     Path(file_id): Path<i64>,
@@ -1182,7 +1194,12 @@ async fn retry_load(
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| not_found(&format!("load {file_id}")))?;
-    let retried = s.db.reprocess_rejected(file_id, reason.as_deref())?;
+    let retried = s
+        .manager
+        .unless_deleted(&source_id, || {
+            s.db.reprocess_rejected(file_id, reason.as_deref())
+        })
+        .await?;
     if retried > 0 {
         let _ = s.manager.check_now(&source_id);
     }
@@ -1255,7 +1272,17 @@ async fn reprocess(
     body: Option<Json<ReprocessBody>>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let raw = body.and_then(|Json(b)| b.raw);
-    if !s.db.reprocess(id, raw.as_ref())? {
+    let source_id =
+        s.db.query_json("SELECT feed_id FROM records WHERE id = $1", params![id])?
+            .first()
+            .and_then(|r| r["feed_id"].as_str())
+            .map(str::to_string)
+            .ok_or_else(|| not_found(&format!("record {id}")))?;
+    let found = s
+        .manager
+        .unless_deleted(&source_id, || s.db.reprocess(id, raw.as_ref()))
+        .await?;
+    if !found {
         return Err(not_found(&format!("record {id}")));
     }
     Ok((

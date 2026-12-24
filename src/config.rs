@@ -1640,21 +1640,7 @@ pub fn find_source(
     let mut found = None;
     for path in files {
         let bytes = std::fs::read(&path)?;
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut h);
-            h.finish()
-        };
-        let file_id = match known.get(&path) {
-            Some((seen, file_id)) if *seen == hash => file_id.clone(),
-            _ => {
-                let file_id = ids.read(&path, &bytes);
-                known.insert(path.clone(), (hash, file_id.clone()));
-                file_id
-            }
-        };
-        match file_id {
+        match ids.id_of(&mut known, &path, &bytes) {
             FileId::Source(of) if of == id => {}
             FileId::Source(_) => continue,
             FileId::NotASource(why) if strict => bail!("parsing {}: {why}", path.display()),
@@ -1674,11 +1660,37 @@ pub fn find_source(
     Ok(found)
 }
 
+/// The ids the files in `dir` give, whatever each file is called and whether or
+/// not a start could run it: the sources that have a definition on disk. None
+/// when there is no such folder.
+pub fn defined_ids(dir: &Path, ids: &SourceIds) -> Result<HashSet<String>> {
+    if !dir.exists() {
+        return Ok(HashSet::new());
+    }
+    let mut known = ids.known.lock().expect("source ids lock");
+    let mut defined = HashSet::new();
+    for path in source_files(dir)? {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed since the folder was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        if let FileId::Source(id) = ids.id_of(&mut known, &path, &bytes) {
+            defined.insert(id);
+        }
+    }
+    Ok(defined)
+}
+
+/// By path, a hash of the content last read and the id it held.
+type KnownIds = std::collections::HashMap<PathBuf, (u64, FileId)>;
+
 /// The id each source file held when `find_source` last read it, by path and
 /// a hash of its content: a file is read again only once its content changes.
 #[derive(Default)]
 pub struct SourceIds {
-    known: std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, FileId)>>,
+    known: std::sync::Mutex<KnownIds>,
     /// Files whose id was read, for tests.
     #[cfg(test)]
     reads: std::sync::atomic::AtomicUsize,
@@ -1695,6 +1707,25 @@ enum FileId {
 }
 
 impl SourceIds {
+    /// The id the file at `path` gives, read again only when its content is
+    /// not the one in `known`.
+    fn id_of(&self, known: &mut KnownIds, path: &Path, bytes: &[u8]) -> FileId {
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        };
+        match known.get(path) {
+            Some((seen, id)) if *seen == hash => id.clone(),
+            _ => {
+                let id = self.read(path, bytes);
+                known.insert(path.to_path_buf(), (hash, id.clone()));
+                id
+            }
+        }
+    }
+
     fn read(&self, path: &Path, bytes: &[u8]) -> FileId {
         #[cfg(test)]
         self.reads

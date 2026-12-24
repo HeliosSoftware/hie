@@ -14,7 +14,7 @@ struct Engine {
     api: String,
     http: reqwest::Client,
     db: Arc<Db>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn serve(router: axum::Router) -> String {
@@ -45,7 +45,7 @@ async fn engine() -> Engine {
         api,
         http: reqwest::Client::new(),
         db,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -58,6 +58,37 @@ impl Engine {
             .await
             .unwrap();
         (r.status().as_u16(), r.json().await.unwrap())
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = self
+            .http
+            .post(format!("{}{path}", self.api))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap())
+    }
+
+    /// Every row of the load's records, and how many events name the load.
+    fn stored(&self, file: i64) -> (Vec<Value>, Value) {
+        let rows = self
+            .db
+            .query_json(
+                "SELECT * FROM records WHERE file_id = $1 ORDER BY id",
+                hie::db::params![file],
+            )
+            .unwrap();
+        let events = self
+            .db
+            .query_json(
+                "SELECT COUNT(*) AS n FROM events WHERE load_id = $1",
+                hie::db::params![file],
+            )
+            .unwrap()[0]["n"]
+            .clone();
+        (rows, events)
     }
 
     async fn page(&self, query: &str) -> Value {
@@ -275,6 +306,86 @@ async fn loads_of_every_source_come_newest_first_with_the_per_source_fields() {
     let (_, one) = e.get("/api/sources/alpha/loads?limit=1").await;
     assert_eq!(ids_of(&one), [a2]);
     assert!(one.get("next_cursor").is_none());
+}
+
+/// Rows of a deleted source are not put back: no runner would take them, and
+/// why each one failed would be lost.
+#[tokio::test]
+async fn rows_of_a_deleted_source_are_not_put_back() {
+    let e = engine().await;
+    let load = e.load("gone", "a.csv", 2, &[1, 2]);
+    e.db.finish_files("gone").unwrap();
+    let record = e.record(load, 1);
+    let before = (e.get(&format!("/api/loads/{load}")).await, e.stored(load));
+    assert_eq!(before.0.1["status"], "done");
+
+    for (path, body) in [
+        (format!("/api/loads/{load}/retry"), json!({})),
+        (
+            format!("/api/loads/{load}/retry"),
+            json!({"reason": "line 1 is not CSV"}),
+        ),
+        (format!("/api/records/{record}/reprocess"), json!({})),
+        (
+            format!("/api/records/{record}/reprocess"),
+            json!({"raw": {"line": "1"}}),
+        ),
+    ] {
+        let (status, refused) = e.post(&path, body.clone()).await;
+        assert_eq!(status, 409, "{path} {body}: {refused}");
+        assert_eq!(refused["code"], "source_deleted", "{path} {body}");
+        assert!(refused["error"].as_str().unwrap().contains("gone"));
+    }
+    let after = (e.get(&format!("/api/loads/{load}")).await, e.stored(load));
+    assert_eq!(after, before, "nothing changed");
+
+    // What does not exist is still not found.
+    for path in ["/api/loads/999999/retry", "/api/records/999999/reprocess"] {
+        assert_eq!(e.post(path, json!({})).await.0, 404, "{path}");
+    }
+}
+
+/// A source this instance does not run is not deleted while another instance
+/// holds it, or while a definition of it is on disk for the next start.
+#[tokio::test]
+async fn a_source_run_elsewhere_or_waiting_for_a_start_is_not_deleted() {
+    let e = engine().await;
+    let deleted = async |load: i64| {
+        let page = e.page("").await;
+        let listed = page["loads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["id"] == load)
+            .unwrap()["source_deleted"]
+            .clone();
+        let (_, one) = e.get(&format!("/api/loads/{load}")).await;
+        assert_eq!(one["source_deleted"], listed);
+        listed
+    };
+
+    let held = e.load("held", "a.csv", 1, &[1]);
+    assert_eq!(deleted(held).await, true);
+    assert!(e.db.acquire_lease("held", "another", 60_000).unwrap());
+    assert_eq!(deleted(held).await, false);
+    let (status, body) = e.post(&format!("/api/loads/{held}/retry"), json!({})).await;
+    assert_eq!((status, &body["retried"]), (202, &json!(1)));
+    // The lease of an instance that stopped renewing it holds nothing.
+    assert!(e.db.acquire_lease("held", "another", -1).unwrap());
+    assert_eq!(deleted(held).await, true);
+
+    // Its file may have any name, and need not be one that starts.
+    let waiting = e.load("waiting", "b.csv", 1, &[1]);
+    assert_eq!(deleted(waiting).await, true);
+    let sources = e.dir.path().join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(sources.join("other-name.yaml"), "id: waiting\n").unwrap();
+    assert_eq!(deleted(waiting).await, false);
+    let record = e.record(waiting, 1);
+    let (status, body) = e
+        .post(&format!("/api/records/{record}/reprocess"), json!({}))
+        .await;
+    assert_eq!(status, 202, "{body}");
 }
 
 #[tokio::test]
@@ -1002,13 +1113,13 @@ async fn a_deleted_source_keeps_its_loads_and_a_reused_id_shares_them() {
         .unwrap();
     assert_eq!(created.status(), 201);
     // Written under another name and renamed, so a pass never reads half a file.
-    std::fs::copy(
-        repo().join("examples/data/labs.csv"),
-        root.join("inbox/first.tmp"),
-    )
-    .unwrap();
+    // One row fails, so a Retry has something to put back.
+    let mut first = std::fs::read_to_string(repo().join("examples/data/labs.csv")).unwrap();
+    first.push_str("Patient/3,2345-7,Glucose,high,mg/dL,2026-10-15\n");
+    std::fs::write(root.join("inbox/first.tmp"), first).unwrap();
     std::fs::rename(root.join("inbox/first.tmp"), root.join("inbox/first.csv")).unwrap();
     take(1).await;
+    assert_eq!(loads("source=labs").await[0]["source_deleted"], false);
     let deleted = http
         .delete(format!("{api}/api/sources/labs"))
         .send()
@@ -1021,6 +1132,18 @@ async fn a_deleted_source_keeps_its_loads_and_a_reused_id_shares_them() {
     assert_eq!(after_delete[0]["name"], "first.csv");
     assert_eq!(after_delete[0]["source_name"], "Lab results");
     assert_eq!(after_delete[0]["method"], Value::Null);
+    assert_eq!(after_delete[0]["source_deleted"], true);
+    let retry = || {
+        http.post(format!("{api}/api/loads/{}/retry", after_delete[0]["id"]))
+            .send()
+    };
+    let refused = retry().await.unwrap();
+    assert_eq!(refused.status(), 409);
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["code"],
+        "source_deleted"
+    );
+    assert_eq!(loads("source=labs").await, after_delete);
 
     // The same id again, under another name: it shares the earlier history.
     let created = http
@@ -1054,4 +1177,10 @@ async fn a_deleted_source_keeps_its_loads_and_a_reused_id_shares_them() {
         ]
     );
     assert_eq!(loads("").await.len(), 2);
+    assert!(both.iter().all(|l| l["source_deleted"] == false));
+    // The new source takes over the rows a Retry puts back.
+    let retried = retry().await.unwrap();
+    assert_eq!(retried.status(), 202);
+    assert_eq!(retried.json::<Value>().await.unwrap()["retried"], 1);
+    take(2).await;
 }

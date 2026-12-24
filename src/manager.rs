@@ -2,7 +2,7 @@
 //! through the API, persisted as the files `config::load` reads, and run without
 //! a restart.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ pub enum ManagerError {
     InvalidDefinition(String),
     NotFound(String),
     Conflict(String),
+    /// The rows are those of a source that was deleted: nothing would run them.
+    SourceDeleted(String),
     /// What the request asks has no meaning for this kind of source.
     NotSupported(String),
     /// Too much running already; the same request may succeed later.
@@ -296,6 +298,56 @@ impl SourceManager {
             .source(id)
             .ok_or_else(|| ManagerError::NotFound(format!("source {id} not found")))?;
         Ok(admit(&feed))
+    }
+
+    /// Those of `ids` whose source was deleted, as this instance sees it: it has
+    /// no such source, no other instance holds one, and no file in the sources
+    /// folder defines one for the next start (a definition skipped, or whose
+    /// start failed). What a folder that cannot be read holds is not known, so
+    /// none of them is called deleted then.
+    pub fn deleted_sources<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        let mut deleted = HashSet::new();
+        for id in ids {
+            if deleted.contains(id) || self.source(id).is_some() {
+                continue;
+            }
+            let held = self.db.lease(id)?;
+            if held.is_none_or(|l| l.owner == crate::pipeline::instance_id()) {
+                deleted.insert(id.to_string());
+            }
+        }
+        if !deleted.is_empty() {
+            match crate::config::defined_ids(&self.sources_dir, &self.source_ids) {
+                Ok(defined) => deleted.retain(|id| !defined.contains(id)),
+                Err(e) => {
+                    tracing::warn!("no source is taken for deleted: {e:#}");
+                    deleted.clear();
+                }
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Runs `put_back`, which puts rows of source `id` back at the start,
+    /// unless the source was deleted (`SourceDeleted`, with nothing changed).
+    /// Under the source's lock: a delete through this instance comes before it
+    /// or after it, never during.
+    pub async fn unless_deleted<T>(
+        &self,
+        id: &str,
+        put_back: impl FnOnce() -> Result<T>,
+    ) -> Result<T, ManagerError> {
+        let lock = self.source_lock(id);
+        let _changing = lock.lock().await;
+        if self.deleted_sources([id])?.contains(id) {
+            return Err(ManagerError::SourceDeleted(format!(
+                "source {id} was deleted, so nothing would run the rows again; they stay as they are"
+            )));
+        }
+        Ok(put_back()?)
     }
 
     /// Whether the FHIR server answers, as this engine sees it.
