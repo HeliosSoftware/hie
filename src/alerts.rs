@@ -311,10 +311,12 @@ impl Alerter {
 
     /// After a delete, once this instance's runner of `feed` has ended: ends
     /// the open alerts only that runner would clear (`Db::orphan_alerts`:
-    /// `delivery`, `credential` and `spool`, raised at or before `ended_at`, the
+    /// `delivery`, `credential` and `spool`, and `silence`, `missing` and
+    /// `rejected_share` of a rule, raised at or before `ended_at`, the
     /// instant the runner was known to have ended; none while another
     /// instance holds the source), each with its `cleared` event. Left open, a
-    /// deleted source's outage alert stayed open for good. An alert raised
+    /// deleted source's outage alert stayed open for good, and so did an alert
+    /// of a rule that other sources need. The rules stay. An alert raised
     /// later, by a definition created again (whose runner starts only once the
     /// deleted one has ended), is not touched. Best effort: a failure is logged.
     pub fn end_orphans(&self, feed: &str, ended_at: i64, owner: &str) {

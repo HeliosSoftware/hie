@@ -719,15 +719,28 @@ supersedes = ["tests/rule_alerts.rs"]
 
 [[capability]]
 id = "alerts.source_delete"
-summary = "Deleting a source clears its open delivery alert with the delete as reason; its rules and rule alerts stay"
+summary = "Deleting a source clears its open delivery alert and its open alerts of a rule (naming it or for every source) with the delete as reason; its rules, other sources' alerts and its rejected_records alert stay"
 profiles = ["sqlite", "postgres"]
 assertions = [
     "alerts.source_delete.204",
     "alerts.source_delete.delivery_cleared",
-    "alerts.source_delete.rule_alert_stays",
+    "alerts.source_delete.rule_alerts_cleared",
+    "alerts.source_delete.cleared_posted",
+    "alerts.source_delete.other_source_stays",
+    "alerts.source_delete.rule_less_stays",
     "alerts.source_delete.rules_stay",
+    "alerts.source_delete.created_again_alert_stays",
 ]
-supersedes = ["tests/alerts.rs"]
+supersedes = ["tests/alerts.rs", "tests/rule_alerts.rs"]
+
+[[capability]]
+id = "alerts.source_delete.multi_instance"
+summary = "A delete leaves the source's alerts of a rule open while another instance holds the source"
+profiles = ["postgres"]
+assertions = [
+    "alerts.source_delete.held_elsewhere_stays",
+    "alerts.source_delete.holder_clears",
+]
 
 [[capability]]
 id = "alerts.webhook.contract"

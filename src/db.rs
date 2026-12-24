@@ -4552,9 +4552,10 @@ impl Db {
     }
 
     /// The open alerts of source `feed` that only its runner would clear,
-    /// `delivery` (with a rule or without), `credential` and `spool`, raised at or
-    /// before `before`: none while an instance other than `owner` holds the
-    /// source's lease, read in the same statement.
+    /// `delivery` (with a rule or without), `credential`, `spool`, and those of
+    /// a rule that its passes weigh (`silence`, `missing`, `rejected_share`),
+    /// raised at or before `before`: none while an instance other than `owner`
+    /// holds the source's lease, read in the same statement.
     pub fn orphan_alerts(
         &self,
         feed: &str,
@@ -4564,7 +4565,9 @@ impl Db {
         Ok(self
             .query(
                 "SELECT id, kind FROM alerts
-                 WHERE feed_id = $1 AND kind IN ('delivery', 'credential', 'spool') AND cleared_at IS NULL
+                 WHERE feed_id = $1 AND cleared_at IS NULL
+                   AND (kind IN ('delivery', 'credential', 'spool')
+                        OR (rule_id IS NOT NULL AND kind IN ('silence', 'missing', 'rejected_share')))
                    AND created_at <= $2
                    AND NOT EXISTS (SELECT 1 FROM source_leases l
                                    WHERE l.feed_id = $1 AND l.owner <> $3 AND l.until >= $4)
@@ -6426,6 +6429,53 @@ mod tests {
         assert!(!db.acquire_lease("lab", "a", 60_000).unwrap());
         db.release_lease("lab", "b").unwrap();
         assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
+    }
+
+    /// What a deleted source's sweep takes: the open alerts its runner would
+    /// clear, `silence`, `missing` and `rejected_share` only with a rule, of
+    /// that source, raised up to the runner's end, and none while another
+    /// instance holds the lease, asked again as each one clears.
+    #[test]
+    fn a_deleted_sources_open_alerts_are_its_runners_and_its_rules() {
+        let (_dir, a, b) = two_handles();
+        let mut rule = default_rule("lab");
+        rule.source_id = None;
+        rule.id = a.insert_rule(&rule).unwrap();
+        let raise = |feed: &str, kind: &str, rule: Option<i64>, at: i64| {
+            a.insert_returning_id(
+                "INSERT INTO alerts (feed_id, kind, message, created_at, rule_id) VALUES ($1, $2, 'm', $3, $4)",
+                &params![feed, kind, at, rule],
+            )
+            .unwrap()
+        };
+        let mut theirs = Vec::new();
+        for kind in ["delivery", "silence", "missing", "rejected_share"] {
+            theirs.push((raise("lab", kind, Some(rule.id), 1_000), kind.to_string()));
+            raise("lab", kind, Some(rule.id), 1_001);
+            raise("other", kind, Some(rule.id), 1_000);
+        }
+        for kind in ["delivery", "credential", "spool"] {
+            theirs.push((raise("lab", kind, None, 1_000), kind.to_string()));
+        }
+        for kind in ["rejected_share", "rejected_records", "unreadable_file"] {
+            raise("lab", kind, None, 1_000);
+        }
+        assert_eq!(a.orphan_alerts("lab", 1_000, "a").unwrap(), theirs);
+
+        // Another instance takes the source between the list and a clear.
+        assert!(b.acquire_lease("lab", "b", 60_000).unwrap());
+        assert_eq!(a.orphan_alerts("lab", 1_000, "a").unwrap(), []);
+        let clear = |id: i64, event: &str| {
+            a.clear_orphan_with_webhook(id, "a", "gone", now_ms(), |_| hook(event, "cleared", ""))
+                .unwrap()
+                .is_some()
+        };
+        assert!(!clear(theirs[1].0, "held"));
+        assert!(state_missing(&a, "held"));
+        b.release_lease("lab", "b").unwrap();
+        assert!(clear(theirs[1].0, "free"));
+        theirs.remove(1);
+        assert_eq!(a.orphan_alerts("lab", 1_000, "a").unwrap(), theirs);
     }
 
     /// A submission row as a pass would have left it.
