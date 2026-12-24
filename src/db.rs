@@ -4669,6 +4669,9 @@ impl Db {
                 Ok::<_, anyhow::Error>(Some(row))
             })();
             match result {
+                // Nothing cleared, nothing kept: the alert may be purged by now,
+                // and the lease row made for it is no longer found by its source.
+                Ok(None) => c.batch("ROLLBACK").map(|()| None),
                 Ok(row) => match c.batch("COMMIT") {
                     Ok(()) => Ok(row),
                     Err(e) => {

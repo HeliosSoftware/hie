@@ -1418,7 +1418,9 @@ fn source_delete(r: &mut Registry) {
                     .collect();
                 cx.check(
                     "alerts.source_delete.rule_alerts_cleared",
-                    ended.len() == ending.len() && wrong.is_empty(),
+                    // `before` holds every one of them; past midnight, the
+                    // missing_by rule for every source has one for `lab` too.
+                    ended.len() >= ending.len() && wrong.is_empty(),
                     format!("alerts {ended:?} open before the deletes; the rows of those not ended by them: {wrong:?}"),
                 )?;
                 let hook = w.clone();
