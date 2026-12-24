@@ -489,13 +489,15 @@ impl SourceManager {
         #[cfg(all(test, feature = "secrets-native"))]
         let runner = runner.with_pause(self.pause.lock().expect("pause mutex").clone());
         let runner = Arc::new(runner);
-        let control = Arc::new(RunnerControl::default());
         let id = feed.id.clone();
         let grace = Duration::from_millis(self.handover_grace_ms.load(Ordering::Relaxed));
         let mut sources = self.sources.lock().expect("manager mutex");
         if self.stopping.load(Ordering::Acquire) {
             anyhow::bail!("the engine is stopping");
         }
+        let control = Arc::new(sources.get(&id).map_or_else(RunnerControl::default, |p| {
+            RunnerControl::replacing(&p.control)
+        }));
         let previous = sources.insert(
             id.clone(),
             Managed {

@@ -182,11 +182,21 @@ pub struct RunnerControl {
     pub poke: tokio::sync::Notify,
     pub stopped: AtomicBool,
     /// Held while the runner takes its source's lease and while a delete stops
-    /// the runner, so the one is over before the other starts.
-    leasing: std::sync::Mutex<()>,
+    /// the runner, so the one is over before the other starts. The runners a
+    /// source had one after another share it: one that was replaced may still
+    /// be taking the lease when the source is deleted.
+    pub(crate) leasing: Arc<std::sync::Mutex<()>>,
 }
 
 impl RunnerControl {
+    /// The control of the runner that replaces the one of `previous`.
+    pub fn replacing(previous: &Self) -> Self {
+        Self {
+            leasing: previous.leasing.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Stops the runner once `record`, the store's side of a delete, is
     /// written; one that fails leaves it running. A lease the runner holds is
     /// one `record` saw: from here it only renews that one.
