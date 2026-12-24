@@ -842,7 +842,7 @@ async fn the_launcher_applies_the_configured_limits_and_no_cpu_limit() {
     // Python before 3.15 reports RLIM_INFINITY as -1, later ones as it is.
     let reported = |v: &Value| match v.as_i64() {
         Some(-1) => libc::RLIM_INFINITY,
-        _ => v.as_u64().unwrap(),
+        _ => serde_json::from_value(v.clone()).unwrap(),
     };
     let cpu = &r["rlimits"]["RLIMIT_CPU"];
     assert_eq!(
