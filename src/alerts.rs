@@ -330,7 +330,8 @@ impl Alerter {
         };
         for (alert, kind) in open {
             // The lease is asked again as each one clears: another instance
-            // that took the source meanwhile keeps it.
+            // that took the source meanwhile keeps it, and one that takes it
+            // now waits for the clear, so its first pass sees it done.
             match self
                 .db
                 .clear_orphan_with_webhook(alert, owner, &reason, now_ms(), |row| {
