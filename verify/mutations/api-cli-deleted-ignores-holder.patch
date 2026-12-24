@@ -1,0 +1,15 @@
+# mutation: call a source deleted while another instance holds it
+# scenario: api.loads.source_held_elsewhere_not_deleted
+# profile: postgres
+diff --git a/src/manager.rs b/src/manager.rs
+--- a/src/manager.rs
++++ b/src/manager.rs
+@@ -318,7 +318,7 @@ impl SourceManager {
+         }
+         let mut deleted = HashSet::new();
+         for id in absent {
+-            if !self.db.runs_elsewhere(id, crate::pipeline::instance_id())? {
++            if !self.db.runs_elsewhere(id, crate::pipeline::instance_id())? || !id.is_empty() {
+                 deleted.insert(id.to_string());
+             }
+         }
