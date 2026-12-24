@@ -4589,9 +4589,10 @@ impl Db {
     }
 
     /// The open alerts of source `feed` that only its runner would clear,
-    /// `delivery` (with a rule or without), `credential` and `spool`, raised at or
-    /// before `before`: none while an instance other than `owner` holds the
-    /// source's lease, read in the same statement.
+    /// `delivery` (with a rule or without), `credential`, `spool`, and those of
+    /// a rule that its passes weigh (`silence`, `missing`, `rejected_share`),
+    /// raised at or before `before`: none while an instance other than `owner`
+    /// holds the source's lease, read in the same statement.
     pub fn orphan_alerts(
         &self,
         feed: &str,
@@ -4601,7 +4602,9 @@ impl Db {
         Ok(self
             .query(
                 "SELECT id, kind FROM alerts
-                 WHERE feed_id = $1 AND kind IN ('delivery', 'credential', 'spool') AND cleared_at IS NULL
+                 WHERE feed_id = $1 AND cleared_at IS NULL
+                   AND (kind IN ('delivery', 'credential', 'spool')
+                        OR (rule_id IS NOT NULL AND kind IN ('silence', 'missing', 'rejected_share')))
                    AND created_at <= $2
                    AND NOT EXISTS (SELECT 1 FROM source_leases l
                                    WHERE l.feed_id = $1 AND l.owner <> $3 AND l.until >= $4)
@@ -4644,8 +4647,10 @@ impl Db {
     }
 
     /// `clear_alert_with_webhook`, only while no instance but `owner` holds
-    /// the lease of the alert's source, checked in the clearing statement: a
-    /// deleted source's alert is not cleared once another instance runs it.
+    /// the lease of the alert's source, whose row stays locked to the commit:
+    /// a deleted source's alert is not cleared once another instance runs it,
+    /// and one that takes the source meanwhile starts with the alert cleared.
+    /// The lease is left as it was.
     pub fn clear_orphan_with_webhook(
         &self,
         id: i64,
@@ -4669,28 +4674,41 @@ impl Db {
         self.with(|c| {
             c.batch("BEGIN")?;
             let result = (|| {
-                let Some(row) = c
+                if let Some(owner) = owner
+                    && !Self::lock_free_lease(c, id, owner, now)?
+                {
+                    return Ok(None);
+                }
+                let cleared = c
                     .query(
                         &format!(
                             "UPDATE alerts SET cleared_at = $2, cleared_reason = $3
-                             WHERE id = $1 AND cleared_at IS NULL
-                               AND (CAST($4 AS TEXT) IS NULL OR NOT EXISTS (
-                                     SELECT 1 FROM source_leases l
-                                     WHERE l.feed_id = alerts.feed_id AND l.owner <> CAST($4 AS TEXT)
-                                       AND l.until >= $2))
-                             RETURNING {columns}"
+                             WHERE id = $1 AND cleared_at IS NULL RETURNING {columns}"
                         ),
-                        &params![id, now, reason, owner],
+                        &params![id, now, reason],
                     )?
                     .first()
-                    .map(Self::alert_row)
-                else {
+                    .map(Self::alert_row);
+                if let Some(owner) = owner {
+                    // The row `lock_free_lease` made, if it made one: a lease
+                    // never ends at 0.
+                    c.execute(
+                        "DELETE FROM source_leases
+                         WHERE owner = $2 AND until = 0
+                           AND feed_id = (SELECT feed_id FROM alerts WHERE id = $1)",
+                        &params![id, owner],
+                    )?;
+                }
+                let Some(row) = cleared else {
                     return Ok(None);
                 };
                 Self::insert_webhook(c, row.id, &webhook(&row), now)?;
                 Ok::<_, anyhow::Error>(Some(row))
             })();
             match result {
+                // Nothing cleared, nothing kept: the alert may be purged by now,
+                // and the lease row made for it is no longer found by its source.
+                Ok(None) => c.batch("ROLLBACK").map(|()| None),
                 Ok(row) => match c.batch("COMMIT") {
                     Ok(()) => Ok(row),
                     Err(e) => {
@@ -4704,6 +4722,25 @@ impl Db {
                 }
             }
         })
+    }
+
+    /// Locks the lease row of open alert `id`'s source to the end of the
+    /// transaction, unless an instance other than `owner` holds the source:
+    /// then, or with no such alert, `false`. A source with no row gets one that
+    /// has lapsed (`until` 0), so that there is one to lock; the caller deletes
+    /// it in the same transaction, and no one else ever sees it. An instance
+    /// taking the source (`acquire_lease`) waits on the row. Taken before the
+    /// alert's row; no transaction takes the two the other way round.
+    fn lock_free_lease(c: &mut Conn, id: i64, owner: &str, now: i64) -> Result<bool> {
+        let n = c.execute(
+            "INSERT INTO source_leases (feed_id, owner, until)
+             SELECT feed_id, CAST($2 AS TEXT), 0 FROM alerts
+             WHERE id = $1 AND cleared_at IS NULL AND feed_id IS NOT NULL
+             ON CONFLICT(feed_id) DO UPDATE SET until = source_leases.until
+             WHERE source_leases.owner = excluded.owner OR source_leases.until < $3",
+            &params![id, owner, now],
+        )?;
+        Ok(n > 0)
     }
 
     /// The open alerts a rule raised, oldest first: (id, source, kind).
@@ -6555,6 +6592,200 @@ mod tests {
         assert!(db.delete_source("lab", "a").is_err());
         let left = db.check(check, 0, 10).unwrap().unwrap();
         assert_eq!(left["status"], "pending");
+    }
+
+    /// What a deleted source's sweep takes: the open alerts its runner would
+    /// clear, `silence`, `missing` and `rejected_share` only with a rule, of
+    /// that source, raised up to the runner's end, and none while another
+    /// instance holds the lease, asked again as each one clears.
+    #[test]
+    fn a_deleted_sources_open_alerts_are_its_runners_and_its_rules() {
+        let (_dir, a, b) = two_handles();
+        let mut rule = default_rule("lab");
+        rule.source_id = None;
+        rule.id = a.insert_rule(&rule).unwrap();
+        let raise = |feed: &str, kind: &str, rule: Option<i64>, at: i64| {
+            a.insert_returning_id(
+                "INSERT INTO alerts (feed_id, kind, message, created_at, rule_id) VALUES ($1, $2, 'm', $3, $4)",
+                &params![feed, kind, at, rule],
+            )
+            .unwrap()
+        };
+        let mut theirs = Vec::new();
+        for kind in ["delivery", "silence", "missing", "rejected_share"] {
+            theirs.push((raise("lab", kind, Some(rule.id), 1_000), kind.to_string()));
+            raise("lab", kind, Some(rule.id), 1_001);
+            raise("other", kind, Some(rule.id), 1_000);
+        }
+        for kind in ["delivery", "credential", "spool"] {
+            theirs.push((raise("lab", kind, None, 1_000), kind.to_string()));
+        }
+        for kind in ["rejected_share", "rejected_records", "unreadable_file"] {
+            raise("lab", kind, None, 1_000);
+        }
+        assert_eq!(a.orphan_alerts("lab", 1_000, "a").unwrap(), theirs);
+
+        // Another instance takes the source between the list and a clear.
+        assert!(b.acquire_lease("lab", "b", 60_000).unwrap());
+        assert_eq!(a.orphan_alerts("lab", 1_000, "a").unwrap(), []);
+        let clear = |id: i64, event: &str| {
+            a.clear_orphan_with_webhook(id, "a", "gone", now_ms(), |_| hook(event, "cleared", ""))
+                .unwrap()
+                .is_some()
+        };
+        assert!(!clear(theirs[1].0, "held"));
+        assert!(state_missing(&a, "held"));
+        b.release_lease("lab", "b").unwrap();
+        assert!(clear(theirs[1].0, "free"));
+        theirs.remove(1);
+        assert_eq!(a.orphan_alerts("lab", 1_000, "a").unwrap(), theirs);
+    }
+
+    /// The lease row of source `lab` as stored: its owner and end.
+    fn lease_row(db: &Db) -> Option<(String, i64)> {
+        db.query_one(
+            "SELECT owner, until FROM source_leases WHERE feed_id = 'lab'",
+            &[],
+        )
+        .unwrap()
+        .map(|r| (r.string(0), r.i64(1)))
+    }
+
+    /// The lease rows a deleted source's clear may find with the source free:
+    /// none, this instance's own, and another instance's that has lapsed.
+    fn free_leases() -> [Option<(String, i64)>; 3] {
+        [
+            None,
+            Some(("a".into(), now_ms() + 600_000)),
+            Some(("b".into(), 1)),
+        ]
+    }
+
+    fn set_lease(db: &Db, lease: &Option<(String, i64)>) {
+        db.execute("DELETE FROM source_leases WHERE feed_id = 'lab'", &[])
+            .unwrap();
+        if let Some((owner, until)) = lease {
+            db.execute(
+                "INSERT INTO source_leases (feed_id, owner, until) VALUES ('lab', $1, $2)",
+                &params![owner.as_str(), *until],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Another instance that takes a deleted source while its alert is being
+    /// cleared gets it once the clear has committed: its first pass sees the
+    /// alert cleared, not open and about to end, which would keep it from
+    /// raising its own.
+    #[test]
+    fn a_source_is_taken_only_after_a_clear_under_way_commits() {
+        let (dir, a, b) = two_handles();
+        let watcher = Db::open(&dir.path().join("hie.db")).unwrap();
+        let b = std::sync::Arc::new(b);
+        let pid = a.is_postgres().then(|| {
+            a.query_one("SELECT CAST(pg_backend_pid() AS BIGINT)", &[])
+                .unwrap()
+                .unwrap()
+                .i64(0)
+        });
+        for (round, lease) in free_leases().into_iter().enumerate() {
+            // This instance's own lease keeps the other out in any case.
+            if lease.as_ref().is_some_and(|(owner, _)| owner == "a") {
+                continue;
+            }
+            set_lease(&a, &lease);
+            let id = a
+                .insert_alert(Some("lab"), "rejected_share", "old", None)
+                .unwrap();
+            let mut taker = None;
+            // Called between the clearing statement and the commit.
+            let cleared = a
+                .clear_orphan_with_webhook(id, "a", "gone", now_ms(), |_| {
+                    let other = b.clone();
+                    let thread = std::thread::spawn(move || {
+                        let took = other.acquire_lease("lab", "b", 60_000).unwrap();
+                        (took, other.open_alert("lab", "rejected_share", None).unwrap())
+                    });
+                    // Until it waits for this transaction, or got through.
+                    let started = std::time::Instant::now();
+                    while !thread.is_finished() {
+                        let waits = match pid {
+                            Some(pid) => watcher
+                                .query_one(
+                                    "SELECT 1 FROM pg_stat_activity
+                                     WHERE CAST($1 AS BIGINT) = ANY(CAST(pg_blocking_pids(pid) AS BIGINT[]))",
+                                    &params![pid],
+                                )
+                                .unwrap()
+                                .is_some(),
+                            // One writer at a time: it waits for the file's lock.
+                            None => started.elapsed() > std::time::Duration::from_millis(200),
+                        };
+                        if waits {
+                            break;
+                        }
+                        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    taker = Some(thread);
+                    hook(&format!("c{round}"), "cleared", "")
+                })
+                .unwrap();
+            assert!(cleared.is_some(), "{lease:?}");
+            let (took, open) = taker.unwrap().join().unwrap();
+            assert!(took, "{lease:?}: a free source is taken");
+            assert_eq!(open, None, "{lease:?}: the alert was still open to it");
+        }
+    }
+
+    /// A clear of a deleted source's alert leaves the source's lease as it
+    /// was, whether it clears, finds the alert cleared, is refused or fails.
+    #[test]
+    fn clearing_a_deleted_sources_alert_leaves_its_lease_as_it_was() {
+        let (_dir, a, _b) = two_handles();
+        let raise = || {
+            a.insert_alert(Some("lab"), "rejected_share", "old", None)
+                .unwrap()
+        };
+        for (round, lease) in free_leases().into_iter().enumerate() {
+            set_lease(&a, &lease);
+            let id = raise();
+            let event = format!("c{round}");
+            let clear = |event: &str| {
+                a.clear_orphan_with_webhook(id, "a", "gone", now_ms(), |_| {
+                    hook(event, "cleared", "")
+                })
+            };
+            assert!(clear(&event).unwrap().is_some(), "{lease:?}");
+            assert_eq!(lease_row(&a), lease);
+            assert!(clear("again").unwrap().is_none(), "{lease:?}");
+            assert_eq!(lease_row(&a), lease);
+            assert!(state_missing(&a, "again"));
+            // Its event cannot be written (the id is taken): nothing stays.
+            let id = raise();
+            assert!(
+                a.clear_orphan_with_webhook(id, "a", "gone", now_ms(), |_| {
+                    hook(&event, "cleared", "")
+                })
+                .is_err(),
+                "{lease:?}"
+            );
+            assert_eq!(lease_row(&a), lease);
+            assert_eq!(a.open_alert_ids("lab", "rejected_share").unwrap(), [id]);
+            a.clear_alert(id, "over").unwrap();
+        }
+        // Held by another instance: nothing is cleared, the lease is its own.
+        let held = Some(("b".to_string(), now_ms() + 600_000));
+        set_lease(&a, &held);
+        let id = raise();
+        assert!(
+            a.clear_orphan_with_webhook(id, "a", "gone", now_ms(), |_| hook("held", "cleared", ""))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(a.open_alert_ids("lab", "rejected_share").unwrap(), [id]);
+        assert!(state_missing(&a, "held"));
+        assert_eq!(lease_row(&a), held);
     }
 
     /// A submission row as a pass would have left it.

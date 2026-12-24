@@ -1306,28 +1306,82 @@ fn rule_edits(r: &mut Registry) {
     );
 }
 
+/// Whether an alert of source `id` is open.
+fn is_open(alert: &Value, id: &str) -> bool {
+    alert["source_id"] == id && alert["cleared_at"].is_null()
+}
+
 fn source_delete(r: &mut Registry) {
     r.add(
         scn!("alerts.source_delete.clears_runner_alerts")
             .caps(&["alerts.source_delete"])
-            .about("deleting a source clears its open delivery alert once its runner ended, with the reason naming the delete; its rules and rule alerts stay")
+            .about("deleting a source clears its open delivery alert and its open alerts of a rule, one that names it or one for every source, once its runner ended, with the reason naming the delete and their cleared events; its rules, another source's alerts and its alerts for failing rows without a rule stay; created again, it raises a new alert of a rule it still fails")
             .allow(Allow::OutstandingWork) // the source is deleted with rows still waiting for HFS
             .run(|cx| async move {
+                let w = cx.fake_webhook().await?;
                 let hfs = cx.fake_hfs().await?;
                 hfs.faults.on("POST", "/", None, Fault::Status(503));
-                let hie = cx.hie("hie").hfs(&hfs).source(lab("lab")).start().await?;
-                let rid = rule(&hie, json!({"source_id": "lab", "condition": "silence", "threshold": "1s"})).await?["id"]
-                    .as_i64()
-                    .unwrap_or(0);
+                let hie = cx
+                    .hie("hie")
+                    .hfs(&hfs)
+                    .source(lab("lab"))
+                    .source(lab("idle"))
+                    .source(lab("other"))
+                    .set("alerts.webhook_url", w.engine_url())
+                    .set("alerts.webhook_backoff_ms", 50)
+                    .start()
+                    .await?;
+                // Before any rejected_share rule: an alert without a rule.
+                load(&cx, &hie, "lab", "ruleless.csv", &[("r1", "no")]).await?;
+                wait_alerts(&cx, &hie, "the rule-less alert", |a| !of_kind(a, "rejected_records").is_empty()).await?;
+                let mut rids = Vec::new();
+                for (source, condition, threshold) in [
+                    (json!("lab"), "silence", "1s"),
+                    (Value::Null, "silence", "1s"),
+                    (json!("lab"), "rejected_share", "10%"),
+                    (Value::Null, "rejected_share", "10%"),
+                    (json!("idle"), "missing_by", "00:00"),
+                    (Value::Null, "missing_by", "00:00"),
+                ] {
+                    let made = rule(&hie, json!({"source_id": source, "condition": condition, "threshold": threshold, "channels": ["app", "webhook"]})).await?;
+                    rids.push(made["id"].as_i64().unwrap_or(0));
+                }
+                load(&cx, &hie, "lab", "bad.csv", &[("b1", "no")]).await?;
                 cx.drop_file(&hie, "lab", "inbox/lab/d.csv", &csv(&[("d1", "1")])).await?;
                 hie.check_now("lab").await?;
-                wait_alerts(&cx, &hie, "an outage alert and a silence alert", move |a| {
-                    !of_kind(a, "delivery").is_empty()
-                        && of_rule(a, rid).iter().any(|x| x["cleared_at"].is_null())
+                // (source, rule or none, kind) of every alert the deletes must end.
+                let ending: Vec<(&str, Option<i64>, &str)> = vec![
+                    ("lab", None, "delivery"),
+                    ("lab", Some(rids[0]), "silence"),
+                    ("lab", Some(rids[1]), "silence"),
+                    ("lab", Some(rids[2]), "rejected_share"),
+                    ("lab", Some(rids[3]), "rejected_share"),
+                    ("idle", Some(rids[1]), "silence"),
+                    ("idle", Some(rids[4]), "missing"),
+                    ("idle", Some(rids[5]), "missing"),
+                ];
+                let staying = [("other", rids[1]), ("other", rids[5])];
+                let wanted = ending.clone();
+                let before = wait_alerts(&cx, &hie, "every condition's alert open at once", move |a| {
+                    let open = |x: &Value, id: &str, rid: Option<i64>| {
+                        is_open(x, id) && x["rule_id"].as_i64() == rid
+                    };
+                    wanted.iter().all(|(id, rid, kind)| of_kind(a, kind).iter().any(|x| open(x, id, *rid)))
+                        && staying.iter().all(|(id, rid)| a.iter().any(|x| open(x, id, Some(*rid))))
                 })
                 .await?;
+                let ids_of = |id: &str| -> Vec<i64> {
+                    before
+                        .iter()
+                        .filter(|x| is_open(x, id) && x["kind"] != "rejected_records")
+                        .filter_map(|x| x["id"].as_i64())
+                        .collect()
+                };
+                let (ended, others) = ([ids_of("lab"), ids_of("idle")].concat(), ids_of("other"));
                 let d = hie.delete("/api/sources/lab").await?;
                 cx.check_eq("alerts.source_delete.204", d.status, 204)?;
+                let d = hie.delete("/api/sources/idle").await?;
+                cx.check_eq("alerts.source_delete.idle_204", d.status, 204)?;
                 let all = wait_alerts(&cx, &hie, "the outage alert cleared", |a| {
                     of_kind(a, "delivery").iter().all(|x| !x["cleared_at"].is_null())
                 })
@@ -1338,15 +1392,137 @@ fn source_delete(r: &mut Registry) {
                     delivery.len() == 1 && delivery[0]["cleared_reason"] == "lab: the source was deleted",
                     format!("delivery alerts {delivery:?}"),
                 )?;
+                // Bounded, so a rule's alert left open fails the check below by name.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let all = loop {
+                    let all = alerts(&hie).await?;
+                    let left = all.iter().any(|x| x["cleared_at"].is_null() && x["id"].as_i64().is_some_and(|id| ended.contains(&id)));
+                    if !left || std::time::Instant::now() > deadline {
+                        break all;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                // Each alert is still listed, once, cleared by its source's delete.
+                let source_of = |id: i64| before.iter().find(|x| x["id"] == id).map(|x| x["source_id"].clone());
+                let wrong: Vec<(i64, Vec<&Value>)> = ended
+                    .iter()
+                    .map(|id| (*id, all.iter().filter(|x| x["id"] == *id).collect::<Vec<_>>()))
+                    .filter(|(id, rows)| {
+                        let source = source_of(*id).unwrap_or_default();
+                        let reason = format!("{}: the source was deleted", source.as_str().unwrap_or(""));
+                        !(rows.len() == 1
+                            && rows[0]["source_id"] == source
+                            && rows[0]["cleared_at"].is_string()
+                            && rows[0]["cleared_reason"] == reason)
+                    })
+                    .collect();
                 cx.check(
-                    "alerts.source_delete.rule_alert_stays",
-                    of_rule(&all, rid).iter().any(|x| x["cleared_at"].is_null()),
-                    format!("alerts {all:?}"),
+                    "alerts.source_delete.rule_alerts_cleared",
+                    // `before` holds every one of them; past midnight, the
+                    // missing_by rule for every source has one for `lab` too.
+                    ended.len() >= ending.len() && wrong.is_empty(),
+                    format!("alerts {ended:?} open before the deletes; the rows of those not ended by them: {wrong:?}"),
                 )?;
-                cx.check_eq(
+                let hook = w.clone();
+                let sent = ended.clone();
+                cx.wait_until("the cleared events posted", Duration::from_secs(15), move || {
+                    let events = hook.events();
+                    let all = sent.iter().all(|id| {
+                        events.iter().any(|e| e["event"] == "cleared" && e["alert"]["id"] == *id)
+                    });
+                    async move { Ok(all.then_some(())) }
+                })
+                .await?;
+                cx.check(
+                    "alerts.source_delete.cleared_posted",
+                    ended.iter().all(|id| {
+                        w.events().iter().filter(|e| e["event"] == "cleared" && e["alert"]["id"] == *id).count() == 1
+                    }),
+                    format!("posted {:?}", w.events()),
+                )?;
+                passes(&cx, &hie, "other").await?;
+                let all = alerts(&hie).await?;
+                cx.check(
+                    "alerts.source_delete.other_source_stays",
+                    others.len() == staying.len()
+                        && others.iter().all(|id| all.iter().any(|x| x["id"] == *id && is_open(x, "other"))),
+                    format!("alerts {others:?} of the other source, now {all:?}"),
+                )?;
+                let ruleless = of_kind(&all, "rejected_records");
+                cx.check(
+                    "alerts.source_delete.rule_less_stays",
+                    ruleless.len() == 1 && ruleless[0]["rule_id"].is_null() && is_open(&ruleless[0], "lab"),
+                    format!("rule-less alerts {ruleless:?}"),
+                )?;
+                let rules = hie.get_json("/api/alert-rules").await?;
+                let kept = |rid: &i64| {
+                    rules["rules"].as_array().is_some_and(|r| r.iter().any(|r| r["id"] == *rid && r["enabled"] == true))
+                };
+                cx.check(
                     "alerts.source_delete.rules_stay",
-                    rules_of(&hie, "lab").await?.iter().filter(|r| r["id"] == rid).count(),
-                    1,
+                    rids.iter().all(kept),
+                    format!("rules {rids:?}, now {rules}"),
+                )?;
+                let made = hie.post("/api/sources", lab("idle")).await?;
+                cx.check_eq("alerts.source_delete.created_again", made.status, 201)?;
+                let every = rids[1];
+                let last = ended.iter().copied().max().unwrap_or(0);
+                let all = wait_alerts(&cx, &hie, "a new alert of the source created again", move |a| {
+                    of_rule(a, every).iter().any(|x| x["source_id"] == "idle" && x["id"].as_i64() > Some(last))
+                })
+                .await?;
+                passes(&cx, &hie, "idle").await?;
+                let anew: Vec<i64> = of_rule(&all, every)
+                    .iter()
+                    .filter(|x| is_open(x, "idle"))
+                    .filter_map(|x| x["id"].as_i64())
+                    .collect();
+                let now = alerts(&hie).await?;
+                cx.check(
+                    "alerts.source_delete.created_again_alert_stays",
+                    anew.len() == 1 && now.iter().any(|x| x["id"] == anew[0] && is_open(x, "idle")),
+                    format!("new alerts {anew:?}, now {now:?}"),
+                )?;
+                Ok(())
+            }),
+    );
+    r.add(
+        scn!("alerts.source_delete.other_instance_holds")
+            .caps(&["alerts.source_delete.multi_instance"])
+            .about("a delete sent to the instance that stands by leaves the source's alert of a rule to the one that holds the source; a delete sent to the holder ends it")
+            .multi_instance()
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let a = cx.hie("hie-a").hfs(&hfs).source(lab("lab")).start().await?;
+                let rid = rule(&a, json!({"condition": "silence", "threshold": "1s"})).await?["id"]
+                    .as_i64()
+                    .unwrap_or(0);
+                let all = wait_alerts(&cx, &a, "a silence alert", move |a| !of_rule(a, rid).is_empty()).await?;
+                let id = of_rule(&all, rid)[0]["id"].clone();
+                let b = cx.hie("hie-b").hfs(&hfs).same_dir_as(&a).start().await?;
+                let s = b.get_json("/api/sources/lab").await?;
+                cx.check_eq("alerts.source_delete.standby", &s["lease"]["mine"], &json!(false))?;
+                let d = b.delete("/api/sources/lab").await?;
+                cx.check_eq("alerts.source_delete.standby_204", d.status, 204)?;
+                cx.wait_log(&b, "stopped feed=lab", Duration::from_secs(15)).await?;
+                passes(&cx, &a, "lab").await?;
+                let of = of_rule(&alerts(&a).await?, rid);
+                cx.check(
+                    "alerts.source_delete.held_elsewhere_stays",
+                    of.len() == 1 && of[0]["id"] == id && is_open(&of[0], "lab"),
+                    format!("alerts of the rule {of:?}"),
+                )?;
+                let d = a.delete("/api/sources/lab").await?;
+                cx.check_eq("alerts.source_delete.holder_204", d.status, 204)?;
+                let all = wait_alerts(&cx, &a, "the alert cleared", move |a| {
+                    of_rule(a, rid).iter().all(|x| !x["cleared_at"].is_null())
+                })
+                .await?;
+                let of = of_rule(&all, rid);
+                cx.check(
+                    "alerts.source_delete.holder_clears",
+                    of.len() == 1 && of[0]["cleared_reason"] == "lab: the source was deleted",
+                    format!("alerts of the rule {of:?}"),
                 )?;
                 Ok(())
             }),

@@ -1,7 +1,8 @@
 //! An open alert ends with its rule: when the rule is turned off, deleted, or
 //! changed in its condition, threshold, time zone or source. Not when only its
-//! recipients or channels change. No transform runs: the source's folder stays
-//! empty.
+//! recipients or channels change. An open alert of a rule ends with its source
+//! too, when the source is deleted. No transform runs: the source's folder
+//! stays empty.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -39,7 +40,7 @@ struct Engine {
     api: String,
     http: reqwest::Client,
     hooks: Hooks,
-    _manager: Arc<hie::manager::SourceManager>,
+    manager: Arc<hie::manager::SourceManager>,
 }
 
 /// An engine with one source, `lab-results`, whose passes the test drives,
@@ -93,7 +94,7 @@ async fn start(root: Arc<tempfile::TempDir>, hooks: Hooks) -> Engine {
         api,
         http: reqwest::Client::new(),
         hooks,
-        _manager: manager,
+        manager,
     }
 }
 
@@ -138,6 +139,17 @@ impl Engine {
         let r = self
             .http
             .delete(format!("{}/api/alert-rules/{}", self.api, rule.id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+    }
+
+    /// Deletes the source through the API.
+    async fn delete_source(&self) {
+        let r = self
+            .http
+            .delete(format!("{}/api/sources/lab-results", self.api))
             .send()
             .await
             .unwrap();
@@ -514,4 +526,130 @@ async fn a_start_clears_the_alerts_their_rules_no_longer_watch() {
     assert_eq!(e.state_of(a_all_sources), (false, None));
     assert_eq!(e.state_of(reused), (true, Some(DELETED.into())));
     assert_eq!(e.state_of(a_ruleless), (false, None));
+}
+
+/// The reason of an alert that ended with `lab-results`.
+const SOURCE_DELETED: &str = "lab-results: the source was deleted";
+
+/// The state of alert `id` once it is cleared, or as it is after ten seconds.
+async fn settled(e: &Engine, id: i64) -> (bool, Option<String>) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !e.state_of(id).0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    e.state_of(id)
+}
+
+/// Deleting a source ends its open alerts of a rule, whether the rule names it
+/// or is for every source, each with its `cleared` event for the channels it
+/// fired with. The rules stay, and so do the alerts of other sources and the
+/// ones without a rule.
+#[tokio::test]
+async fn an_alert_of_a_rule_ends_when_its_source_is_deleted() {
+    let e = engine().await;
+    let mut ended = Vec::new();
+    let mut rules = Vec::new();
+    let mut elsewhere = Vec::new();
+    for source in [json!("lab-results"), Value::Null] {
+        for (condition, threshold, kind) in [
+            ("silence", "9h", "silence"),
+            ("missing_by", "08:00", "missing"),
+            ("rejected_share", "10%", "rejected_share"),
+        ] {
+            let rule = e
+                .rule(json!({"source_id": source, "condition": condition, "threshold": threshold, "channels": ["app", "webhook"]}))
+                .await;
+            ended.push(e.raise("lab-results", kind, Some(&rule)));
+            if source.is_null() {
+                elsewhere.push(e.raise("elsewhere", kind, Some(&rule)));
+            }
+            rules.push(rule);
+        }
+    }
+    let app_only = e
+        .rule(json!({"condition": "silence", "threshold": "8h", "channels": ["app"]}))
+        .await;
+    let a_app_only = e.raise("lab-results", "silence", Some(&app_only));
+    // Nothing clears these but retention.
+    let ruleless = ["rejected_share", "rejected_records", "unreadable_file"]
+        .map(|kind| e.raise("lab-results", kind, None));
+
+    e.delete_source().await;
+    for id in ended.iter().chain([&a_app_only]) {
+        assert_eq!(settled(&e, *id).await, (true, Some(SOURCE_DELETED.into())));
+    }
+    let posted = e.cleared_posts(ended.len()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(posted, BTreeSet::from_iter(ended));
+    assert_eq!(e.cleared_posts(0).await, posted, "nothing more is posted");
+    let hook = e.webhook_of(a_app_only).await;
+    assert_eq!(
+        (hook["event"].as_str(), hook["state"].as_str()),
+        (Some("cleared"), Some("not_requested"))
+    );
+    for id in elsewhere.into_iter().chain(ruleless) {
+        assert_eq!(e.state_of(id), (false, None));
+    }
+    for rule in rules.iter().chain([&app_only]) {
+        let kept = e.state.db.rule(rule.id).unwrap();
+        assert!(kept.is_some_and(|r| r.enabled), "rule {}", rule.id);
+    }
+}
+
+/// While another instance holds the source, its alerts of rules stay: that
+/// instance still runs its own definition.
+#[tokio::test]
+async fn an_alert_of_a_rule_stays_while_another_instance_holds_its_deleted_source() {
+    let e = engine().await;
+    let rule = e
+        .rule(json!({"condition": "silence", "threshold": "9h", "channels": ["app"]}))
+        .await;
+    let held = e.raise("lab-results", "silence", Some(&rule));
+    let db = &e.state.db;
+    db.release_lease("lab-results", hie::pipeline::instance_id())
+        .unwrap();
+    assert!(db.acquire_lease("lab-results", "peer", 600_000).unwrap());
+    e.delete_source().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(e.state_of(held), (false, None));
+}
+
+/// A source created again under the id of a deleted one finds its rules still
+/// there: one it still fails raises a new alert, which stays.
+#[tokio::test]
+async fn a_source_created_again_raises_its_own_alert_of_a_rule() {
+    let e = engine().await;
+    let rule = e
+        .rule(json!({"condition": "silence", "threshold": "1s", "channels": ["app"]}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    e.runner.tick().await.unwrap();
+    let first = e.open_of(&rule);
+    assert_eq!(first.len(), 1);
+
+    e.delete_source().await;
+    assert_eq!(
+        settled(&e, first[0]).await,
+        (true, Some(SOURCE_DELETED.into()))
+    );
+    let r = e
+        .http
+        .post(format!("{}/api/sources", e.api))
+        .json(&json!({
+            "id": "lab-results", "name": "Lab results",
+            "source": {"type": "folder", "path": "inbox", "pattern": "*.csv"},
+            "transform": "transforms/lab_results.py"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let again = e.manager.runner("lab-results").unwrap();
+    again.tick().await.unwrap();
+    let second = e.open_of(&rule);
+    assert_eq!(second.len(), 1);
+    assert_ne!(second, first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(e.open_of(&rule), second);
 }

@@ -1,0 +1,15 @@
+# mutation: deleting a source leaves its open alerts of a rule open
+# scenario: alerts.source_delete.clears_runner_alerts
+# profile: sqlite
+diff --git a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -4567,7 +4567,7 @@
+                 "SELECT id, kind FROM alerts
+                  WHERE feed_id = $1 AND cleared_at IS NULL
+                    AND (kind IN ('delivery', 'credential', 'spool')
+-                        OR (rule_id IS NOT NULL AND kind IN ('silence', 'missing', 'rejected_share')))
++                        OR (rule_id IS NOT NULL AND kind IN ('delivery')))
+                    AND created_at <= $2
+                    AND NOT EXISTS (SELECT 1 FROM source_leases l
+                                    WHERE l.feed_id = $1 AND l.owner <> $3 AND l.until >= $4)

@@ -1019,3 +1019,233 @@ async fn a_delete_waits_for_a_replaced_runner_that_takes_the_lease() {
     assert!(!early, "deleted while the lease was being taken");
     assert!(!a.db.runs_elsewhere("s", "other").unwrap());
 }
+
+/// The reason of an alert that ended with source `s`.
+const SOURCE_DELETED: &str = "s: the source was deleted";
+
+/// A folder source `s` whose lines a transform never sees: each one that is
+/// not JSON fails as it is read.
+fn folder_source() -> Value {
+    json!({
+        "id": "s", "name": "s",
+        "source": {"type": "folder", "path": "inbox", "pattern": "*.ndjson",
+                   "poll_seconds": 1, "min_file_age_ms": 0},
+        "format": "ndjson",
+        "transform": "transforms/t.py"
+    })
+}
+
+impl Instance {
+    /// Stores a `rejected_share` rule for every source; returns its id.
+    fn share_rule(&self) -> i64 {
+        self.db
+            .insert_rule(&Rule {
+                id: 0,
+                source_id: None,
+                condition: "rejected_share".into(),
+                threshold: "10%".into(),
+                notify: vec![],
+                channels: vec!["app".into()],
+                enabled: true,
+                created_by: None,
+                tz: None,
+                created_at: None,
+            })
+            .unwrap()
+    }
+
+    /// Leaves a file whose every row fails.
+    fn drop_failing(&self, name: &str) {
+        std::fs::create_dir_all(self.root.join("inbox")).unwrap();
+        let part = self.root.join("inbox").join(format!("{name}.part"));
+        std::fs::write(&part, format!("not json: {name}\n")).unwrap();
+        std::fs::rename(part, self.root.join("inbox").join(name)).unwrap();
+    }
+
+    /// Whether the load of file `name` is done.
+    fn load_done(&self, name: &str) -> bool {
+        !self
+            .db
+            .query_json(
+                "SELECT id FROM files WHERE feed_id = 's' AND name = $1 AND status = 'done'",
+                vec![crate::db::Param::Text(name.into())],
+            )
+            .unwrap()
+            .is_empty()
+    }
+
+    fn open_of(&self, rule: i64) -> Vec<i64> {
+        self.db
+            .open_alerts_of_rule(rule)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect()
+    }
+
+    fn cleared_reason(&self, alert: i64) -> Option<String> {
+        self.db
+            .query_json(
+                "SELECT cleared_reason FROM alerts WHERE id = $1",
+                vec![crate::db::Param::Int(alert)],
+            )
+            .unwrap()[0]["cleared_reason"]
+            .as_str()
+            .map(str::to_string)
+    }
+}
+
+/// Waits up to `limit` for `ok`; returns whether it came.
+async fn comes(limit: std::time::Duration, ok: impl Fn() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while !ok() {
+        if started.elapsed() > limit {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    true
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A source created again while the delete's sweep has not run yet makes no
+/// pass before it: a load of its own that fails would find the deleted
+/// source's alert open and raise nothing, and the sweep would then clear that
+/// one, with the load done and never weighed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_created_again_passes_only_after_the_deletes_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    let rule = a.share_rule();
+    a.drop_failing("one.ndjson");
+    a.manager.create(&folder_source(), None).await.unwrap();
+    assert!(
+        comes(SOON, || !a.open_of(rule).is_empty()).await,
+        "no first alert"
+    );
+    let old = a.open_of(rule)[0];
+
+    let sweep = a.hooks.hold("manager:sweep:before", 1);
+    a.manager.delete("s").await.unwrap();
+    sweep.reached().await;
+    a.drop_failing("two.ndjson");
+    a.manager.create(&folder_source(), None).await.unwrap();
+    // Time enough for a runner that does not wait to weigh its load.
+    let early = comes(std::time::Duration::from_secs(2), || {
+        a.load_done("two.ndjson")
+    })
+    .await;
+    eprintln!("the new source's load was done before the sweep: {early}");
+    sweep.release();
+
+    assert!(comes(SOON, || a.load_done("two.ndjson")).await, "no load");
+    assert!(comes(SOON, || a.cleared_reason(old).is_some()).await);
+    assert_eq!(a.cleared_reason(old).as_deref(), Some(SOURCE_DELETED));
+    let raised = comes(std::time::Duration::from_secs(5), || {
+        !a.open_of(rule).is_empty()
+    })
+    .await;
+    assert!(raised, "the new source's failing load has no open alert");
+    let open = a.open_of(rule);
+    assert_eq!(open.len(), 1);
+    assert_ne!(open[0], old);
+    assert!(!early, "the new source made a pass before the sweep");
+}
+
+/// Deletes and re-creations in a row wait for each other's sweeps, the last
+/// one runs, and no sweep stays known once they are over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deletes_and_creations_in_a_row_all_sweep_and_leave_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    let rule = a.share_rule();
+    a.manager.create(&folder_source(), None).await.unwrap();
+    let sweep = a.hooks.hold("manager:sweep:before", 1);
+    a.manager.delete("s").await.unwrap();
+    sweep.reached().await;
+    a.drop_failing("last.ndjson");
+    for _ in 0..4 {
+        a.manager.create(&folder_source(), None).await.unwrap();
+        a.manager.delete("s").await.unwrap();
+    }
+    a.manager.create(&folder_source(), None).await.unwrap();
+    // The other sweeps wait for runners that wait for the held one.
+    assert_eq!(a.manager.sweeps_of("s").len(), 5);
+    assert!(!a.load_done("last.ndjson"));
+    sweep.release();
+    assert!(
+        comes(SOON, || !a.open_of(rule).is_empty()).await,
+        "the last source raised no alert"
+    );
+    assert!(comes(SOON, || a.manager.sweeps.lock().unwrap().is_empty()).await);
+    assert_eq!(a.open_of(rule).len(), 1);
+}
+
+/// A sweep that panics lets the source created again go on all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_that_panics_holds_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    a.manager.create(&folder_source(), None).await.unwrap();
+    let panicked = Arc::new(Notify::new());
+    let told = panicked.clone();
+    a.manager.on_pause(Arc::new(move |at| {
+        let told = told.clone();
+        Box::pin(async move {
+            if at == "manager:sweep:before" {
+                told.notify_one();
+                panic!("the sweep, as this test wants");
+            }
+        })
+    }));
+    a.manager.delete("s").await.unwrap();
+    a.drop_failing("after.ndjson");
+    a.manager.create(&folder_source(), None).await.unwrap();
+    panicked.notified().await;
+    assert!(comes(SOON, || a.load_done("after.ndjson")).await);
+    assert!(a.manager.sweeps.lock().unwrap().is_empty());
+}
+
+/// A clean stop does not wait for a sweep, nor for a runner that waits for one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clean_stop_does_not_wait_for_a_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    a.manager.create(&folder_source(), None).await.unwrap();
+    let sweep = a.hooks.hold("manager:sweep:before", 1);
+    a.manager.delete("s").await.unwrap();
+    sweep.reached().await;
+    a.manager.create(&folder_source(), None).await.unwrap();
+    let started = std::time::Instant::now();
+    a.manager
+        .stop(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    sweep.release();
+}
+
+/// A delete that cannot remove the definition's file fails, and leaves no
+/// sweep for a later start of the source to wait for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_that_fails_leaves_no_sweep_to_wait_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (database, _keeper) = store(dir.path());
+    let a = Instance::start(&dir.path().join("a"), &database, &key());
+    a.manager.create(&folder_source(), None).await.unwrap();
+    let feed = a.manager.source("s").unwrap();
+    // A directory in its place: it is there, and not a file to remove.
+    let file = a.manager.file_for("s");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(a.manager.delete("s").await.is_err());
+    assert!(a.manager.sweeps.lock().unwrap().is_empty());
+    a.drop_failing("after.ndjson");
+    a.manager.start(feed).unwrap();
+    assert!(comes(SOON, || a.load_done("after.ndjson")).await);
+}

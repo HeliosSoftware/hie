@@ -311,12 +311,14 @@ impl Alerter {
 
     /// After a delete, once this instance's runner of `feed` has ended: ends
     /// the open alerts only that runner would clear (`Db::orphan_alerts`:
-    /// `delivery`, `credential` and `spool`, raised at or before `ended_at`, the
+    /// `delivery`, `credential` and `spool`, and `silence`, `missing` and
+    /// `rejected_share` of a rule, raised at or before `ended_at`, the
     /// instant the runner was known to have ended; none while another
     /// instance holds the source), each with its `cleared` event. Left open, a
-    /// deleted source's outage alert stayed open for good. An alert raised
-    /// later, by a definition created again (whose runner starts only once the
-    /// deleted one has ended), is not touched. Best effort: a failure is logged.
+    /// deleted source's outage alert stayed open for good, and so did an alert
+    /// of a rule that other sources need. The rules stay. An alert raised
+    /// later, by a definition created again (whose runner makes its first pass
+    /// only once this is done), is not touched. Best effort: a failure is logged.
     pub fn end_orphans(&self, feed: &str, ended_at: i64, owner: &str) {
         let reason = format!("{feed}: the source was deleted");
         let open = match self.db.orphan_alerts(feed, ended_at, owner) {
@@ -328,7 +330,8 @@ impl Alerter {
         };
         for (alert, kind) in open {
             // The lease is asked again as each one clears: another instance
-            // that took the source meanwhile keeps it.
+            // that took the source meanwhile keeps it, and one that takes it
+            // now waits for the clear, so its first pass sees it done.
             match self
                 .db
                 .clear_orphan_with_webhook(alert, owner, &reason, now_ms(), |row| {
