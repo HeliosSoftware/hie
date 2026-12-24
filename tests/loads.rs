@@ -345,6 +345,37 @@ async fn rows_of_a_deleted_source_are_not_put_back() {
     }
 }
 
+/// Nor are they when the id now belongs to a `manifest` source, which runs no
+/// rows: they wait for a source of a kind that does.
+#[tokio::test]
+async fn rows_whose_id_is_now_a_manifest_sources_are_not_put_back() {
+    let e = engine().await;
+    let load = e.load("reused", "a.csv", 2, &[1, 2]);
+    e.db.finish_files("reused").unwrap();
+    let record = e.record(load, 1);
+    let manifest = json!({"id": "reused", "name": "Reused", "source": {"type": "manifest"}});
+    let (status, body) = e.post("/api/sources", manifest).await;
+    assert_eq!(status, 201, "{body}");
+    let before = (e.get(&format!("/api/loads/{load}")).await, e.stored(load));
+    assert_eq!(before.0.1["source_deleted"], false);
+
+    let retry = format!("/api/loads/{load}/retry");
+    let reprocess = format!("/api/records/{record}/reprocess");
+    for (path, body) in [
+        (&retry, json!({})),
+        (&retry, json!({"reason": "line 1 is not CSV"})),
+        (&reprocess, json!({})),
+        (&reprocess, json!({"raw": {"line": "1"}})),
+    ] {
+        let (status, refused) = e.post(path, body.clone()).await;
+        assert_eq!(status, 409, "{path} {body}: {refused}");
+        assert_eq!(refused["code"], "not_retryable", "{path} {body}");
+        assert!(refused["error"].as_str().unwrap().contains("reused"));
+    }
+    let after = (e.get(&format!("/api/loads/{load}")).await, e.stored(load));
+    assert_eq!(after, before, "nothing changed");
+}
+
 /// A source this instance does not run is not deleted while another instance
 /// holds it, or while a definition of it is on disk for the next start.
 #[tokio::test]

@@ -40,6 +40,8 @@ pub enum ManagerError {
     Conflict(String),
     /// The rows are those of a source that was deleted: nothing would run them.
     SourceDeleted(String),
+    /// The rows' source is now of a kind that runs no rows.
+    NotRetryable(String),
     /// What the request asks has no meaning for this kind of source.
     NotSupported(String),
     /// Too much running already; the same request may succeed later.
@@ -340,10 +342,12 @@ impl SourceManager {
     }
 
     /// Runs `put_back`, which puts rows of source `id` back at the start,
-    /// unless the source was deleted (`SourceDeleted`) or that cannot be told:
-    /// then nothing changes. Under the source's lock: a delete through this
-    /// instance comes before it or after it, never during.
-    pub async fn unless_deleted<T>(
+    /// unless nothing would run them: the source was deleted (`SourceDeleted`),
+    /// or its id is now a `manifest` source's here (`NotRetryable`). Then, and
+    /// when it cannot be told, nothing changes. Under the source's lock: a
+    /// delete or a create through this instance comes before it or after it,
+    /// never during.
+    pub async fn put_rows_back<T>(
         self: &Arc<Self>,
         id: &str,
         put_back: impl FnOnce() -> Result<T>,
@@ -357,6 +361,11 @@ impl SourceManager {
         };
         let lock = self.source_lock(id);
         let _changing = lock.lock().await;
+        if self.source(id).is_some_and(|feed| feed.is_manifest()) {
+            return Err(ManagerError::NotRetryable(format!(
+                "source {id} is now of type manifest, which runs no rows; they stay as they are"
+            )));
+        }
         let (manager, source) = (self.clone(), id.to_string());
         let deleted = tokio::task::spawn_blocking(move || {
             manager

@@ -1189,6 +1189,55 @@ pub fn register(r: &mut Registry) {
     );
 
     r.add(
+        scn!("api.loads.manifest_id_refuses_retry")
+            .caps(&["api.loads.id_now_manifest"])
+            .about("once a deleted source's id is a manifest source's, a Retry or a reprocess of the earlier rows answers 409 not_retryable and changes nothing; a source that runs rows takes them again")
+            .run(|cx| async move {
+                let hfs = cx.fake_hfs().await?;
+                let hie = cx.hie("hie").hfs(&hfs).start().await?;
+                hie.post("/api/sources", filter_folder_source("reused", "Reused Id")).await?.ok_json(201)?;
+                let csv = cx.fixture("api-cli/grouped_failures.csv")?;
+                let load_id = drop_and_settle(&cx, &hie, "reused", "grouped_failures.csv", &csv, 1).await?;
+                cx.check_eq("api.loads.id_now_manifest.deleted_204", hie.delete("/api/sources/reused").await?.status, 204)?;
+                let manifest = json!({"id": "reused", "name": "Reused Id", "source": {"type": "manifest"}});
+                hie.post("/api/sources", manifest).await?.ok_json(201)?;
+                let load = format!("/api/loads/{load_id}");
+                let records = format!("/api/records?file_id={load_id}&limit=100");
+                let before = (hie.get_json(&load).await?, hie.get_json(&records).await?);
+                let rid = before.1["records"]
+                    .as_array()
+                    .and_then(|rs| rs.iter().find(|r| r["status"] == "rejected"))
+                    .and_then(|r| r["id"].as_i64())
+                    .context("a rejected record")?;
+                for (name, path) in [
+                    ("api.loads.id_now_manifest.retry_409", format!("{load}/retry")),
+                    ("api.loads.id_now_manifest.reprocess_409", format!("/api/records/{rid}/reprocess")),
+                ] {
+                    let refused = hie.post_empty(&path).await?;
+                    cx.check(
+                        name,
+                        refused.status == 409 && refused.json()?["code"] == "not_retryable",
+                        format!("{path}: {} {:?}", refused.status, refused.json()),
+                    )?;
+                }
+                let after = (hie.get_json(&load).await?, hie.get_json(&records).await?);
+                cx.check(
+                    "api.loads.id_now_manifest.nothing_changed",
+                    after == before,
+                    format!("before {before:?} after {after:?}"),
+                )?;
+
+                // A source that runs rows takes them again.
+                cx.check_eq("api.loads.id_now_manifest.manifest_deleted_204", hie.delete("/api/sources/reused").await?.status, 204)?;
+                hie.post("/api/sources", filter_folder_source("reused", "Reused Id")).await?.ok_json(201)?;
+                let retried = hie.post_empty(&format!("{load}/retry")).await?.ok_json(202)?;
+                cx.check_eq("api.loads.id_now_manifest.taken_over", retried["retried"].as_i64(), Some(7))?;
+                cx.wait_loads_settled(&hie, "reused", 1, Duration::from_secs(20)).await?;
+                Ok(())
+            }),
+    );
+
+    r.add(
         scn!("api.loads.source_held_elsewhere_not_deleted")
             .caps(&["api.loads.source_held_elsewhere"])
             .about("an instance without the source, whose holder is another instance on the store, does not call it deleted and puts its rows back for the holder")

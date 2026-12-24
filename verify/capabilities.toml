@@ -1075,6 +1075,20 @@ assertions = [
 supersedes = ["tests/loads.rs"]
 
 [[capability]]
+id = "api.loads.id_now_manifest"
+summary = "POST /api/loads/{id}/retry and /api/records/{id}/reprocess of rows whose id is now a manifest source's answer 409 not_retryable with nothing changed"
+profiles = ["sqlite"]
+assertions = [
+  "api.loads.id_now_manifest.deleted_204",
+  "api.loads.id_now_manifest.retry_409",
+  "api.loads.id_now_manifest.reprocess_409",
+  "api.loads.id_now_manifest.nothing_changed",
+  "api.loads.id_now_manifest.manifest_deleted_204",
+  "api.loads.id_now_manifest.taken_over",
+]
+supersedes = ["tests/loads.rs"]
+
+[[capability]]
 id = "api.loads.source_held_elsewhere"
 summary = "A source another instance holds is not deleted for an instance that lacks it: its loads say so and its rows can be put back; once the holder deletes it, both refuse at once, also while its last delivery is in flight"
 profiles = ["postgres"]

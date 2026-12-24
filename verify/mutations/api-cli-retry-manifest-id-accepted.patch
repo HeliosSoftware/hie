@@ -1,0 +1,15 @@
+# mutation: put rows back although their id is now a manifest source's
+# scenario: api.loads.manifest_id_refuses_retry
+# profile: sqlite
+diff --git a/src/manager.rs b/src/manager.rs
+--- a/src/manager.rs
++++ b/src/manager.rs
+@@ -361,7 +361,7 @@ impl SourceManager {
+         };
+         let lock = self.source_lock(id);
+         let _changing = lock.lock().await;
+-        if self.source(id).is_some_and(|feed| feed.is_manifest()) {
++        if false && self.source(id).is_some_and(|feed| feed.is_manifest()) {
+             return Err(ManagerError::NotRetryable(format!(
+                 "source {id} is now of type manifest, which runs no rows; they stay as they are"
+             )));
