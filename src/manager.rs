@@ -301,53 +301,77 @@ impl SourceManager {
     }
 
     /// Those of `ids` whose source was deleted, as this instance sees it: it has
-    /// no such source, no other instance holds one, and no file in the sources
-    /// folder defines one for the next start (a definition skipped, or whose
-    /// start failed). What a folder that cannot be read holds is not known, so
-    /// none of them is called deleted then.
+    /// no such source, no other instance runs one, and no file in the sources
+    /// folder has the id (a definition that waits for the next start). A folder
+    /// that cannot be read leaves that unknown: an error when `strict`, and
+    /// otherwise none of them is called deleted. Reads files: not for an async
+    /// worker.
     pub fn deleted_sources<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
+        strict: bool,
     ) -> Result<HashSet<String>> {
+        let mut absent: HashSet<&str> = ids.into_iter().collect();
+        {
+            let sources = self.sources.lock().expect("manager mutex");
+            absent.retain(|id| !sources.contains_key(*id));
+        }
         let mut deleted = HashSet::new();
-        for id in ids {
-            if deleted.contains(id) || self.source(id).is_some() {
-                continue;
-            }
-            let held = self.db.lease(id)?;
-            if held.is_none_or(|l| l.owner == crate::pipeline::instance_id()) {
+        for id in absent {
+            if !self.db.runs_elsewhere(id, crate::pipeline::instance_id())? {
                 deleted.insert(id.to_string());
             }
         }
-        if !deleted.is_empty() {
-            match crate::config::defined_ids(&self.sources_dir, &self.source_ids) {
-                Ok(defined) => deleted.retain(|id| !defined.contains(id)),
-                Err(e) => {
-                    tracing::warn!("no source is taken for deleted: {e:#}");
-                    deleted.clear();
-                }
+        if deleted.is_empty() {
+            return Ok(deleted);
+        }
+        match crate::config::defined_ids(&self.sources_dir, &self.source_ids) {
+            Ok(defined) => deleted.retain(|id| !defined.contains(id)),
+            Err(e) => {
+                tracing::warn!("which sources are deleted cannot be told: {e:#}");
+                anyhow::ensure!(
+                    !strict,
+                    "the sources folder cannot be read, so whether the source was deleted is not known; nothing was changed"
+                );
+                deleted.clear();
             }
         }
         Ok(deleted)
     }
 
     /// Runs `put_back`, which puts rows of source `id` back at the start,
-    /// unless the source was deleted (`SourceDeleted`, with nothing changed).
-    /// Under the source's lock: a delete through this instance comes before it
-    /// or after it, never during.
+    /// unless the source was deleted (`SourceDeleted`) or that cannot be told:
+    /// then nothing changes. Under the source's lock: a delete through this
+    /// instance comes before it or after it, never during.
     pub async fn unless_deleted<T>(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         put_back: impl FnOnce() -> Result<T>,
     ) -> Result<T, ManagerError> {
+        let of_store = |e: anyhow::Error| {
+            if crate::db::is_busy(&e) {
+                ManagerError::StoreBusy
+            } else {
+                ManagerError::Internal(e)
+            }
+        };
         let lock = self.source_lock(id);
         let _changing = lock.lock().await;
-        if self.deleted_sources([id])?.contains(id) {
+        let (manager, source) = (self.clone(), id.to_string());
+        let deleted = tokio::task::spawn_blocking(move || {
+            manager
+                .deleted_sources([source.as_str()], true)
+                .map(|deleted| !deleted.is_empty())
+        })
+        .await
+        .map_err(anyhow::Error::new)?
+        .map_err(of_store)?;
+        if deleted {
             return Err(ManagerError::SourceDeleted(format!(
                 "source {id} was deleted, so nothing would run the rows again; they stay as they are"
             )));
         }
-        Ok(put_back()?)
+        put_back().map_err(of_store)
     }
 
     /// Whether the FHIR server answers, as this engine sees it.
@@ -438,6 +462,10 @@ impl SourceManager {
             ),
             &self.bulk_dir,
         )?;
+        // Created again while the deleted one's runner still finishes under
+        // this instance's lease, or left so by a stop: it is run again.
+        self.db
+            .mark_lease_deleted(&feed.id, crate::pipeline::instance_id(), false)?;
         if self.stamp_source && feed.direct_bulk() && !feed.is_manifest() {
             tracing::warn!(
                 feed = %feed.id,
@@ -964,6 +992,12 @@ impl SourceManager {
                 crate::pipeline::instance_id(),
                 crate::db::CheckFailure::Deleted,
             )
+            // The lease stays until the runner has ended; the other instances
+            // are told now that it takes no more rows.
+            .and_then(|_| {
+                self.db
+                    .mark_lease_deleted(id, crate::pipeline::instance_id(), true)
+            })
             .map_err(|e| {
                 if crate::db::is_busy(&e) {
                     ManagerError::StoreBusy

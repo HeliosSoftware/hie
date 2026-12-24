@@ -1,0 +1,15 @@
+# mutation: put rows back for a holder that deleted the source and is ending its runner
+# scenario: api.loads.source_held_elsewhere_not_deleted
+# profile: postgres
+diff --git a/src/db.rs b/src/db.rs
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -4298,7 +4298,7 @@ impl Db {
+             .query_one(
+                 "SELECT 1 FROM source_leases
+                  WHERE feed_id = $1 AND owner <> $2 AND until >= $3
+-                   AND (deleted_by IS NULL OR deleted_by <> owner)",
++                   AND (deleted_by IS NULL OR deleted_by <> owner OR 1 = 1)",
+                 &params![feed, owner, now_ms()],
+             )?
+             .is_some())

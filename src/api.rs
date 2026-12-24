@@ -1016,9 +1016,10 @@ fn load_rows(s: &AppState, ids: &[i64]) -> Result<Vec<Value>, ApiError> {
         ),
         ids,
     )?;
-    let deleted = s
-        .manager
-        .deleted_sources(rows.iter().filter_map(|row| row["source_id"].as_str()))?;
+    let deleted = s.manager.deleted_sources(
+        rows.iter().filter_map(|row| row["source_id"].as_str()),
+        false,
+    )?;
     let mut methods: std::collections::HashMap<String, Value> = Default::default();
     for row in &mut rows {
         row["source_deleted"] = Value::Bool(
@@ -1156,8 +1157,14 @@ async fn list_files(
 /// purpose included, as kind `filtered`), each with sample rows, so a
 /// person can see what went wrong and retry the rows after a fix.
 async fn get_load(State(s): State<AppState>, Path(file_id): Path<i64>) -> ApiResult {
-    let load = load_detail(&s, file_id)?.ok_or_else(|| not_found(&format!("load {file_id}")))?;
-    Ok(Json(load))
+    // On a blocking thread, as the lists: it may read the sources folder.
+    tokio::task::spawn_blocking(move || {
+        load_detail(&s, file_id)?
+            .map(Json)
+            .ok_or_else(|| not_found(&format!("load {file_id}")))
+    })
+    .await
+    .map_err(anyhow::Error::new)?
 }
 
 #[derive(Deserialize, Default)]

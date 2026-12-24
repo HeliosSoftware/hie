@@ -4,12 +4,13 @@
 diff --git a/src/manager.rs b/src/manager.rs
 --- a/src/manager.rs
 +++ b/src/manager.rs
-@@ -315,7 +315,7 @@ impl SourceManager {
-                 continue;
-             }
-             let held = self.db.lease(id)?;
--            if held.is_none_or(|l| l.owner == crate::pipeline::instance_id()) {
-+            if held.is_none_or(|_| true) {
+@@ -318,7 +318,8 @@ impl SourceManager {
+         }
+         let mut deleted = HashSet::new();
+         for id in absent {
+-            if !self.db.runs_elsewhere(id, crate::pipeline::instance_id())? {
++            if !self.db.runs_elsewhere(id, crate::pipeline::instance_id())?
++                & false {
                  deleted.insert(id.to_string());
              }
          }

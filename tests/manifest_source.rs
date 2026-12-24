@@ -1775,6 +1775,28 @@ async fn a_lost_answer_is_confirmed_with_the_status_request() {
         );
     }
 
+    // Taken, but the store does not list it: the request answers with the load
+    // as it knows it, with the fields of any other.
+    if !e.state.db.is_postgres() {
+        let lab = rusqlite::Connection::open(e.root.path().join("data/hie.db")).unwrap();
+        lab.execute_batch(
+            "CREATE TRIGGER no_listing BEFORE UPDATE OF listed ON files
+             BEGIN SELECT RAISE(ABORT, 'a test refuses the listing'); END",
+        )
+        .unwrap();
+        let (code, _, known) = e.send("export", json!({"manifest_url": url})).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{known}");
+        lab.execute_batch("DROP TRIGGER no_listing").unwrap();
+        let done = e.settled(known["id"].as_i64().unwrap()).await;
+        let fields = |load: &Value| -> Vec<String> {
+            let mut names: Vec<String> = load.as_object().unwrap().keys().cloned().collect();
+            names.sort();
+            names
+        };
+        assert_eq!(fields(&known), fields(&done));
+        assert_eq!(known["source_deleted"], false);
+    }
+
     // Never received: once the server has had time to finish, the load is unreadable.
     w.lock().unwrap().script.push_back(Answer::Late {
         after: Duration::ZERO,

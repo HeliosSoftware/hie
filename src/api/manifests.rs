@@ -167,7 +167,7 @@ pub(super) async fn submit_manifest(
         "duplicate_of": null, "size": served.as_ref().map(String::len),
         "error": null, "source_key": null, "archived": null, "records": 0, "sent": 0, "rejected": 0,
         "failing": 0, "in_progress": 0, "took_ms": null, "received_at": iso_ms(admitted.received_at),
-        "finished_at": null, "method": "bulk_submit", "failed": false, "failures": [],
+        "finished_at": null, "method": "bulk_submit", "source_deleted": false, "failed": false, "failures": [],
         "manifest": {"by": by, "request_id": request.request_id, "submission_id": admitted.submission_id,
                      "kickoff": "unconfirmed", "sent_by_type": {}, "deleted": 0},
     });

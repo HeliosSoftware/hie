@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::fakes::{Reply, Req, Server, handler};
+use crate::fakes::{Fault, Reply, Req, Server, handler};
 use crate::harness::{Ctx, lab_folder_source};
 use crate::instance::Hie;
 use crate::oracles::parse_metrics;
@@ -1219,20 +1219,44 @@ pub fn register(r: &mut Registry) {
                 )?;
                 cx.wait_loads_settled(&a, "far", 1, Duration::from_secs(20)).await?;
 
-                // Deleted where it ran, it is deleted for both.
-                cx.check_eq("api.loads.source_held_elsewhere.deleted_204", a.delete("/api/sources/far").await?.status, 204)?;
-                let h = b.clone();
-                let path = load.clone();
-                cx.wait_until("b to see the source deleted", Duration::from_secs(20), move || {
-                    let (h, path) = (h.clone(), path.clone());
-                    async move { Ok((h.get_json(&path).await?["source_deleted"] == true).then_some(())) }
+                // Deleted where it runs, with a delivery still in flight there: its
+                // holder keeps the lease until that ends, and takes nothing more.
+                let sent = hfs.all.count(|r| r.method == "POST");
+                hfs.faults.push(|r| r.method == "POST", Some(1), Fault::Delay(Duration::from_secs(4)));
+                cx.drop_file(&a, "far", "inbox/far/late.csv", b"id,action,val\nlate,ok,1\n").await?;
+                a.check_now("far").await?;
+                let log = hfs.all.clone();
+                cx.wait_until("the delivery in flight", Duration::from_secs(15), move || {
+                    let log = log.clone();
+                    async move { Ok((log.count(|r| r.method == "POST") > sent).then_some(())) }
                 })
                 .await?;
-                let refused = b.post_empty(&format!("{load}/retry")).await?;
+                cx.check_eq("api.loads.source_held_elsewhere.deleted_204", a.delete("/api/sources/far").await?.status, 204)?;
+                let refused = [
+                    b.post_empty(&format!("{load}/retry")).await?,
+                    a.post_empty(&format!("{load}/retry")).await?,
+                ];
+                let open = b.get_json("/api/loads?source=far&limit=1").await?["loads"][0].clone();
+                let kept = b.get_json(&load).await?;
                 cx.check(
-                    "api.loads.source_held_elsewhere.refused_once_deleted",
-                    refused.status == 409 && refused.json()?["code"] == "source_deleted",
-                    format!("retry on b after the delete: {} {:?}", refused.status, refused.json()),
+                    "api.loads.source_held_elsewhere.refused_while_it_ends",
+                    refused.iter().all(|r| r.status == 409 && r.json().is_ok_and(|v| v["code"] == "source_deleted"))
+                        && kept["rejected"] == 7
+                        && kept["status"] == "done",
+                    format!("retry on b: {} {:?}, on a: {} {:?}, load {kept}", refused[0].status, refused[0].json(), refused[1].status, refused[1].json()),
+                )?;
+                cx.check(
+                    "api.loads.source_held_elsewhere.unfinished_says_deleted",
+                    open["name"] == "late.csv" && open["status"] == "processing" && open["source_deleted"] == true,
+                    format!("the load in flight on b: {open}"),
+                )?;
+                // What was already sent is still settled by the runner that ends.
+                let settled = cx.wait_loads_settled(&b, "far", 2, Duration::from_secs(20)).await?;
+                cx.check(
+                    "api.loads.source_held_elsewhere.in_flight_settled",
+                    settled.iter().all(|l| l["source_deleted"] == true)
+                        && settled.iter().any(|l| l["name"] == "late.csv" && l["sent"] == 1),
+                    format!("loads {settled:?}"),
                 )?;
                 Ok(())
             }),

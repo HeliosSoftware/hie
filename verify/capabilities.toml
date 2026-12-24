@@ -1076,13 +1076,15 @@ supersedes = ["tests/loads.rs"]
 
 [[capability]]
 id = "api.loads.source_held_elsewhere"
-summary = "A source another instance holds is not deleted for an instance that lacks it: its loads say so and its rows can be put back; once the holder deletes it, both refuse"
+summary = "A source another instance holds is not deleted for an instance that lacks it: its loads say so and its rows can be put back; once the holder deletes it, both refuse at once, also while its last delivery is in flight"
 profiles = ["postgres"]
 assertions = [
   "api.loads.source_held_elsewhere.not_deleted",
   "api.loads.source_held_elsewhere.retry_202",
   "api.loads.source_held_elsewhere.deleted_204",
-  "api.loads.source_held_elsewhere.refused_once_deleted",
+  "api.loads.source_held_elsewhere.refused_while_it_ends",
+  "api.loads.source_held_elsewhere.unfinished_says_deleted",
+  "api.loads.source_held_elsewhere.in_flight_settled",
 ]
 
 [[capability]]

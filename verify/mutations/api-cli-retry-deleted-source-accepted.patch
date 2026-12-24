@@ -4,12 +4,12 @@
 diff --git a/src/manager.rs b/src/manager.rs
 --- a/src/manager.rs
 +++ b/src/manager.rs
-@@ -342,7 +342,7 @@ impl SourceManager {
-     ) -> Result<T, ManagerError> {
-         let lock = self.source_lock(id);
-         let _changing = lock.lock().await;
--        if self.deleted_sources([id])?.contains(id) {
-+        if false && self.deleted_sources([id])?.contains(id) {
+@@ -366,7 +366,7 @@ impl SourceManager {
+         .await
+         .map_err(anyhow::Error::new)?
+         .map_err(of_store)?;
+-        if deleted {
++        if false && deleted {
              return Err(ManagerError::SourceDeleted(format!(
                  "source {id} was deleted, so nothing would run the rows again; they stay as they are"
              )));

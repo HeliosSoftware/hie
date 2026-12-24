@@ -370,6 +370,23 @@ async fn a_source_run_elsewhere_or_waiting_for_a_start_is_not_deleted() {
     assert_eq!(deleted(held).await, false);
     let (status, body) = e.post(&format!("/api/loads/{held}/retry"), json!({})).await;
     assert_eq!((status, &body["retried"]), (202, &json!(1)));
+    // Its holder deleted it and waits for its runner to end: the lease is still
+    // there, and nothing new would be run under it.
+    e.db.mark_lease_deleted("held", "another", true).unwrap();
+    assert!(e.db.lease("held").unwrap().is_some());
+    assert_eq!(deleted(held).await, true);
+    let retry = format!("/api/loads/{held}/retry");
+    assert_eq!(e.post(&retry, json!({})).await.0, 409);
+    // Created again there, or taken by an instance that has it.
+    e.db.mark_lease_deleted("held", "another", false).unwrap();
+    assert_eq!(deleted(held).await, false);
+    e.db.mark_lease_deleted("held", "another", true).unwrap();
+    assert!(e.db.acquire_lease("held", "another", -1).unwrap());
+    assert!(e.db.acquire_lease("held", "third", 60_000).unwrap());
+    assert_eq!(deleted(held).await, false);
+    assert!(e.db.acquire_lease("held", "third", -1).unwrap());
+    assert!(e.db.acquire_lease("held", "another", 60_000).unwrap());
+    e.db.mark_lease_deleted("held", "another", false).unwrap();
     // The lease of an instance that stopped renewing it holds nothing.
     assert!(e.db.acquire_lease("held", "another", -1).unwrap());
     assert_eq!(deleted(held).await, true);
@@ -386,6 +403,50 @@ async fn a_source_run_elsewhere_or_waiting_for_a_start_is_not_deleted() {
         .post(&format!("/api/records/{record}/reprocess"), json!({}))
         .await;
     assert_eq!(status, 202, "{body}");
+}
+
+/// When it cannot be told whether the source was deleted, or the store cannot
+/// take the change, the rows stay as they are.
+#[tokio::test]
+async fn rows_stay_when_the_check_or_the_store_fails() {
+    let e = engine().await;
+    let load = e.load("gone", "a.csv", 1, &[1]);
+    e.db.finish_files("gone").unwrap();
+    let paths = [
+        format!("/api/loads/{load}/retry"),
+        format!("/api/records/{}/reprocess", e.record(load, 1)),
+    ];
+    let before = e.stored(load);
+
+    // A source file that cannot be read may define the source.
+    let unreadable = e.dir.path().join("sources/unrelated.yaml");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    for path in &paths {
+        let (status, refused) = e.post(path, json!({})).await;
+        assert_eq!(status, 500, "{path}: {refused}");
+        let sentence = refused["error"].as_str().unwrap();
+        assert!(sentence.contains("sources folder"), "{sentence}");
+        assert!(!sentence.contains("unrelated"), "{sentence}");
+    }
+    assert_eq!(e.stored(load), before);
+    let (status, read) = e.get(&format!("/api/loads/{load}")).await;
+    assert_eq!((status, &read["source_deleted"]), (200, &json!(false)));
+    std::fs::remove_dir(&unreadable).unwrap();
+
+    if e.db.is_postgres() {
+        eprintln!("SQLite only: the lock is a SQLite write lock");
+        return;
+    }
+    assert!(e.db.acquire_lease("gone", "another", 60_000).unwrap());
+    e.db.set_busy_timeout(Duration::from_millis(50));
+    let blocker = rusqlite::Connection::open(e.dir.path().join("data/hie.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for path in &paths {
+        let (status, refused) = e.post(path, json!({})).await;
+        assert_eq!((status, &refused["code"]), (503, &json!("store_busy")));
+    }
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(e.stored(load), before);
 }
 
 #[tokio::test]

@@ -189,6 +189,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // The `max_whole_object_mib` in force when the object was refused for its
     // size; null on every other file.
     ("files", "refused_over_mib", "INTEGER"),
+    // The holder that deleted the source while its runner still finishes: the
+    // lease keeps others from running the source, but it takes no more rows.
+    // Counts only while it names the lease's owner.
+    ("source_leases", "deleted_by", "TEXT"),
     // The failing rows (rejected, not `filtered`) of the file's last finish: a
     // load's alert is raised again only when more rows fail than that.
     // `rejected_reported` counted filtered rows too; it is kept up to date for
@@ -4273,6 +4277,31 @@ impl Db {
             &params![feed, owner],
         )
         .map(drop)
+    }
+
+    /// Says on the lease `owner` holds, if it does, whether it deleted the
+    /// source: until its runner has ended the lease stays, and only this tells
+    /// the other instances that nothing new will be run under it.
+    pub fn mark_lease_deleted(&self, feed: &str, owner: &str, deleted: bool) -> Result<()> {
+        self.execute(
+            "UPDATE source_leases SET deleted_by = CASE WHEN CAST($3 AS BIGINT) = 1 THEN owner ELSE NULL END
+             WHERE feed_id = $1 AND owner = $2",
+            &params![feed, owner, i64::from(deleted)],
+        )
+        .map(drop)
+    }
+
+    /// Whether an instance other than `owner` holds the source and still runs
+    /// it: one that deleted it and waits for its runner to end does not.
+    pub fn runs_elsewhere(&self, feed: &str, owner: &str) -> Result<bool> {
+        Ok(self
+            .query_one(
+                "SELECT 1 FROM source_leases
+                 WHERE feed_id = $1 AND owner <> $2 AND until >= $3
+                   AND (deleted_by IS NULL OR deleted_by <> owner)",
+                &params![feed, owner, now_ms()],
+            )?
+            .is_some())
     }
 
     /// Who holds a source now, if anyone still does.
