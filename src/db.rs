@@ -4270,6 +4270,16 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// Renews the lease `owner` has on a source for `ttl_ms`, even one that ran
+    /// out and nobody took. `false` when it has none: none is taken.
+    pub fn renew_lease(&self, feed: &str, owner: &str, ttl_ms: i64) -> Result<bool> {
+        let n = self.execute(
+            "UPDATE source_leases SET until = $3 WHERE feed_id = $1 AND owner = $2",
+            &params![feed, owner, now_ms() + ttl_ms],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Lets go of a source, so another instance may take it at once.
     pub fn release_lease(&self, feed: &str, owner: &str) -> Result<()> {
         self.execute(
@@ -5344,18 +5354,16 @@ impl Db {
     /// or neither, and nothing while another instance holds the source:
     /// - every pending check fails, with the loads since each was asked for:
     ///   another holder may still answer them;
-    /// - the lease names `owner` in `deleted_by`. Its runner may keep the lease,
-    ///   or even take it for the pass it was starting, until it has ended; only
-    ///   this tells the other instances that nothing new will be run under it.
-    ///   With no lease the mark waits in one that has run out.
+    /// - the lease `owner` has, if any, names it in `deleted_by` too. Its runner
+    ///   may renew that lease until it has ended (it takes no other:
+    ///   `RunnerControl::stop_recorded`); only this tells the other instances
+    ///   that nothing new will be run under it.
     pub fn delete_source(&self, feed: &str, owner: &str) -> Result<()> {
         self.transaction(|tx| {
             let now = now_ms();
             tx.execute(
-                "INSERT INTO source_leases (feed_id, owner, until, deleted_by) VALUES ($1, $2, 0, $2)
-                 ON CONFLICT(feed_id) DO UPDATE SET owner = excluded.owner, deleted_by = excluded.deleted_by
-                 WHERE source_leases.owner = excluded.owner OR source_leases.until < $3",
-                &params![feed, owner, now],
+                "UPDATE source_leases SET deleted_by = $2 WHERE feed_id = $1 AND owner = $2",
+                &params![feed, owner],
             )?;
             tx.execute(
                 "UPDATE checks SET status = 'failed',
@@ -6477,28 +6485,36 @@ mod tests {
         db.delete_source("lab", "a").unwrap();
         assert_eq!(db.lease("lab").unwrap().unwrap().owner, "a");
         assert!(!runs());
-        assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
+        assert!(db.renew_lease("lab", "a", 60_000).unwrap());
         assert!(!runs(), "renewed by the runner that ends");
-        db.release_lease("lab", "a").unwrap();
-
-        // Deleted before its runner's first pass took the lease.
-        db.delete_source("lab", "a").unwrap();
-        assert!(db.lease("lab").unwrap().is_none());
-        assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
-        assert!(!runs(), "taken after the delete");
         // Created again there: that runner's lease counts.
         db.source_starts("lab", "a").unwrap();
         assert!(runs());
+        db.release_lease("lab", "a").unwrap();
 
-        // The same over a lease another instance let run out.
+        // Nothing to mark: no lease, or one another instance let run out.
+        db.delete_source("lab", "a").unwrap();
+        assert!(!db.renew_lease("lab", "a", 60_000).unwrap());
         assert!(db.acquire_lease("lab", "a", -1).unwrap());
         db.delete_source("lab", "b").unwrap();
-        assert!(db.acquire_lease("lab", "b", 60_000).unwrap());
+        assert!(!db.renew_lease("lab", "b", 60_000).unwrap());
+        // Its owner, back before anyone took it, has it still; deleted there
+        // too, its lease says so whatever the other delete was.
+        assert!(db.renew_lease("lab", "a", 60_000).unwrap());
+        assert!(runs());
+        db.delete_source("lab", "a").unwrap();
+        db.delete_source("lab", "b").unwrap();
         assert!(!runs());
 
         // The instance that deleted it went away; another runs it, and keeps it
         // when the first, which has it no more, deletes nothing of its own.
+        assert!(db.renew_lease("lab", "a", -1).unwrap());
+        assert!(db.acquire_lease("lab", "b", 60_000).unwrap());
+        assert!(runs());
+        db.delete_source("lab", "a").unwrap();
+        assert!(runs());
         assert!(db.acquire_lease("lab", "b", -1).unwrap());
+        db.delete_source("lab", "b").unwrap();
         assert!(db.acquire_lease("lab", "a", 60_000).unwrap());
         assert!(runs());
         db.delete_source("lab", "b").unwrap();

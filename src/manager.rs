@@ -980,15 +980,20 @@ impl SourceManager {
     pub async fn delete(self: &Arc<Self>, id: &str) -> Result<(), ManagerError> {
         let lock = self.source_lock(id);
         let _changing = lock.lock().await;
-        self.require(id)?;
+        let control = {
+            let sources = self.sources.lock().expect("manager mutex");
+            sources.get(id).map(|managed| managed.control.clone())
+        }
+        .ok_or_else(|| ManagerError::NotFound(format!("source {id} not found")))?;
         // Its waiting checks will not be answered here, so they fail first: a
         // store that refuses leaves the source as it was, for the delete to be
         // sent again. Another instance holding the source may still run its own
         // definition of it, and keeps them. The other instances are told with it
         // that this one takes no more rows, though its runner may hold the lease
-        // until it has ended.
-        self.db
-            .delete_source(id, crate::pipeline::instance_id())
+        // until it has ended; the runner stops with it, so it takes no lease
+        // that does not say so.
+        control
+            .stop_recorded(|| self.db.delete_source(id, crate::pipeline::instance_id()))
             .map_err(|e| {
                 if crate::db::is_busy(&e) {
                     ManagerError::StoreBusy

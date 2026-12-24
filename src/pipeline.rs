@@ -181,6 +181,21 @@ enum Scanned {
 pub struct RunnerControl {
     pub poke: tokio::sync::Notify,
     pub stopped: AtomicBool,
+    /// Held while the runner takes its source's lease and while a delete stops
+    /// the runner, so the one is over before the other starts.
+    leasing: std::sync::Mutex<()>,
+}
+
+impl RunnerControl {
+    /// Stops the runner once `record`, the store's side of a delete, is
+    /// written; one that fails leaves it running. A lease the runner holds is
+    /// one `record` saw: from here it only renews that one.
+    pub fn stop_recorded(&self, record: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _leasing = self.leasing.lock().expect("leasing mutex");
+        record()?;
+        self.stopped.store(true, Ordering::Release);
+        Ok(())
+    }
 }
 
 /// Moves one feed's data through: source -> stored rows -> transform -> HFS.
@@ -430,15 +445,28 @@ impl FeedRunner {
         (self.feed.source.poll_interval().as_millis() as i64 * 3).max(30_000)
     }
 
+    /// Takes or renews the source's lease; a runner that was stopped only renews
+    /// the one it has. `false` when it has none after that.
+    fn take_lease(&self) -> Result<bool> {
+        let _leasing = self
+            .control
+            .get()
+            .map(|c| c.leasing.lock().expect("leasing mutex"));
+        let (feed, ttl_ms) = (&self.feed.id, self.lease_ttl_ms());
+        if self.halted() {
+            self.db.renew_lease(feed, &self.instance, ttl_ms)
+        } else {
+            self.db.acquire_lease(feed, &self.instance, ttl_ms)
+        }
+    }
+
     /// One pass as this instance: takes or renews the source's lease, then runs
     /// the pipeline unless the source is paused. `false` when another instance
-    /// holds the source, in which case nothing ran.
+    /// holds the source, or the runner was stopped with no lease, in which case
+    /// nothing ran.
     pub async fn pass(&self) -> Result<bool> {
-        if !self
-            .db
-            .acquire_lease(&self.feed.id, &self.instance, self.lease_ttl_ms())?
-        {
-            tracing::debug!(feed = %self.feed.id, "held by another instance; standing by");
+        if !self.take_lease()? {
+            tracing::debug!(feed = %self.feed.id, "held by another instance, or stopped here; standing by");
             return Ok(false);
         }
         self.leased
@@ -795,12 +823,7 @@ impl FeedRunner {
             // Under the lease, it is renewed before each download: a pass over
             // large objects outlives it, and another instance would take the
             // source and download the same ones. One that took it stops here.
-            if leased
-                && !self
-                    .db
-                    .acquire_lease(&self.feed.id, &self.instance, self.lease_ttl_ms())
-                    .map_err(|e| ScanError(Taking, e))?
-            {
+            if leased && !self.take_lease().map_err(|e| ScanError(Taking, e))? {
                 tracing::info!(feed = %self.feed.id, "another instance took the source during the scan; the rest is left to it");
                 stopped = true;
                 break;
@@ -1941,11 +1964,7 @@ impl FeedRunner {
             // that ran past it (a large file transformed, a slow answer for
             // an earlier submission) would otherwise claim nothing more. One
             // another instance took meanwhile stops here.
-            if leased
-                && !self
-                    .db
-                    .acquire_lease(&self.feed.id, &self.instance, self.lease_ttl_ms())?
-            {
+            if leased && !self.take_lease()? {
                 tracing::info!(feed = %self.feed.id, "another instance took the source during the pass; its submissions are left to it");
                 return Ok(());
             }
