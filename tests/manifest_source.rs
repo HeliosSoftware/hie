@@ -124,6 +124,9 @@ struct World {
     script: VecDeque<Answer>,
     /// Holds the next kick-off until notified.
     gate: Option<Arc<tokio::sync::Notify>>,
+    /// Holds the next status request until notified: until then the source
+    /// cannot confirm a load whose kick-off's answer was lost.
+    status_gate: Option<Arc<tokio::sync::Notify>>,
     subs: HashMap<String, Sub>,
     /// What fetching each manifest gave: (status, content type, body).
     fetches: Vec<(u16, Option<String>, String)>,
@@ -409,6 +412,10 @@ async fn status_request(State(w): State<W>, body: String) -> Response {
         .as_str()
         .unwrap()
         .to_string();
+    let gate = w.lock().unwrap().status_gate.take();
+    if let Some(gate) = gate {
+        gate.notified().await;
+    }
     let (known, pages, off) = {
         let w = w.lock().unwrap();
         (w.subs.contains_key(&id), w.pages.clone(), w.bulk_off)
@@ -1745,7 +1752,11 @@ async fn a_lost_answer_is_confirmed_with_the_status_request() {
             manifest: true,
             completed: true,
         });
+        // The source confirms the load only once the answer has been read.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        w.lock().unwrap().status_gate = Some(gate.clone());
         let (code, headers, load) = e.send("export", json!({"manifest_url": url})).await;
+        gate.notify_one();
         assert_eq!(code, StatusCode::ACCEPTED, "{status}: {load}");
         let id = load["id"].as_i64().unwrap();
         assert_eq!(headers[header::LOCATION], format!("/api/loads/{id}"));
@@ -1795,6 +1806,33 @@ async fn a_lost_answer_is_confirmed_with_the_status_request() {
         };
         assert_eq!(fields(&known), fields(&done));
         assert_eq!(known["source_deleted"], false);
+
+        // The other order: confirmed between the listing and the read of the
+        // answer, here by the store as it lists the load. The answer says so.
+        lab.execute_batch(
+            "CREATE TRIGGER confirmed_at_once AFTER UPDATE OF listed ON files
+             BEGIN UPDATE files SET manifest = json_set(manifest, '$.kickoff', 'accepted') WHERE id = NEW.id; END",
+        )
+        .unwrap();
+        w.lock().unwrap().script.push_back(Answer::Late {
+            after: Duration::ZERO,
+            status: 503,
+            register: true,
+            manifest: true,
+            completed: true,
+        });
+        let (code, headers, load) = e.send("export", json!({"manifest_url": url})).await;
+        lab.execute_batch("DROP TRIGGER confirmed_at_once").unwrap();
+        assert_eq!(code, StatusCode::CREATED, "{load}");
+        let id = load["id"].as_i64().unwrap();
+        assert_eq!(headers[header::LOCATION], format!("/api/loads/{id}"));
+        assert_eq!(load["manifest"]["kickoff"], "accepted");
+        let done = e.settled(id).await;
+        assert_eq!(
+            (done["status"].as_str(), done["sent"].as_i64()),
+            (Some("done"), Some(2)),
+            "{done}"
+        );
     }
 
     // Never received: once the server has had time to finish, the load is unreadable.
@@ -2425,7 +2463,11 @@ async fn a_completed_probe_reads_the_status_again_before_it_settles() {
         manifest: false,
         completed: false,
     });
+    // The source confirms the load only once the answer has been read.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    w.lock().unwrap().status_gate = Some(gate.clone());
     let (status, _, load) = e.send("export", json!({"manifest_url": url})).await;
+    gate.notify_one();
     assert_eq!(status, StatusCode::ACCEPTED);
     let done = e.settled(load["id"].as_i64().unwrap()).await;
     assert_eq!(

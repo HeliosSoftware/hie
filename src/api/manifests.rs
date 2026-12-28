@@ -239,9 +239,11 @@ fn located(load: i64) -> [(header::HeaderName, String); 1] {
 }
 
 /// Lists the load after its kick-off and answers with it: `201` when the
-/// FHIR server took the manifest, `202` when its answer was lost. A write
-/// that keeps failing answers `202` with the load as the request knows it;
-/// the source lists and confirms it later.
+/// FHIR server took the manifest, `202` when its answer was lost. A load its
+/// source confirms before it is read here is answered `201` too: the status
+/// comes from the same read as the body. A write that keeps failing answers
+/// `202` with the load as the request knows it; the source lists and confirms
+/// it later.
 async fn listed(s: &AppState, token: &str, load: i64, accepted: bool, known: Value) -> Response {
     let mut written = None;
     for attempt in 0..WRITE_TRIES {
