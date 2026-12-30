@@ -732,9 +732,11 @@ async fn a_spool_alert_clears_at_the_next_listing_not_on_a_queue_pass() {
     .with_bulk_dir(bulk.path());
     let open = "SELECT id FROM alerts WHERE kind = 'spool' AND cleared_at IS NULL";
 
-    // The listing at start finds nothing; the relist is due `relist` later.
-    let listed_at = std::time::Instant::now();
+    // The listing at start finds nothing; the relist is due `relist` after it
+    // ends, which is some moment between these two instants.
+    let before_listing = std::time::Instant::now();
     let _ = runner.tick().await;
+    let after_listing = std::time::Instant::now();
 
     // x is announced but cannot be written to disk: its message stays in flight.
     std::fs::write(bulk.path().join("spool"), "in the way").unwrap();
@@ -757,14 +759,14 @@ async fn a_spool_alert_clears_at_the_next_listing_not_on_a_queue_pass() {
         .push(("m-y".into(), event("drops/y.ndjson", 40)));
     let _ = runner.tick().await;
     assert!(
-        listed_at.elapsed() < relist,
+        before_listing.elapsed() < relist,
         "the passes so far must read the queue"
     );
     assert_eq!(db.feed_counts("export").unwrap()["files"], 1);
     assert_eq!(db.query_json(open, []).unwrap().len(), 1);
 
     // The next full listing takes x and clears the alert.
-    tokio::time::sleep(relist.saturating_sub(listed_at.elapsed())).await;
+    tokio::time::sleep(relist.saturating_sub(after_listing.elapsed())).await;
     let _ = runner.tick().await;
     assert_eq!(db.feed_counts("export").unwrap()["files"], 2);
     assert_eq!(db.query_json(open, []).unwrap().len(), 0);
